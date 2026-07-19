@@ -71,6 +71,7 @@ class PrinterAPILauncher:
         # 서버 관련 변수
         self.server = None
         self.is_running = False
+        self._server_generation = 0
         self.log_queue = queue.Queue()
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.allow_external_var = tk.BooleanVar(value=True)
@@ -91,11 +92,14 @@ class PrinterAPILauncher:
         # UI 초기화
         self.setup_ui()
 
+        # 비프린터 설정(포트·외부접속·키오스크)은 프린터 조회를 기다리지 않고 즉시 복원
+        self._apply_saved_settings()
+
         # 인쇄 작업 워커 기동
         jobs.start()
 
-        # 프린터 목록 로드 (백그라운드) 후 설정 적용
-        self.load_printers(then=self._apply_saved_config)
+        # 프린터 목록 로드 (백그라운드) 후 프린터 관련 설정 적용
+        self.load_printers(then=self._apply_saved_printer)
 
         # 프린터 상태 자동 갱신 타이머
         self.root.after(STATUS_REFRESH_MS, self._auto_refresh_printers)
@@ -142,6 +146,7 @@ class PrinterAPILauncher:
     def _apply_printer_data(self, printers, default_printer, statuses, then=None):
         """백그라운드 조회 결과를 GUI에 반영 (GUI 스레드에서 실행)."""
         self._printers_loading = False
+        changed = [p["name"] for p in printers] != self.available_printers
         self.available_printers = [p["name"] for p in printers]
         self._printer_statuses = statuses
 
@@ -163,11 +168,13 @@ class PrinterAPILauncher:
         self._set_combo_display(current)
         self._update_status_label()
 
-        if not self.available_printers:
-            self._append_log("경고: 설치된 프린터가 없습니다.\n")
-        else:
-            names = ", ".join(self.available_printers)
-            self._append_log(f"프린터 {len(self.available_printers)}개 감지: {names}\n")
+        # 주기 자동 갱신 시 로그 스팸 방지 — 목록이 실제로 바뀐 경우(최초 로드 포함)만 출력
+        if changed:
+            if not self.available_printers:
+                self._append_log("경고: 설치된 프린터가 없습니다.\n")
+            else:
+                names = ", ".join(self.available_printers)
+                self._append_log(f"프린터 {len(self.available_printers)}개 감지: {names}\n")
 
         if then:
             then()
@@ -530,14 +537,16 @@ class PrinterAPILauncher:
         host = "0.0.0.0" if self.config.get("allow_external", True) else "127.0.0.1"
         self.url_label.configure(text=f"http://localhost:{port}")
         self.server = UvicornServer(host=host, port=port, log_callback=self.log)
+        self._server_generation += 1
+        gen = self._server_generation
         self.server.start()
         self.is_running = True
         self.update_ui_state(running=True)
-        self.root.after(SERVER_POLL_MS, lambda: self._poll_server_started(0))
+        self.root.after(SERVER_POLL_MS, lambda: self._poll_server_started(0, gen))
 
-    def _poll_server_started(self, attempts):
+    def _poll_server_started(self, attempts, gen):
         """uvicorn started 속성을 폴링하여 시작 성공/실패를 판정."""
-        if not self.is_running or self.server is None:
+        if gen != self._server_generation or not self.is_running or self.server is None:
             return
         if self.server.started:
             self._append_log("\n✓ 서버가 성공적으로 시작되었습니다!\n")
@@ -545,7 +554,7 @@ class PrinterAPILauncher:
                 self.root.after(500, self._open_kiosk_chrome)
             return
         if self.server.is_alive() and attempts < SERVER_POLL_MAX:
-            self.root.after(SERVER_POLL_MS, lambda: self._poll_server_started(attempts + 1))
+            self.root.after(SERVER_POLL_MS, lambda: self._poll_server_started(attempts + 1, gen))
             return
 
         # 스레드 사망(포트 바인드 실패 등) 또는 타임아웃
@@ -566,6 +575,7 @@ class PrinterAPILauncher:
         if not self.is_running:
             return
 
+        self._server_generation += 1   # 진행 중인 시작 폴링 체인 무효화
         self._append_log("\n서버를 중지합니다...\n")
         if self.server:
             self.server.stop()   # should_exit 후 join(3초) — 포트 해제 보장
@@ -616,11 +626,8 @@ class PrinterAPILauncher:
         if self.is_running:
             messagebox.showinfo("알림", f"외부 접속이 {state}으로 저장되었습니다.\n서버 재시작 후 적용됩니다.")
 
-    def _apply_saved_config(self):
-        """저장된 설정을 로드하여 적용 (프린터 목록 로드 완료 후 호출)."""
-        saved_printer = self.config.get("printer", "")
-        auto_start = self.config.get("auto_start", False)
-
+    def _apply_saved_settings(self):
+        """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
         # 저장된 포트 복원 + URL 라벨 갱신
         port = self.config.port
         self.port_var.set(str(port))
@@ -628,6 +635,20 @@ class PrinterAPILauncher:
 
         # 외부 접속 허용 상태 복원
         self.allow_external_var.set(self.config.get("allow_external", True))
+
+        # 키오스크 설정 로드
+        self._saved_urls = self.config.get("saved_urls", [])
+        self._update_kiosk_url_menu()
+        kiosk_url = self.config.get("kiosk_url", "")
+        if kiosk_url:
+            self.kiosk_url_var.set(kiosk_url)
+        self.kiosk_auto_open_var.set(self.config.get("kiosk_auto_open", False))
+        self.kiosk_zoom_var.set(str(self.config.get("kiosk_zoom", 100)))
+
+    def _apply_saved_printer(self):
+        """프린터 관련 저장 설정을 적용 (프린터 목록 로드 완료 후 호출)."""
+        saved_printer = self.config.get("printer", "")
+        auto_start = self.config.get("auto_start", False)
 
         # 저장된 프린터가 현재 설치된 목록에 있으면 선택
         if saved_printer and saved_printer in self.available_printers:
@@ -642,15 +663,6 @@ class PrinterAPILauncher:
         # 자동 실행 상태 반영
         self.auto_start_var.set(auto_start and autostart.is_auto_start_enabled())
         self._update_auto_start_info()
-
-        # 키오스크 설정 로드
-        self._saved_urls = self.config.get("saved_urls", [])
-        self._update_kiosk_url_menu()
-        kiosk_url = self.config.get("kiosk_url", "")
-        if kiosk_url:
-            self.kiosk_url_var.set(kiosk_url)
-        self.kiosk_auto_open_var.set(self.config.get("kiosk_auto_open", False))
-        self.kiosk_zoom_var.set(str(self.config.get("kiosk_zoom", 100)))
 
         # 자동 실행이면 서버 자동 시작
         if self.auto_start_var.get():

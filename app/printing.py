@@ -103,6 +103,8 @@ def print_without_margins(path, printer):
 
     image = Image.open(path)
     try:
+        # CreatePrinterDC 실패 시 hdc는 네이티브 핸들이 없는 상태이므로
+        # DeleteDC를 호출하면 오히려 예외가 난다 — 정리 범위는 attach 성공 이후부터가 맞다.
         hdc = win32ui.CreateDC()
         hdc.CreatePrinterDC(printer)
         doc_started = False

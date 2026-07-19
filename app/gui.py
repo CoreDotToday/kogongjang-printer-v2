@@ -16,6 +16,7 @@ from . import autostart, kiosk
 from .api import jobs, set_selected_printer
 from .changelog import CHANGELOG, parse_change
 from .config import get_config
+from .netutil import get_local_ip
 from .printing import get_available_printers, get_default_printer, get_printer_status
 from .server import UvicornServer
 
@@ -535,6 +536,14 @@ class PrinterAPILauncher:
         # 로그 업데이트 타이머
         self.update_log()
 
+    def _server_url(self):
+        """표시용 서버 주소 — 외부 접속 허용 시 내부 IP, 차단 시 localhost."""
+        host = get_local_ip() if self.config.get("allow_external", True) else "localhost"
+        return f"http://{host}:{self.config.port}"
+
+    def _update_url_label(self):
+        self.url_label.configure(text=self._server_url())
+
     def start_server(self):
         if self.is_running:
             return
@@ -543,7 +552,7 @@ class PrinterAPILauncher:
 
         port = self.config.port
         host = "0.0.0.0" if self.config.get("allow_external", True) else "127.0.0.1"
-        self.url_label.configure(text=f"http://localhost:{port}")
+        self._update_url_label()
         self.server = UvicornServer(host=host, port=port, log_callback=self.log)
         self._server_generation += 1
         gen = self._server_generation
@@ -608,14 +617,13 @@ class PrinterAPILauncher:
 
     def update_ui_state(self, running):
         """UI 상태 업데이트"""
-        port = self.config.port
         if running:
             self.status_indicator.configure(text_color="lime")
             self.status_label.configure(text="서버 실행 중")
             self.start_button.configure(state='disabled')
             self.stop_button.configure(state='normal')
             self.restart_button.configure(state='normal')
-            self.info_label.configure(text=f"서버가 실행 중입니다 - http://localhost:{port}")
+            self.info_label.configure(text=f"서버가 실행 중입니다 - {self._server_url()}")
         else:
             self.status_indicator.configure(text_color="red")
             self.status_label.configure(text="서버 중지됨")
@@ -631,15 +639,15 @@ class PrinterAPILauncher:
         state = "허용" if allow else "차단 (같은 PC만)"
         suffix = " — 서버 재시작 후 적용됩니다." if self.is_running else ""
         self._append_log(f"외부 접속 {state}{suffix}\n")
+        self._update_url_label()
         if self.is_running:
             messagebox.showinfo("알림", f"외부 접속이 {state}으로 저장되었습니다.\n서버 재시작 후 적용됩니다.")
 
     def _apply_saved_settings(self):
         """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
         # 저장된 포트 복원 + URL 라벨 갱신
-        port = self.config.port
-        self.port_var.set(str(port))
-        self.url_label.configure(text=f"http://localhost:{port}")
+        self.port_var.set(str(self.config.port))
+        self._update_url_label()
 
         # 외부 접속 허용 상태 복원
         self.allow_external_var.set(self.config.get("allow_external", True))
@@ -805,7 +813,7 @@ class PrinterAPILauncher:
             return
 
         self.config.set("port", port_val)
-        self.url_label.configure(text=f"http://localhost:{port_val}")
+        self._update_url_label()
 
         if self.is_running:
             self._append_log(f"포트 저장됨: {port_val} (재시작 후 적용)\n")

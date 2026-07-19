@@ -45,11 +45,20 @@ def build_exe():
     if not has_icon:
         print(f"[경고] {icon_file} 파일이 없습니다. 기본 아이콘을 사용합니다.")
 
+    # 이전 빌드 잔여물 정리 (Nuitka가 예상 밖 파일을 빌드 산출물로 오인하지 않도록)
+    for leftover in ("_nuitka_temp.exe", "_nuitka_temp.pdb"):
+        leftover_path = os.path.join("dist", leftover)
+        if os.path.exists(leftover_path):
+            os.remove(leftover_path)
+            print(f"[정리] 이전 빌드 잔여물 삭제: {leftover_path}")
+
     # Nuitka 빌드 명령어 구성
+    # 주의: --zig는 사용하지 않는다 — zig cc가 Windows 링킹 시 .pdb를 생성해
+    # Nuitka onefile 빌드가 "unwanted .pdb file" FATAL로 실패한다 (Nuitka 4.x + zig 0.16 조합).
+    # MSVC(설치 시) 또는 MinGW64(자동 다운로드·캐시)가 대신 사용된다.
     cmd = [
         sys.executable, "-m", "nuitka",
         "--mode=onefile",
-        "--zig",
         "--windows-console-mode=disable",
         "--output-filename=프린터서버.exe",
         "--output-dir=dist",

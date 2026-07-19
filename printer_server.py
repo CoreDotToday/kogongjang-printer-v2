@@ -8,6 +8,16 @@ import sys
 import traceback
 
 
+def _normalize_argv0():
+    """sys.argv[0]을 절대 경로로 정규화.
+
+    `python src/printer_server.py`처럼 상대 경로로 실행하면 os.chdir 이후
+    dirname(abspath(sys.argv[0]))가 새 cwd 기준으로 재해석되어 경로가 중복된다
+    (예: src\\src\\config.json). 반드시 어떤 경로 계산·chdir보다 먼저 호출한다.
+    """
+    sys.argv[0] = os.path.abspath(sys.argv[0])
+
+
 def _base_dir():
     return os.path.dirname(os.path.abspath(sys.argv[0]))
 
@@ -62,6 +72,8 @@ def _already_running(port):
 
 
 if __name__ == "__main__":
+    _normalize_argv0()
+
     # 작업 디렉토리를 exe가 있는 디렉토리로 변경 (레지스트리 자동 실행 시 CWD가 System32일 수 있음)
     os.chdir(_base_dir())
     _hide_console()

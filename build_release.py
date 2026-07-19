@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+"""
+프린터 서버 Release 버전 빌드 스크립트
+Nuitka를 사용하여 단일 실행 파일(.exe) 생성
+Python 설치 없이 어떤 Windows에서든 실행 가능
+"""
+import subprocess
+import sys
+import os
+import shutil
+
+
+def check_nuitka():
+    """Nuitka 설치 확인 및 자동 설치"""
+    try:
+        import nuitka
+        print("[OK] Nuitka가 이미 설치되어 있습니다.")
+        return True
+    except ImportError:
+        print("Nuitka가 설치되어 있지 않습니다.")
+        print("Nuitka를 설치합니다...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "nuitka", "ordered-set"])
+        print("[OK] Nuitka 설치 완료")
+        return True
+
+
+def build_exe():
+    """실행 파일 빌드"""
+    print("\n" + "=" * 60)
+    print("프린터 서버 Release 빌드 시작 (Nuitka 단일 파일 버전)")
+    print("=" * 60 + "\n")
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(script_dir)
+
+    print(f"작업 디렉토리: {script_dir}\n")
+
+    if not check_nuitka():
+        print("[ERROR] Nuitka 설치 실패")
+        return False
+
+    # 아이콘 파일 확인
+    icon_file = "printer.ico"
+    has_icon = os.path.exists(icon_file)
+    if not has_icon:
+        print(f"[경고] {icon_file} 파일이 없습니다. 기본 아이콘을 사용합니다.")
+
+    # Nuitka 빌드 명령어 구성
+    cmd = [
+        sys.executable, "-m", "nuitka",
+        "--mode=onefile",
+        "--zig",
+        "--windows-console-mode=disable",
+        "--output-filename=프린터서버.exe",
+        "--output-dir=dist",
+        # 패키지 포함
+        "--include-package=fastapi",
+        "--include-package=starlette",
+        "--include-package=uvicorn",
+        "--include-package=pydantic",
+        "--include-package=pydantic_core",
+        "--include-package=annotated_types",
+        "--include-package=PIL",
+        "--include-package=anyio",
+        "--include-package=h11",
+        "--include-package=click",
+        "--include-package=python_multipart",
+        "--include-module=win32print",
+        "--include-module=win32ui",
+        "--include-module=win32api",
+        "--include-module=win32con",
+        "--include-module=pywintypes",
+        "--include-package=customtkinter",
+        "--include-package-data=customtkinter",
+        # tkinter 플러그인
+        "--enable-plugin=tk-inter",
+        # 빌드 후 중간 파일 정리
+        "--remove-output",
+    ]
+
+    # 아이콘 추가
+    if has_icon:
+        cmd.append(f"--windows-icon-from-ico={icon_file}")
+        cmd.append(f"--include-data-file={icon_file}={icon_file}")
+        print(f"[OK] 아이콘: {icon_file}")
+
+    # 메인 스크립트
+    cmd.append("printer_server.py")
+
+    print("\n빌드 명령어:")
+    print(" ".join(cmd[:8]) + " ... (옵션 생략)")
+    print("\n빌드 중... (첫 빌드는 수 분 소요될 수 있습니다)\n")
+
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as e:
+        print(f"\n[ERROR] 빌드 중 오류 발생: {e}")
+        return False
+    except Exception as e:
+        print(f"\n[ERROR] 예상치 못한 오류: {e}")
+        return False
+
+    print("\n" + "=" * 60)
+    print("[SUCCESS] 빌드 성공!")
+    print("=" * 60)
+
+    exe_path = os.path.join(script_dir, "dist", "프린터서버.exe")
+
+    if os.path.exists(exe_path):
+        size_mb = os.path.getsize(exe_path) / 1024 / 1024
+        print(f"\n실행 파일 위치: {exe_path}")
+        print(f"파일 크기: {size_mb:.2f} MB")
+
+        # Release 폴더 생성
+        release_dir = os.path.join(script_dir, "release")
+        os.makedirs(release_dir, exist_ok=True)
+
+        release_exe = os.path.join(release_dir, "프린터서버.exe")
+        shutil.copy2(exe_path, release_exe)
+        print(f"\n[OK] Release 폴더에 복사됨: {release_exe}")
+
+        readme_path = os.path.join(release_dir, "README.txt")
+        with open(readme_path, "w", encoding="utf-8") as f:
+            f.write("프린터 서버 - 단일 실행 파일 버전\n")
+            f.write("=" * 50 + "\n\n")
+            f.write("특징:\n")
+            f.write("- Python 설치 불필요\n")
+            f.write("- 단일 exe 파일로 실행\n")
+            f.write("- 어떤 Windows PC에서든 실행 가능\n\n")
+            f.write("실행 방법:\n")
+            f.write("1. '프린터서버.exe'를 더블클릭하여 실행\n")
+            f.write("2. GUI에서 프린터 선택\n")
+            f.write("3. '시작' 버튼 클릭\n\n")
+            f.write("서버 정보:\n")
+            f.write("- 포트: 8000\n")
+            f.write("- 주소: http://localhost:8000\n\n")
+            f.write("API 엔드포인트:\n")
+            f.write("- GET  /printers     : 프린터 목록 조회\n")
+            f.write("- POST /print-image  : 이미지 인쇄 (printer 파라미터 선택)\n")
+            f.write("- GET  /health       : 서버 상태 확인\n")
+        print("[OK] README.txt 생성됨")
+
+        print("\n" + "=" * 60)
+        print(f"Release 폴더: {release_dir}")
+        print("=" * 60)
+        print("\n[INFO] 배포 준비 완료!")
+        print("프린터서버.exe 파일 하나만 배포하면 됩니다.\n")
+
+    return True
+
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("    프린터 서버 Release 빌드 도구 (Nuitka)")
+    print("=" * 60)
+
+    success = build_exe()
+
+    if success:
+        print("\n[SUCCESS] 모든 작업이 완료되었습니다!")
+        print("\n사용 방법:")
+        print("1. release 폴더로 이동")
+        print("2. '프린터서버.exe' 더블클릭 (Python 설치 불필요)")
+    else:
+        print("\n[ERROR] 빌드 실패")
+        sys.exit(1)
+
+    input("\n\n계속하려면 Enter를 누르세요...")

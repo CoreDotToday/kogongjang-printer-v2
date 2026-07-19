@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+build_venv/
+dist/
+release/
+error.log
+*.pdb

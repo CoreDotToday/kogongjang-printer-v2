@@ -65,11 +65,13 @@ class Config:
 
 
 _instance = None
+_instance_lock = threading.Lock()
 
 
 def get_config():
     """공유 Config 싱글턴 (GUI·API가 동일 인스턴스 사용)."""
     global _instance
-    if _instance is None:
-        _instance = Config()
-    return _instance
+    with _instance_lock:
+        if _instance is None:
+            _instance = Config()
+        return _instance

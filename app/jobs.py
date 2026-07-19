@@ -88,6 +88,9 @@ class PrintJobQueue:
         while True:
             job_id, path, printer = self._queue.get()
             try:
-                self._process(job_id, path, printer)
+                try:
+                    self._process(job_id, path, printer)
+                except Exception:
+                    logger.exception("작업 처리 중 예기치 못한 오류 (job %s)", job_id)
             finally:
                 self._queue.task_done()

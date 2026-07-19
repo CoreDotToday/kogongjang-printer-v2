@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """FastAPI 앱 및 엔드포인트."""
+import io
 import logging
 import os
 import shutil
@@ -7,11 +8,14 @@ import subprocess
 import tempfile
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from PIL import Image
+from starlette.concurrency import run_in_threadpool
 
-from . import kiosk, printing
+from . import compose, kiosk, printing
+from . import template as tpl
 from .jobs import PrintJobQueue
 
 logger = logging.getLogger(__name__)
@@ -134,3 +138,122 @@ def shutdown_windows():
     except Exception as e:
         logger.warning("시스템 종료 명령 실패: %s", e)
         return {"status": "error", "message": str(e)}
+
+
+# ============================================================
+# 템플릿 조판 인쇄 (v2.5.0)
+# ============================================================
+
+PREVIEW_DPI = 150
+PREVIEW_DPI_MAX = 600
+
+
+def _render_to_png_file(template, params):
+    """조판 후 PNG 임시 파일 경로 반환 (스레드풀에서 실행)."""
+    image = compose.render(template, params)
+    fd, tmp_path = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    try:
+        image.save(tmp_path, "PNG", dpi=(template["dpi"], template["dpi"]))
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+@api.get("/templates")
+def list_templates():
+    """사용 가능한 조판 템플릿 목록 + 파라미터 스키마"""
+    templates = tpl.list_templates()
+    return {
+        "templates": [
+            {"name": t["name"], "size": t["size"], "dpi": t["dpi"],
+             "orientation": t["orientation"], "params": tpl.param_schema(t)}
+            for t in templates
+        ],
+        "count": len(templates),
+    }
+
+
+def _load_template_or_http_error(name):
+    try:
+        return tpl.load_template(name)
+    except tpl.TemplateNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except tpl.TemplateError as e:
+        raise HTTPException(status_code=400, detail=f"템플릿 정의 오류: {e}")
+
+
+@api.post("/print-template")
+async def print_template(request: Request):
+    """템플릿 조판 인쇄. multipart/form-data:
+    template(필수)·printer(선택)·요소 파라미터(텍스트/QR=문자열, 이미지=파일 또는 URL/base64)"""
+    form = await request.form()
+
+    template_name = form.get("template")
+    if not isinstance(template_name, str) or not template_name.strip():
+        raise HTTPException(status_code=400, detail="template 필드가 필요합니다.")
+    template = _load_template_or_http_error(template_name.strip())
+
+    printer = form.get("printer")
+    printer = printer.strip() if isinstance(printer, str) else ""
+    target_printer = printer or get_selected_printer() or printing.get_default_printer()
+    if not target_printer:
+        raise HTTPException(status_code=400, detail="사용 가능한 프린터가 없습니다.")
+    if not printing.printer_exists(target_printer):
+        raise HTTPException(status_code=400, detail=f"프린터를 찾을 수 없습니다: {target_printer}")
+
+    params = {}
+    for key, value in form.multi_items():
+        if key in ("template", "printer"):
+            continue
+        params[key] = value if isinstance(value, str) else await value.read()
+
+    try:
+        tmp_path = await run_in_threadpool(_render_to_png_file, template, params)
+    except tpl.TemplateParamError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    job_id = jobs.submit(tmp_path, target_printer, filename=f"{template['name']}.png")
+    return {
+        "status": "queued",
+        "template": template["name"],
+        "printer": target_printer,
+        "job_id": job_id,
+    }
+
+
+@api.get("/preview-template")
+async def preview_template(request: Request):
+    """조판 미리보기 PNG. 쿼리: template(필수), dpi(선택, 기본 150),
+    텍스트/QR 파라미터는 문자열, 이미지 파라미터는 URL 또는 data URI"""
+    query = dict(request.query_params)
+
+    template_name = (query.pop("template", "") or "").strip()
+    if not template_name:
+        raise HTTPException(status_code=400, detail="template 파라미터가 필요합니다.")
+    template = _load_template_or_http_error(template_name)
+
+    dpi_raw = query.pop("dpi", None)
+    dpi = PREVIEW_DPI
+    if dpi_raw is not None:
+        try:
+            dpi = max(72, min(PREVIEW_DPI_MAX, int(dpi_raw)))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="dpi는 정수여야 합니다.")
+    template = {**template, "dpi": dpi}
+
+    def _render_bytes():
+        image = compose.render(template, query)
+        buf = io.BytesIO()
+        image.save(buf, "PNG")
+        return buf.getvalue()
+
+    try:
+        png = await run_in_threadpool(_render_bytes)
+    except tpl.TemplateParamError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return Response(content=png, media_type="image/png")

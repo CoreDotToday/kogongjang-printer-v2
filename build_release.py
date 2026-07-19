@@ -129,6 +129,15 @@ def build_exe():
         shutil.copy2(exe_path, release_exe)
         print(f"\n[OK] Release 폴더에 복사됨: {release_exe}")
 
+        # GitHub 릴리스 자산용 ASCII 파일명 사본
+        # (한글 자산명은 GitHub이 'default.exe'로 바꿔버리므로 ASCII 이름이 필요)
+        from app import VERSION
+        release_tag = ".".join(VERSION.split(".")[:2])   # 2.4.0 → 태그 관례 '2.4'
+        asset_exe = os.path.join(release_dir, f"CoreDotPrinter-{release_tag}.exe")
+        shutil.copy2(exe_path, asset_exe)
+        print(f"[OK] 릴리스 자산 사본 생성됨: {asset_exe}")
+        print("     GitHub 게시는 WSL에서 scripts/publish_release.sh 실행")
+
         readme_path = os.path.join(release_dir, "README.txt")
         with open(readme_path, "w", encoding="utf-8") as f:
             f.write("프린터 서버 - 단일 실행 파일 버전\n")

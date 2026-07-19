@@ -1,0 +1,75 @@
+# -*- coding: utf-8 -*-
+"""config.json 로드/저장 일원화. 스레드 안전(Lock)."""
+import json
+import logging
+import os
+import sys
+import threading
+
+from . import DEFAULT_PORT, PORT_MIN, PORT_MAX
+
+logger = logging.getLogger(__name__)
+
+
+def default_config_path():
+    """exe 또는 스크립트와 같은 디렉토리의 config.json 경로."""
+    return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "config.json")
+
+
+class Config:
+    def __init__(self, path=None):
+        self.path = path or default_config_path()
+        self._lock = threading.Lock()
+        self._data = self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            logger.warning("config.json 최상위가 객체가 아니어서 무시합니다: %r", type(data).__name__)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning("config.json 로드 실패: %s", e)
+        return {}
+
+    def get(self, key, default=None):
+        with self._lock:
+            return self._data.get(key, default)
+
+    def set(self, key, value):
+        """값을 설정하고 즉시 디스크에 저장한다."""
+        with self._lock:
+            self._data[key] = value
+            self._save_locked()
+
+    def _save_locked(self):
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.warning("config.json 저장 실패: %s", e)
+
+    @property
+    def port(self):
+        """검증된 포트 값. 범위 밖/비정수면 DEFAULT_PORT."""
+        try:
+            value = int(self.get("port", DEFAULT_PORT))
+            if PORT_MIN <= value <= PORT_MAX:
+                return value
+        except (TypeError, ValueError):
+            pass
+        return DEFAULT_PORT
+
+
+_instance = None
+
+
+def get_config():
+    """공유 Config 싱글턴 (GUI·API가 동일 인스턴스 사용)."""
+    global _instance
+    if _instance is None:
+        _instance = Config()
+    return _instance

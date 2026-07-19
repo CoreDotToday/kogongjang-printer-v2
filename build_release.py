@@ -70,6 +70,7 @@ def build_exe():
         "--include-module=win32api",
         "--include-module=win32con",
         "--include-module=pywintypes",
+        "--include-package=app",
         "--include-package=customtkinter",
         "--include-package-data=customtkinter",
         # tkinter 플러그인

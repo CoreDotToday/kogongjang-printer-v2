@@ -59,12 +59,16 @@ class PrinterAPILauncher:
 
         # 아이콘 설정
         try:
-            base_path = os.path.dirname(os.path.abspath(__file__))
-            icon_path = os.path.join(base_path, 'printer.ico')
-            if not os.path.exists(icon_path):
-                icon_path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'printer.ico')
-            if os.path.exists(icon_path):
-                self.root.iconbitmap(icon_path)
+            candidates = [
+                os.path.dirname(os.path.abspath(__file__)),                  # app/ (소스 실행)
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),  # 패키지 부모 = onefile 추출 루트
+                os.path.dirname(os.path.abspath(sys.argv[0])),               # exe 배포 디렉토리
+            ]
+            for base in candidates:
+                icon_path = os.path.join(base, 'printer.ico')
+                if os.path.exists(icon_path):
+                    self.root.iconbitmap(icon_path)
+                    break
         except Exception as e:
             logger.debug("아이콘 로드 실패: %s", e)
 
@@ -210,6 +214,7 @@ class PrinterAPILauncher:
     def refresh_printers(self):
         """프린터 목록 새로고침"""
         self._append_log("\n프린터 목록을 새로고침합니다...\n")
+        self._printers_loaded = False   # 수동 새로고침은 목록 불변이어도 결과 로그 출력
         self.load_printers()
 
     def setup_ui(self):

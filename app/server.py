@@ -69,6 +69,11 @@ class UvicornServer:
             log = logging.getLogger(name)
             log.handlers = [handler]
             log.propagate = False
+        # app 패키지 로거(jobs/printing의 인쇄 실패 경고 등)도 GUI 로그로 전달.
+        # propagate는 유지 — root(stderr → error.log) 경로 보존.
+        app_logger = logging.getLogger("app")
+        app_logger.handlers = [handler]
+        app_logger.propagate = True
 
     def _run(self):
         config = uvicorn.Config(

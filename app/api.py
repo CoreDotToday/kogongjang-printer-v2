@@ -200,17 +200,35 @@ async def print_template(request: Request):
 
     printer = form.get("printer")
     printer = printer.strip() if isinstance(printer, str) else ""
-    target_printer = printer or get_selected_printer() or printing.get_default_printer()
-    if not target_printer:
-        raise HTTPException(status_code=400, detail="사용 가능한 프린터가 없습니다.")
-    if not printing.printer_exists(target_printer):
-        raise HTTPException(status_code=400, detail=f"프린터를 찾을 수 없습니다: {target_printer}")
 
+    def _resolve_printer():
+        target = printer or get_selected_printer() or printing.get_default_printer()
+        if not target:
+            return None, "사용 가능한 프린터가 없습니다."
+        if not printing.printer_exists(target):
+            return None, f"프린터를 찾을 수 없습니다: {target}"
+        return target, None
+
+    target_printer, printer_error = await run_in_threadpool(_resolve_printer)
+    if printer_error:
+        raise HTTPException(status_code=400, detail=printer_error)
+
+    element_types = {el["param"]: el["type"] for el in template["elements"]}
     params = {}
     for key, value in form.multi_items():
         if key in ("template", "printer"):
             continue
-        params[key] = value if isinstance(value, str) else await value.read()
+        if isinstance(value, str):
+            params[key] = value
+            continue
+        data = await value.read()
+        if element_types.get(key) in ("text", "qr"):
+            try:
+                data = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise HTTPException(status_code=400,
+                                    detail=f"텍스트 파라미터를 UTF-8로 해석할 수 없습니다: {key}")
+        params[key] = data
 
     try:
         tmp_path = await run_in_threadpool(_render_to_png_file, template, params)

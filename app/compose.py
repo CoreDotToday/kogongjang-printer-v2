@@ -100,7 +100,8 @@ def _wrap_lines(draw, text, font, max_width):
                 cut -= 1
             lines.append(current[:cut])
             current = current[cut:]
-        lines.append(current)
+        if current or not raw_line:
+            lines.append(current)
     return lines
 
 

@@ -49,8 +49,11 @@ def _search_dirs(kind):
 
 def resolve_asset(kind, filename):
     """data/<kind>/ 우선, 번들 assets/<kind>/ 폴백. 없으면 None."""
-    if not filename or os.path.sep in filename or "/" in filename or "\\" in filename:
-        return None   # 경로 조작 방지 — 파일명만 허용
+    if (not filename
+            or os.path.basename(filename) != filename
+            or ":" in filename
+            or filename in (".", "..")):
+        return None   # 경로 조작 방지 — 순수 파일명만 허용
     for base in _search_dirs(kind):
         path = os.path.join(base, filename)
         if os.path.exists(path):

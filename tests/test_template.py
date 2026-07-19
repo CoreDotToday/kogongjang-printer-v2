@@ -119,6 +119,10 @@ class TemplateFilesTest(unittest.TestCase):
         with self.assertRaises(tpl.TemplateNotFound):
             tpl.load_template("없음")
 
+    def test_resolve_asset_rejects_path_tricks(self):
+        for bad in ("../x.json", "a/b.json", "a\\b.json", "C:evil.json", "..", "."):
+            self.assertIsNone(tpl.resolve_asset("templates", bad))
+
     def test_list_templates_skips_invalid(self):
         self._write(self.data, "정상", minimal_template())
         self._write(self.data, "고장", {"elements": "broken"})

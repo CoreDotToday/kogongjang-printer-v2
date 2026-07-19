@@ -4,5 +4,6 @@ python-multipart>=0.0.6
 pillow>=10.1.0
 pywin32>=306
 customtkinter
+qrcode
 nuitka
 ordered-set

@@ -13,6 +13,7 @@ import customtkinter as ctk
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import autostart, kiosk
+from . import template as tpl
 from .api import jobs, set_selected_printer
 from .changelog import CHANGELOG, parse_change
 from .config import get_config
@@ -100,6 +101,9 @@ class PrinterAPILauncher:
 
         # 비프린터 설정(포트·외부접속·키오스크)은 프린터 조회를 기다리지 않고 즉시 복원
         self._apply_saved_settings()
+
+        # 템플릿·배경·폰트 기본 자원 준비 (data/ 폴더)
+        tpl.ensure_default_data()
 
         # 인쇄 작업 워커 기동
         jobs.start()

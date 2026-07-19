@@ -80,6 +80,9 @@ def build_exe():
         "--include-module=win32con",
         "--include-module=pywintypes",
         "--include-package=app",
+        "--include-package=qrcode",
+        # 번들 자산 (템플릿·배경·폰트)
+        "--include-data-dir=assets=assets",
         "--include-package=customtkinter",
         "--include-package-data=customtkinter",
         # tkinter 플러그인

@@ -81,6 +81,7 @@ class PrinterAPILauncher:
         self.selected_printer = tk.StringVar()   # raw 이름만 저장 (콤보 표시값 아님)
         self._printer_statuses = {}              # name → (라벨, 색상키)
         self._printers_loading = False           # 백그라운드 조회 재진입 방지
+        self._printers_loaded = False   # 최초 조회 완료 여부
         self.auto_start_var = tk.BooleanVar(value=False)
 
         # 키오스크 관련 변수
@@ -146,7 +147,9 @@ class PrinterAPILauncher:
     def _apply_printer_data(self, printers, default_printer, statuses, then=None):
         """백그라운드 조회 결과를 GUI에 반영 (GUI 스레드에서 실행)."""
         self._printers_loading = False
-        changed = [p["name"] for p in printers] != self.available_printers
+        changed = (not self._printers_loaded
+                   or [p["name"] for p in printers] != self.available_printers)
+        self._printers_loaded = True
         self.available_printers = [p["name"] for p in printers]
         self._printer_statuses = statuses
 

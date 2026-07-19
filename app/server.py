@@ -14,7 +14,10 @@ logger = logging.getLogger(__name__)
 class HealthAccessFilter(logging.Filter):
     """/health 요청은 access 로그에서 제외 (폴링 스팸 방지)."""
     def filter(self, record):
-        return "/health" not in record.getMessage()
+        return "GET /health " not in record.getMessage()
+
+
+_health_filter = HealthAccessFilter()
 
 
 class QueueLogHandler(logging.Handler):
@@ -55,8 +58,9 @@ class UvicornServer:
         self.thread.start()
 
     def _setup_log_redirect(self):
-        health_filter = HealthAccessFilter()
-        logging.getLogger("uvicorn.access").addFilter(health_filter)
+        access_logger = logging.getLogger("uvicorn.access")
+        if _health_filter not in access_logger.filters:
+            access_logger.addFilter(_health_filter)
         if not self.log_callback:
             return
         handler = QueueLogHandler(self.log_callback)

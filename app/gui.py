@@ -2,6 +2,7 @@
 """customtkinter GUI 런처."""
 import copy
 import logging
+import math
 import os
 import queue
 import subprocess
@@ -14,7 +15,7 @@ from tkinter import filedialog
 from tkinter import messagebox
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw   # 가이드 박스 오버레이·썸네일용 (compose가 이미 PIL 의존)
+from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import autostart, kiosk
@@ -112,6 +113,7 @@ class PrinterAPILauncher:
         self._template_param_widgets = {}  # param → {"type", "widget"|"path_var"}
         self._template_busy = False        # 크게 보기/테스트 인쇄 재진입 방지
         self._working_template = None      # 편집 중 작업 사본 (deepcopy)
+        self._edit_element = None          # 편집 필드가 바인딩된 요소 (콤보 전환 시 플러시 대상)
         self._template_dirty = False       # 미저장 편집 여부
         self._suspend_traces = False       # 프로그램적 값 설정 중 trace 무시
         self._live_after_id = None         # 디바운스 예약 id
@@ -1048,6 +1050,8 @@ class PrinterAPILauncher:
         template = self._templates.get(name) if name else None
         self._working_template = copy.deepcopy(template) if template else None
         self._template_dirty = False
+        self._edit_element = None
+        self._live_generation += 1   # 이전 템플릿의 진행 중 렌더 폐기
 
         # 파라미터 폼 재구성 (기존 로직 + 라이브 미리보기 trace)
         for child in self.template_params_frame.winfo_children():
@@ -1064,7 +1068,10 @@ class PrinterAPILauncher:
                 self.element_combo.configure(values=[""])
                 self.element_combo.set("")
                 self._bg_var.set("(없음)")
-                self.preview_label.configure(image=None, text="(템플릿 없음)")
+                self.text_edit_frame.pack_forget()
+                for var in (self._el_x_var, self._el_y_var, self._el_w_var, self._el_h_var):
+                    var.set("")
+                self.preview_label.configure(image="", text="(템플릿 없음)")
                 return
 
             self._bg_var.set(self._working_template["background"] or "(없음)")
@@ -1125,7 +1132,14 @@ class PrinterAPILauncher:
 
     def _on_element_selected(self, _display=None):
         """선택 요소의 값을 편집 필드에 반영."""
+        # 이전 요소에 바인딩된 편집값을 먼저 반영 (디바운스 대기 중 유실 방지)
+        if self._edit_element is not None:
+            try:
+                self._parse_fields_into(self._edit_element)
+            except ValueError:
+                pass   # 무효 입력은 버림
         el = self._selected_element()
+        self._edit_element = el
         if el is None:
             return
         self._suspend_traces = True
@@ -1151,6 +1165,31 @@ class PrinterAPILauncher:
         self._template_dirty = True
         self._schedule_live_preview()
 
+    def _parse_fields_into(self, el):
+        """편집 필드 값을 주어진 요소에 반영. 잘못된 입력은 ValueError."""
+        try:
+            x = float(self._el_x_var.get()); y = float(self._el_y_var.get())
+            w = float(self._el_w_var.get()); h = float(self._el_h_var.get())
+        except ValueError:
+            raise ValueError("위치 값은 숫자(mm)여야 합니다")
+        if not all(math.isfinite(v) for v in (x, y, w, h)):
+            raise ValueError("위치 값이 유효한 수가 아닙니다")
+        if w <= 0 or h <= 0:
+            raise ValueError("W/H는 양수여야 합니다")
+        el["box_mm"] = [x, y, w, h]
+        if el["type"] == "text":
+            try:
+                size_pt = float(self._el_size_var.get())
+            except ValueError:
+                raise ValueError("글자 크기는 숫자(pt)여야 합니다")
+            if not math.isfinite(size_pt) or size_pt < 8:
+                raise ValueError("글자 크기는 8pt 이상이어야 합니다")
+            el["size_pt"] = size_pt
+            if self._el_font_var.get():
+                el["font"] = self._el_font_var.get()
+            el["align"] = self._el_align_var.get() or el["align"]
+            el["valign"] = self._el_valign_var.get() or el["valign"]
+
     def _apply_fields_to_working(self):
         """편집 필드 값을 작업 사본에 반영. 잘못된 입력은 ValueError."""
         template = self._working_template
@@ -1158,28 +1197,9 @@ class PrinterAPILauncher:
             raise ValueError("템플릿이 선택되지 않았습니다")
         bg = self._bg_var.get()
         template["background"] = None if bg in ("", "(없음)") else bg
-        el = self._selected_element()
+        el = self._edit_element or self._selected_element()
         if el is not None:
-            try:
-                x = float(self._el_x_var.get()); y = float(self._el_y_var.get())
-                w = float(self._el_w_var.get()); h = float(self._el_h_var.get())
-            except ValueError:
-                raise ValueError("위치 값은 숫자(mm)여야 합니다")
-            if w <= 0 or h <= 0:
-                raise ValueError("W/H는 양수여야 합니다")
-            el["box_mm"] = [x, y, w, h]
-            if el["type"] == "text":
-                try:
-                    size_pt = float(self._el_size_var.get())
-                except ValueError:
-                    raise ValueError("글자 크기는 숫자(pt)여야 합니다")
-                if size_pt < 8:
-                    raise ValueError("글자 크기는 8pt 이상이어야 합니다")
-                el["size_pt"] = size_pt
-                if self._el_font_var.get():
-                    el["font"] = self._el_font_var.get()
-                el["align"] = self._el_align_var.get() or el["align"]
-                el["valign"] = self._el_valign_var.get() or el["valign"]
+            self._parse_fields_into(el)
         return template
 
     def _save_layout(self):

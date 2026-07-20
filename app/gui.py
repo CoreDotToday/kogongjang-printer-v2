@@ -105,14 +105,14 @@ class PrinterAPILauncher:
         self._template_param_widgets = {} # param → {"type", "widget"|"path_var"}
         self._template_busy = False       # 렌더 중 재진입 방지
 
+        # 템플릿·배경·폰트 기본 자원 준비 (data/ 폴더)
+        tpl.ensure_default_data()
+
         # UI 초기화
         self.setup_ui()
 
         # 비프린터 설정(포트·외부접속·키오스크)은 프린터 조회를 기다리지 않고 즉시 복원
         self._apply_saved_settings()
-
-        # 템플릿·배경·폰트 기본 자원 준비 (data/ 폴더)
-        tpl.ensure_default_data()
 
         # 인쇄 작업 워커 기동
         jobs.start()
@@ -957,6 +957,12 @@ class PrinterAPILauncher:
                     font=ctk.CTkFont(family="맑은 고딕", size=11),
                     fg_color="gray25", hover_color="gray35", width=80, corner_radius=6
                 ).pack(side='left', padx=2)
+                ctk.CTkButton(
+                    row, text="지우기",
+                    command=lambda v=path_var: v.set(""),
+                    font=ctk.CTkFont(family="맑은 고딕", size=11),
+                    fg_color="gray25", hover_color="gray35", width=50, corner_radius=6
+                ).pack(side='left', padx=2)
                 ctk.CTkLabel(
                     row, textvariable=path_var, anchor='w',
                     font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray"
@@ -1039,11 +1045,15 @@ class PrinterAPILauncher:
             if error:
                 messagebox.showwarning("미리보기 실패", error)
                 return
-            fd, path = tempfile.mkstemp(suffix=".png")
-            os.close(fd)
-            image.save(path, "PNG")
-            self._append_log(f"미리보기 생성: {template['name']} → {path}\n")
-            self._open_path(path)
+            try:
+                fd, path = tempfile.mkstemp(suffix=".png")
+                os.close(fd)
+                image.save(path, "PNG")
+                self._append_log(f"미리보기 생성: {template['name']} → {path}\n")
+                self._open_path(path)
+            except Exception as e:
+                logger.warning("미리보기 결과 처리 실패: %s", e)
+                messagebox.showerror("오류", f"결과 처리 중 오류가 발생했습니다.\n{e}")
 
         self._run_template_render(preview_template, on_done)
 
@@ -1062,11 +1072,15 @@ class PrinterAPILauncher:
             if error:
                 messagebox.showwarning("인쇄 실패", error)
                 return
-            fd, path = tempfile.mkstemp(suffix=".png")
-            os.close(fd)
-            image.save(path, "PNG", dpi=(template["dpi"], template["dpi"]))
-            job_id = jobs.submit(path, printer, filename=f"{template['name']}.png")
-            self._append_log(f"테스트 인쇄 제출: {template['name']} → {printer} (job {job_id[:8]})\n")
+            try:
+                fd, path = tempfile.mkstemp(suffix=".png")
+                os.close(fd)
+                image.save(path, "PNG", dpi=(template["dpi"], template["dpi"]))
+                job_id = jobs.submit(path, printer, filename=f"{template['name']}.png")
+                self._append_log(f"테스트 인쇄 제출: {template['name']} → {printer} (job {job_id[:8]})\n")
+            except Exception as e:
+                logger.warning("테스트 인쇄 결과 처리 실패: %s", e)
+                messagebox.showerror("오류", f"결과 처리 중 오류가 발생했습니다.\n{e}")
 
         self._run_template_render(template, on_done)
 

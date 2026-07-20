@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """customtkinter GUI 런처."""
+import copy
 import logging
 import os
 import queue
@@ -13,6 +14,7 @@ from tkinter import filedialog
 from tkinter import messagebox
 
 import customtkinter as ctk
+from PIL import Image, ImageDraw   # 가이드 박스 오버레이·썸네일용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import autostart, kiosk
@@ -41,6 +43,11 @@ MAX_LOG_LINES = 1000          # GUI 로그 최대 줄 수 (링 버퍼)
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
 SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
+
+LIVE_PREVIEW_DEBOUNCE_MS = 300   # 편집 중 미리보기 재렌더 디바운스
+LIVE_PREVIEW_DPI = 72            # 내장 미리보기 렌더 해상도 (A4 → 595×842px)
+PREVIEW_MAX_W = 250              # 미리보기 표시 최대 폭(px)
+PREVIEW_MAX_H = 340              # 미리보기 표시 최대 높이(px)
 
 
 def create_labeled_frame(parent, title):
@@ -101,9 +108,26 @@ class PrinterAPILauncher:
         self._saved_urls = []
 
         # 템플릿 탭 상태
-        self._templates = {}              # name → 정규화된 템플릿
-        self._template_param_widgets = {} # param → {"type", "widget"|"path_var"}
-        self._template_busy = False       # 렌더 중 재진입 방지
+        self._templates = {}               # name → 정규화된 템플릿 (id 포함)
+        self._template_param_widgets = {}  # param → {"type", "widget"|"path_var"}
+        self._template_busy = False        # 크게 보기/테스트 인쇄 재진입 방지
+        self._working_template = None      # 편집 중 작업 사본 (deepcopy)
+        self._template_dirty = False       # 미저장 편집 여부
+        self._suspend_traces = False       # 프로그램적 값 설정 중 trace 무시
+        self._live_after_id = None         # 디바운스 예약 id
+        self._live_generation = 0          # 낡은 렌더 폐기용 세대 토큰
+        self._preview_ctk_image = None     # CTkImage 참조 유지 (GC 방지)
+        # 요소 편집 필드 변수
+        self._el_x_var = tk.StringVar(); self._el_y_var = tk.StringVar()
+        self._el_w_var = tk.StringVar(); self._el_h_var = tk.StringVar()
+        self._el_size_var = tk.StringVar(); self._el_font_var = tk.StringVar()
+        self._el_align_var = tk.StringVar(); self._el_valign_var = tk.StringVar()
+        self._bg_var = tk.StringVar()
+        self._guide_var = tk.BooleanVar(value=True)
+        for var in (self._el_x_var, self._el_y_var, self._el_w_var, self._el_h_var,
+                    self._el_size_var, self._el_font_var, self._el_align_var,
+                    self._el_valign_var, self._bg_var):
+            var.trace_add("write", lambda *_: self._on_edit_field_changed())
 
         # 템플릿·배경·폰트 기본 자원 준비 (data/ 폴더)
         tpl.ensure_default_data()
@@ -565,7 +589,7 @@ class PrinterAPILauncher:
         select_row.pack(fill='x', padx=10, pady=(8, 4))
         ctk.CTkLabel(select_row, text="템플릿:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
         self.template_combo = ctk.CTkComboBox(
-            select_row, state='readonly', width=220,
+            select_row, state='readonly', width=200,
             font=ctk.CTkFont(family="맑은 고딕", size=12),
             command=self._on_template_selected
         )
@@ -577,34 +601,103 @@ class PrinterAPILauncher:
             width=80, corner_radius=6
         ).pack(side='left', padx=5)
 
-        # 파라미터 입력 영역 (템플릿 선택 시 동적 생성)
-        self.template_params_frame = ctk.CTkFrame(parent, fg_color="transparent")
-        self.template_params_frame.pack(fill='x', padx=10, pady=4)
+        body = ctk.CTkFrame(parent, fg_color="transparent")
+        body.pack(fill='both', expand=True, padx=10, pady=4)
 
-        action_row = ctk.CTkFrame(parent, fg_color="transparent")
-        action_row.pack(fill='x', padx=10, pady=4)
+        # ── 좌열: 편집 컨트롤 (스크롤) ──
+        left = ctk.CTkScrollableFrame(body, width=360, fg_color="transparent")
+        left.pack(side='left', fill='both', expand=True)
+
+        f11 = ctk.CTkFont(family="맑은 고딕", size=11)
+        f12 = ctk.CTkFont(family="맑은 고딕", size=12)
+
+        bg_row = ctk.CTkFrame(left, fg_color="transparent")
+        bg_row.pack(fill='x', pady=2)
+        ctk.CTkLabel(bg_row, text="배경:", width=60, anchor='w', font=f12).pack(side='left', padx=2)
+        self.bg_combo = ctk.CTkComboBox(bg_row, state='readonly', width=230, font=f11,
+                                        variable=self._bg_var)
+        self.bg_combo.pack(side='left', padx=2)
+
+        el_row = ctk.CTkFrame(left, fg_color="transparent")
+        el_row.pack(fill='x', pady=2)
+        ctk.CTkLabel(el_row, text="요소:", width=60, anchor='w', font=f12).pack(side='left', padx=2)
+        self.element_combo = ctk.CTkComboBox(el_row, state='readonly', width=230, font=f11,
+                                             command=self._on_element_selected)
+        self.element_combo.pack(side='left', padx=2)
+
+        pos_row = ctk.CTkFrame(left, fg_color="transparent")
+        pos_row.pack(fill='x', pady=2)
+        self._pos_row = pos_row   # text_edit_frame 재-pack 시 기준 위젯
+        ctk.CTkLabel(pos_row, text="위치(mm):", width=60, anchor='w', font=f11).pack(side='left', padx=2)
+        for label, var in (("X", self._el_x_var), ("Y", self._el_y_var),
+                           ("W", self._el_w_var), ("H", self._el_h_var)):
+            ctk.CTkLabel(pos_row, text=label, font=f11).pack(side='left', padx=(6, 1))
+            ctk.CTkEntry(pos_row, textvariable=var, width=52, font=f11).pack(side='left')
+
+        # text 요소 전용 (선택 요소가 text가 아니면 pack_forget)
+        self.text_edit_frame = ctk.CTkFrame(left, fg_color="transparent")
+        self.text_edit_frame.pack(fill='x', pady=2)
+        ctk.CTkLabel(self.text_edit_frame, text="크기(pt):", width=60, anchor='w', font=f11).pack(side='left', padx=2)
+        ctk.CTkEntry(self.text_edit_frame, textvariable=self._el_size_var, width=52, font=f11).pack(side='left')
+        ctk.CTkLabel(self.text_edit_frame, text="폰트:", font=f11).pack(side='left', padx=(8, 1))
+        self.font_combo = ctk.CTkComboBox(self.text_edit_frame, state='readonly', width=130,
+                                          font=f11, variable=self._el_font_var)
+        self.font_combo.pack(side='left')
+        ctk.CTkLabel(self.text_edit_frame, text="정렬:", font=f11).pack(side='left', padx=(8, 1))
+        ctk.CTkComboBox(self.text_edit_frame, state='readonly', width=70, font=f11,
+                        values=["left", "center", "right"],
+                        variable=self._el_align_var).pack(side='left')
+        ctk.CTkComboBox(self.text_edit_frame, state='readonly', width=75, font=f11,
+                        values=["top", "middle", "bottom"],
+                        variable=self._el_valign_var).pack(side='left', padx=(4, 0))
+
+        opt_row = ctk.CTkFrame(left, fg_color="transparent")
+        opt_row.pack(fill='x', pady=2)
+        ctk.CTkCheckBox(opt_row, text="영역 가이드 표시", variable=self._guide_var,
+                        command=self._schedule_live_preview, font=f11).pack(side='left', padx=2)
+        ctk.CTkButton(opt_row, text="레이아웃 저장", command=self._save_layout,
+                      font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+                      fg_color="#4CAF50", hover_color="#66BB6A",
+                      width=110, corner_radius=6).pack(side='right', padx=2)
+
+        ctk.CTkLabel(left, text="─ 인쇄 파라미터 (미리보기 샘플값 겸용) ─",
+                     font=f11, text_color="gray").pack(pady=(8, 0))
+        self.template_params_frame = ctk.CTkFrame(left, fg_color="transparent")
+        self.template_params_frame.pack(fill='x', pady=2)
+
+        action_row = ctk.CTkFrame(left, fg_color="transparent")
+        action_row.pack(fill='x', pady=4)
         self.template_preview_button = ctk.CTkButton(
-            action_row, text="미리보기", command=self._template_preview,
+            action_row, text="크게 보기", command=self._template_preview,
             font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            fg_color="#2196F3", hover_color="#42A5F5", width=110, corner_radius=6
+            fg_color="#2196F3", hover_color="#42A5F5", width=100, corner_radius=6
         )
-        self.template_preview_button.pack(side='left', padx=5)
+        self.template_preview_button.pack(side='left', padx=3)
         self.template_print_button = ctk.CTkButton(
             action_row, text="테스트 인쇄", command=self._template_test_print,
             font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            fg_color="#4CAF50", hover_color="#66BB6A", width=110, corner_radius=6
+            fg_color="#4CAF50", hover_color="#66BB6A", width=100, corner_radius=6
         )
-        self.template_print_button.pack(side='left', padx=5)
+        self.template_print_button.pack(side='left', padx=3)
 
-        folder_row = ctk.CTkFrame(parent, fg_color="transparent")
-        folder_row.pack(fill='x', padx=10, pady=(4, 8))
+        folder_row = ctk.CTkFrame(left, fg_color="transparent")
+        folder_row.pack(fill='x', pady=(0, 4))
         for label, kind in (("템플릿 폴더", "templates"), ("배경 폴더", "backgrounds"), ("폰트 폴더", "fonts")):
-            ctk.CTkButton(
-                folder_row, text=label,
-                command=lambda k=kind: self._open_data_folder(k),
-                font=ctk.CTkFont(family="맑은 고딕", size=11),
-                fg_color="gray25", hover_color="gray35", width=90, corner_radius=6
-            ).pack(side='left', padx=4)
+            ctk.CTkButton(folder_row, text=label,
+                          command=lambda k=kind: self._open_data_folder(k),
+                          font=f11, fg_color="gray25", hover_color="gray35",
+                          width=85, corner_radius=6).pack(side='left', padx=3)
+
+        # ── 우열: 내장 미리보기 ──
+        right = ctk.CTkFrame(body, fg_color="gray17", corner_radius=8)
+        right.pack(side='left', fill='y', padx=(8, 0))
+        ctk.CTkLabel(right, text="미리보기", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold")).pack(pady=(8, 2))
+        self.preview_label = ctk.CTkLabel(right, text="(템플릿 없음)", width=PREVIEW_MAX_W,
+                                          height=PREVIEW_MAX_H, font=f11, text_color="gray")
+        self.preview_label.pack(padx=10, pady=4)
+        self.preview_status = ctk.CTkLabel(right, text="", font=ctk.CTkFont(family="맑은 고딕", size=10),
+                                           text_color="gray", wraplength=PREVIEW_MAX_W)
+        self.preview_status.pack(pady=(0, 8))
 
         self._refresh_templates()
 
@@ -912,6 +1005,8 @@ class PrinterAPILauncher:
 
     def _refresh_templates(self):
         """템플릿 목록을 백그라운드에서 로드해 콤보 갱신."""
+        if not self._confirm_discard_changes():
+            return
         def worker():
             try:
                 templates = {t["name"]: t for t in tpl.list_templates()}
@@ -934,45 +1029,244 @@ class PrinterAPILauncher:
             self.template_combo.set("(템플릿 없음)")
             self._on_template_selected(None)
 
+    def _confirm_discard_changes(self):
+        """미저장 편집이 있으면 확인. True=계속 진행."""
+        if not self._template_dirty:
+            return True
+        if messagebox.askyesno("변경 사항", "저장하지 않은 레이아웃 변경이 있습니다. 버리고 계속할까요?"):
+            self._template_dirty = False
+            return True
+        return False
+
     def _on_template_selected(self, name):
-        """파라미터 입력 행을 템플릿 스키마에 맞춰 재생성."""
+        """작업 사본 생성 + 편집 필드·파라미터 폼 재구성."""
+        if not self._confirm_discard_changes():
+            # 콤보 표시를 현재 작업 사본으로 되돌림
+            if self._working_template is not None:
+                self.template_combo.set(self._working_template["name"])
+            return
+        template = self._templates.get(name) if name else None
+        self._working_template = copy.deepcopy(template) if template else None
+        self._template_dirty = False
+
+        # 파라미터 폼 재구성 (기존 로직 + 라이브 미리보기 trace)
         for child in self.template_params_frame.winfo_children():
             child.destroy()
         self._template_param_widgets = {}
-        template = self._templates.get(name) if name else None
-        if template is None:
-            return
-        for el in template["elements"]:
-            row = ctk.CTkFrame(self.template_params_frame, fg_color="transparent")
-            row.pack(fill='x', pady=2)
-            suffix = " *" if el["required"] else ""
-            ctk.CTkLabel(
-                row, text=f"{el['param']}{suffix} ({el['type']})", width=140, anchor='w',
-                font=ctk.CTkFont(family="맑은 고딕", size=12)
-            ).pack(side='left', padx=5)
-            if el["type"] == "image":
-                path_var = tk.StringVar()
-                ctk.CTkButton(
-                    row, text="파일 선택",
-                    command=lambda v=path_var: self._pick_image_file(v),
-                    font=ctk.CTkFont(family="맑은 고딕", size=11),
-                    fg_color="gray25", hover_color="gray35", width=80, corner_radius=6
-                ).pack(side='left', padx=2)
-                ctk.CTkButton(
-                    row, text="지우기",
-                    command=lambda v=path_var: v.set(""),
-                    font=ctk.CTkFont(family="맑은 고딕", size=11),
-                    fg_color="gray25", hover_color="gray35", width=50, corner_radius=6
-                ).pack(side='left', padx=2)
+
+        self._suspend_traces = True
+        try:
+            bg_values = ["(없음)"] + tpl.list_assets("backgrounds")
+            self.bg_combo.configure(values=bg_values)
+            self.font_combo.configure(values=tpl.list_assets("fonts") or [""])
+
+            if self._working_template is None:
+                self.element_combo.configure(values=[""])
+                self.element_combo.set("")
+                self._bg_var.set("(없음)")
+                self.preview_label.configure(image=None, text="(템플릿 없음)")
+                return
+
+            self._bg_var.set(self._working_template["background"] or "(없음)")
+
+            element_labels = [f"{el['param']} ({el['type']})" for el in self._working_template["elements"]]
+            self.element_combo.configure(values=element_labels)
+            self.element_combo.set(element_labels[0])
+
+            for el in self._working_template["elements"]:
+                row = ctk.CTkFrame(self.template_params_frame, fg_color="transparent")
+                row.pack(fill='x', pady=2)
+                suffix = " *" if el["required"] else ""
                 ctk.CTkLabel(
-                    row, textvariable=path_var, anchor='w',
-                    font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray"
-                ).pack(side='left', padx=5, fill='x', expand=True)
-                self._template_param_widgets[el["param"]] = {"type": "image", "path_var": path_var}
+                    row, text=f"{el['param']}{suffix} ({el['type']})", width=130, anchor='w',
+                    font=ctk.CTkFont(family="맑은 고딕", size=12)
+                ).pack(side='left', padx=5)
+                if el["type"] == "image":
+                    path_var = tk.StringVar()
+                    path_var.trace_add("write", lambda *_: self._schedule_live_preview())
+                    ctk.CTkButton(
+                        row, text="파일 선택",
+                        command=lambda v=path_var: self._pick_image_file(v),
+                        font=ctk.CTkFont(family="맑은 고딕", size=11),
+                        fg_color="gray25", hover_color="gray35", width=75, corner_radius=6
+                    ).pack(side='left', padx=2)
+                    ctk.CTkButton(
+                        row, text="지우기",
+                        command=lambda v=path_var: v.set(""),
+                        font=ctk.CTkFont(family="맑은 고딕", size=11),
+                        fg_color="gray25", hover_color="gray35", width=50, corner_radius=6
+                    ).pack(side='left', padx=2)
+                    ctk.CTkLabel(
+                        row, textvariable=path_var, anchor='w',
+                        font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray"
+                    ).pack(side='left', padx=5, fill='x', expand=True)
+                    self._template_param_widgets[el["param"]] = {"type": "image", "path_var": path_var}
+                else:
+                    text_var = tk.StringVar()
+                    text_var.trace_add("write", lambda *_: self._schedule_live_preview())
+                    entry = ctk.CTkEntry(row, textvariable=text_var,
+                                         font=ctk.CTkFont(family="맑은 고딕", size=12), width=200)
+                    entry.pack(side='left', padx=2)
+                    self._template_param_widgets[el["param"]] = {"type": el["type"], "widget": entry}
+        finally:
+            self._suspend_traces = False
+
+        self._on_element_selected(self.element_combo.get())
+
+    def _selected_element(self):
+        """요소 콤보의 현재 선택에 해당하는 작업 사본 요소. 없으면 None."""
+        if self._working_template is None:
+            return None
+        display = self.element_combo.get()
+        for el in self._working_template["elements"]:
+            if f"{el['param']} ({el['type']})" == display:
+                return el
+        return None
+
+    def _on_element_selected(self, _display=None):
+        """선택 요소의 값을 편집 필드에 반영."""
+        el = self._selected_element()
+        if el is None:
+            return
+        self._suspend_traces = True
+        try:
+            x, y, w, h = el["box_mm"]
+            self._el_x_var.set(f"{x:g}"); self._el_y_var.set(f"{y:g}")
+            self._el_w_var.set(f"{w:g}"); self._el_h_var.set(f"{h:g}")
+            if el["type"] == "text":
+                self.text_edit_frame.pack(fill='x', pady=2, after=self._pos_row)
+                self._el_size_var.set(f"{el['size_pt']:g}")
+                self._el_font_var.set(el["font"])
+                self._el_align_var.set(el["align"])
+                self._el_valign_var.set(el["valign"])
             else:
-                entry = ctk.CTkEntry(row, font=ctk.CTkFont(family="맑은 고딕", size=12), width=260)
-                entry.pack(side='left', padx=2)
-                self._template_param_widgets[el["param"]] = {"type": el["type"], "widget": entry}
+                self.text_edit_frame.pack_forget()
+        finally:
+            self._suspend_traces = False
+        self._schedule_live_preview()
+
+    def _on_edit_field_changed(self):
+        if self._suspend_traces:
+            return
+        self._template_dirty = True
+        self._schedule_live_preview()
+
+    def _apply_fields_to_working(self):
+        """편집 필드 값을 작업 사본에 반영. 잘못된 입력은 ValueError."""
+        template = self._working_template
+        if template is None:
+            raise ValueError("템플릿이 선택되지 않았습니다")
+        bg = self._bg_var.get()
+        template["background"] = None if bg in ("", "(없음)") else bg
+        el = self._selected_element()
+        if el is not None:
+            try:
+                x = float(self._el_x_var.get()); y = float(self._el_y_var.get())
+                w = float(self._el_w_var.get()); h = float(self._el_h_var.get())
+            except ValueError:
+                raise ValueError("위치 값은 숫자(mm)여야 합니다")
+            if w <= 0 or h <= 0:
+                raise ValueError("W/H는 양수여야 합니다")
+            el["box_mm"] = [x, y, w, h]
+            if el["type"] == "text":
+                try:
+                    size_pt = float(self._el_size_var.get())
+                except ValueError:
+                    raise ValueError("글자 크기는 숫자(pt)여야 합니다")
+                if size_pt < 8:
+                    raise ValueError("글자 크기는 8pt 이상이어야 합니다")
+                el["size_pt"] = size_pt
+                if self._el_font_var.get():
+                    el["font"] = self._el_font_var.get()
+                el["align"] = self._el_align_var.get() or el["align"]
+                el["valign"] = self._el_valign_var.get() or el["valign"]
+        return template
+
+    def _save_layout(self):
+        if self._working_template is None:
+            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
+            return
+        try:
+            template = self._apply_fields_to_working()
+            saved = tpl.save_template(template["id"], template)
+        except ValueError as e:   # TemplateError 포함 (ValueError 상속)
+            messagebox.showerror("저장 실패", str(e))
+            return
+        self._templates[saved["name"]] = saved
+        self._working_template = copy.deepcopy(saved)
+        self._template_dirty = False
+        self._append_log(f"템플릿 레이아웃 저장됨: data/templates/{saved['id']}.json\n")
+        self.preview_status.configure(text="저장됨", text_color="#4CAF50")
+
+    def _schedule_live_preview(self):
+        """디바운싱 — 연속 변경은 마지막 한 번만 렌더."""
+        if self._live_after_id is not None:
+            try:
+                self.root.after_cancel(self._live_after_id)
+            except Exception:
+                pass
+        self._live_after_id = self.root.after(LIVE_PREVIEW_DEBOUNCE_MS, self._update_live_preview)
+
+    def _update_live_preview(self):
+        self._live_after_id = None
+        if not hasattr(self, "preview_status"):
+            return   # setup_ui 완료 전 trace로 예약된 경우 방어
+        if self._working_template is None:
+            return
+        try:
+            template = self._apply_fields_to_working()
+        except ValueError as e:
+            self.preview_status.configure(text=f"입력값 확인 필요: {e}", text_color="#FFB454")
+            return   # 직전 미리보기 유지
+
+        try:
+            params = self._collect_template_params()
+        except OSError as e:
+            self.preview_status.configure(text=f"이미지 파일 오류: {e}", text_color="#FFB454")
+            return
+        # 필수 text 파라미터가 비어 있으면 샘플값으로 미리보기 (인쇄에는 적용 안 됨)
+        for el in template["elements"]:
+            if el["type"] == "text" and el["required"] and not params.get(el["param"]):
+                params[el["param"]] = "홍길동"
+
+        self._live_generation += 1
+        gen = self._live_generation
+        preview_tpl = {**copy.deepcopy(template), "dpi": LIVE_PREVIEW_DPI}
+        guide_el = self._selected_element() if self._guide_var.get() else None
+        guide_box = list(guide_el["box_mm"]) if guide_el else None
+
+        def worker():
+            try:
+                img = compose.render(preview_tpl, params)
+                if guide_box:
+                    draw = ImageDraw.Draw(img)
+                    x = tpl.mm_to_px(guide_box[0], LIVE_PREVIEW_DPI)
+                    y = tpl.mm_to_px(guide_box[1], LIVE_PREVIEW_DPI)
+                    w = tpl.mm_to_px(guide_box[2], LIVE_PREVIEW_DPI)
+                    h = tpl.mm_to_px(guide_box[3], LIVE_PREVIEW_DPI)
+                    draw.rectangle([x, y, x + w - 1, y + h - 1], outline=(220, 60, 60), width=1)
+                error = None
+            except tpl.TemplateParamError as e:
+                img, error = None, str(e)
+            except Exception as e:
+                logger.warning("라이브 미리보기 렌더 실패: %s", e)
+                img, error = None, f"렌더 오류: {e}"
+            self.root.after(0, lambda: self._apply_live_preview(gen, img, error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_live_preview(self, gen, img, error):
+        if gen != self._live_generation:
+            return   # 더 새로운 렌더가 예약/완료됨
+        if error:
+            self.preview_status.configure(text=f"입력값 확인 필요: {error}", text_color="#FFB454")
+            return
+        scale = min(PREVIEW_MAX_W / img.width, PREVIEW_MAX_H / img.height)
+        size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
+        self._preview_ctk_image = ctk.CTkImage(light_image=img, dark_image=img, size=size)
+        self.preview_label.configure(image=self._preview_ctk_image, text="")
+        self.preview_status.configure(
+            text="실제 인쇄와 동일 렌더러 · 저해상도 표시", text_color="gray")
 
     def _pick_image_file(self, path_var):
         path = filedialog.askopenfilename(
@@ -981,13 +1275,6 @@ class PrinterAPILauncher:
         )
         if path:
             path_var.set(path)
-
-    def _selected_template(self):
-        name = self.template_combo.get()
-        template = self._templates.get(name)
-        if template is None:
-            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
-        return template
 
     def _collect_template_params(self):
         """입력 위젯에서 파라미터 dict 구성. 이미지 파일은 bytes로 읽는다."""
@@ -1037,8 +1324,13 @@ class PrinterAPILauncher:
         self.template_print_button.configure(state='normal')
 
     def _template_preview(self):
-        template = self._selected_template()
-        if template is None:
+        if self._working_template is None:
+            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
+            return
+        try:
+            template = copy.deepcopy(self._apply_fields_to_working())
+        except ValueError as e:
+            messagebox.showwarning("입력 오류", str(e))
             return
         preview_template = {**template, "dpi": 150}
 
@@ -1059,8 +1351,13 @@ class PrinterAPILauncher:
         self._run_template_render(preview_template, on_done)
 
     def _template_test_print(self):
-        template = self._selected_template()
-        if template is None:
+        if self._working_template is None:
+            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
+            return
+        try:
+            template = copy.deepcopy(self._apply_fields_to_working())
+        except ValueError as e:
+            messagebox.showwarning("입력 오류", str(e))
             return
         printer = self.selected_printer.get()
         if not printer:

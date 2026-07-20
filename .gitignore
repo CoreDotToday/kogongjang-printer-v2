@@ -5,3 +5,5 @@ dist/
 release/
 error.log
 *.pdb
+config.json
+data/

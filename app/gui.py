@@ -3,16 +3,20 @@
 import logging
 import os
 import queue
+import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import webbrowser
+from tkinter import filedialog
 from tkinter import messagebox
 
 import customtkinter as ctk
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import autostart, kiosk
+from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
 from .changelog import CHANGELOG, parse_change
@@ -95,6 +99,11 @@ class PrinterAPILauncher:
         self.kiosk_auto_open_var = tk.BooleanVar(value=False)
         self.kiosk_zoom_var = tk.StringVar(value="100")
         self._saved_urls = []
+
+        # 템플릿 탭 상태
+        self._templates = {}              # name → 정규화된 템플릿
+        self._template_param_widgets = {} # param → {"type", "widget"|"path_var"}
+        self._template_busy = False       # 렌더 중 재진입 방지
 
         # UI 초기화
         self.setup_ui()
@@ -257,192 +266,12 @@ class PrinterAPILauncher:
         version_inline.pack(side='left')
         version_inline.bind("<Button-1>", lambda e: self._show_changelog())
 
-        # 포트 설정
-        ctk.CTkLabel(info_frame, text="   포트:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=(10, 2))
-        self.port_entry = ctk.CTkEntry(
-            info_frame,
-            textvariable=self.port_var,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=70
-        )
-        self.port_entry.pack(side='left', padx=2)
-        ctk.CTkButton(
-            info_frame,
-            text="저장",
-            command=self._save_port,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
-            width=60,
-            corner_radius=6
-        ).pack(side='left', padx=2)
-
-        # 프린터 선택 프레임
-        printer_frame = create_labeled_frame(self.root, "프린터 설정")
-        printer_frame.pack(fill='x', padx=10, pady=5)
-
-        printer_select_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
-        printer_select_frame.pack(fill='x', padx=10, pady=8)
-
-        ctk.CTkLabel(printer_select_frame, text="선택된 프린터:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
-
-        # variable= 바인딩하지 않음 — 콤보는 "이름 · 상태" 표시용,
-        # self.selected_printer는 raw 이름 유지 (_on_printer_changed에서 동기화)
-        self.printer_combo = ctk.CTkComboBox(
-            printer_select_frame,
-            state='readonly',
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=280,
-            command=self._on_printer_changed
-        )
-        self.printer_combo.pack(side='left', padx=5)
-
-        ctk.CTkButton(
-            printer_select_frame,
-            text="새로고침",
-            command=self.refresh_printers,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#FFC107",
-            text_color="black",
-            hover_color="#FFD54F",
-            width=80,
-            corner_radius=6
-        ).pack(side='left', padx=5)
-
-        # 선택된 프린터 상태 라벨 ("● 준비됨" 등)
-        self.printer_status_label = ctk.CTkLabel(
-            printer_frame,
-            text="",
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            text_color="gray",
-            anchor='w'
-        )
-        self.printer_status_label.pack(fill='x', padx=16, pady=(0, 2))
-
-        ctk.CTkLabel(
-            printer_frame,
-            text="※ API 요청 시 프린터를 지정하지 않으면 위에서 선택된 프린터가 기본값으로 사용됩니다. 상태는 '새로고침'으로 갱신됩니다.",
-            font=ctk.CTkFont(family="맑은 고딕", size=11),
-            text_color="gray",
-            wraplength=620,
-            justify='left'
-        ).pack(padx=10, pady=(0, 4), anchor='w')
-
-        # 자동 실행 체크박스
-        auto_start_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
-        auto_start_frame.pack(fill='x', padx=10, pady=(0, 8))
-
-        self.auto_start_check = ctk.CTkCheckBox(
-            auto_start_frame,
-            text="Windows 시작 시 자동 실행",
-            variable=self.auto_start_var,
-            command=self._on_auto_start_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
-        )
-        self.auto_start_check.pack(side='left')
-
-        self.auto_start_info = ctk.CTkLabel(
-            auto_start_frame,
-            text="",
-            font=ctk.CTkFont(family="맑은 고딕", size=11),
-            text_color="gray"
-        )
-        self.auto_start_info.pack(side='left', padx=5)
-
-        # 외부 접속 허용 체크박스
-        self.allow_external_check = ctk.CTkCheckBox(
-            auto_start_frame,
-            text="외부 접속 허용 (같은 네트워크)",
-            variable=self.allow_external_var,
-            command=self._on_allow_external_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
-        )
-        self.allow_external_check.pack(side='left', padx=(20, 0))
-
-        # 키오스크 설정 프레임
-        kiosk_frame = create_labeled_frame(self.root, "키오스크 설정")
-        kiosk_frame.pack(fill='x', padx=10, pady=5)
-
-        kiosk_url_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        kiosk_url_frame.pack(fill='x', padx=10, pady=8)
-
-        ctk.CTkLabel(kiosk_url_frame, text="URL:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
-
-        self.kiosk_url_entry = ctk.CTkEntry(
-            kiosk_url_frame,
-            textvariable=self.kiosk_url_var,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=220
-        )
-        self.kiosk_url_entry.pack(side='left', padx=(5, 2))
-
-        self.kiosk_url_menu = ctk.CTkOptionMenu(
-            kiosk_url_frame,
-            values=["(저장된 URL)"],
-            command=self._on_kiosk_url_selected,
-            font=ctk.CTkFont(family="맑은 고딕", size=11),
-            width=30
-        )
-        self.kiosk_url_menu.pack(side='left', padx=2)
-
-        ctk.CTkButton(
-            kiosk_url_frame,
-            text="저장",
-            command=self._save_kiosk_url,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
-            width=60,
-            corner_radius=6
-        ).pack(side='left', padx=2)
-
-        ctk.CTkButton(
-            kiosk_url_frame,
-            text="삭제",
-            command=self._delete_kiosk_url,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#f44336",
-            hover_color="#EF5350",
-            width=60,
-            corner_radius=6
-        ).pack(side='left', padx=2)
-
-        kiosk_option_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        kiosk_option_frame.pack(fill='x', padx=10, pady=(0, 4))
-
-        ctk.CTkCheckBox(
-            kiosk_option_frame,
-            text="서버 시작 시 크롬 자동 열기 (풀스크린)",
-            variable=self.kiosk_auto_open_var,
-            command=self._on_kiosk_auto_open_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
-        ).pack(side='left')
-
-        kiosk_zoom_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        kiosk_zoom_frame.pack(fill='x', padx=10, pady=(0, 8))
-
-        ctk.CTkLabel(kiosk_zoom_frame, text="확대율:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
-
-        self.kiosk_zoom_entry = ctk.CTkEntry(
-            kiosk_zoom_frame,
-            textvariable=self.kiosk_zoom_var,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=60
-        )
-        self.kiosk_zoom_entry.pack(side='left', padx=2)
-
-        ctk.CTkLabel(kiosk_zoom_frame, text="%", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left')
-
-        ctk.CTkButton(
-            kiosk_zoom_frame,
-            text="저장",
-            command=self._save_kiosk_zoom,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
-            width=60,
-            corner_radius=6
-        ).pack(side='left', padx=(10, 2))
+        # ── 탭 ──
+        self.tabview = ctk.CTkTabview(self.root, height=380)
+        self.tabview.pack(fill='x', padx=10, pady=(0, 4))
+        self._build_server_tab(self.tabview.add("서버"))
+        self._build_kiosk_tab(self.tabview.add("키오스크"))
+        self._build_template_tab(self.tabview.add("템플릿"))
 
         # 제어 버튼
         button_frame = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -539,6 +368,199 @@ class PrinterAPILauncher:
 
         # 로그 업데이트 타이머
         self.update_log()
+
+    def _build_server_tab(self, parent):
+        port_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        port_frame.pack(fill='x', padx=10, pady=(8, 0))
+        ctk.CTkLabel(port_frame, text="포트:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
+        self.port_entry = ctk.CTkEntry(
+            port_frame,
+            textvariable=self.port_var,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            width=70
+        )
+        self.port_entry.pack(side='left', padx=2)
+        ctk.CTkButton(
+            port_frame,
+            text="저장",
+            command=self._save_port,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            fg_color="#4CAF50",
+            hover_color="#66BB6A",
+            width=60,
+            corner_radius=6
+        ).pack(side='left', padx=2)
+
+        # 프린터 선택 프레임
+        printer_frame = create_labeled_frame(parent, "프린터 설정")
+        printer_frame.pack(fill='x', padx=10, pady=5)
+
+        printer_select_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
+        printer_select_frame.pack(fill='x', padx=10, pady=8)
+
+        ctk.CTkLabel(printer_select_frame, text="선택된 프린터:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
+
+        # variable= 바인딩하지 않음 — 콤보는 "이름 · 상태" 표시용,
+        # self.selected_printer는 raw 이름 유지 (_on_printer_changed에서 동기화)
+        self.printer_combo = ctk.CTkComboBox(
+            printer_select_frame,
+            state='readonly',
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            width=280,
+            command=self._on_printer_changed
+        )
+        self.printer_combo.pack(side='left', padx=5)
+
+        ctk.CTkButton(
+            printer_select_frame,
+            text="새로고침",
+            command=self.refresh_printers,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            fg_color="#FFC107",
+            text_color="black",
+            hover_color="#FFD54F",
+            width=80,
+            corner_radius=6
+        ).pack(side='left', padx=5)
+
+        # 선택된 프린터 상태 라벨 ("● 준비됨" 등)
+        self.printer_status_label = ctk.CTkLabel(
+            printer_frame,
+            text="",
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            text_color="gray",
+            anchor='w'
+        )
+        self.printer_status_label.pack(fill='x', padx=16, pady=(0, 2))
+
+        ctk.CTkLabel(
+            printer_frame,
+            text="※ API 요청 시 프린터를 지정하지 않으면 위에서 선택된 프린터가 기본값으로 사용됩니다. 상태는 '새로고침'으로 갱신됩니다.",
+            font=ctk.CTkFont(family="맑은 고딕", size=11),
+            text_color="gray",
+            wraplength=620,
+            justify='left'
+        ).pack(padx=10, pady=(0, 4), anchor='w')
+
+        # 자동 실행 체크박스
+        auto_start_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
+        auto_start_frame.pack(fill='x', padx=10, pady=(0, 8))
+
+        self.auto_start_check = ctk.CTkCheckBox(
+            auto_start_frame,
+            text="Windows 시작 시 자동 실행",
+            variable=self.auto_start_var,
+            command=self._on_auto_start_changed,
+            font=ctk.CTkFont(family="맑은 고딕", size=12)
+        )
+        self.auto_start_check.pack(side='left')
+
+        self.auto_start_info = ctk.CTkLabel(
+            auto_start_frame,
+            text="",
+            font=ctk.CTkFont(family="맑은 고딕", size=11),
+            text_color="gray"
+        )
+        self.auto_start_info.pack(side='left', padx=5)
+
+        # 외부 접속 허용 체크박스
+        self.allow_external_check = ctk.CTkCheckBox(
+            auto_start_frame,
+            text="외부 접속 허용 (같은 네트워크)",
+            variable=self.allow_external_var,
+            command=self._on_allow_external_changed,
+            font=ctk.CTkFont(family="맑은 고딕", size=12)
+        )
+        self.allow_external_check.pack(side='left', padx=(20, 0))
+
+    def _build_kiosk_tab(self, parent):
+        # 키오스크 설정 프레임
+        kiosk_frame = create_labeled_frame(parent, "키오스크 설정")
+        kiosk_frame.pack(fill='x', padx=10, pady=5)
+
+        kiosk_url_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
+        kiosk_url_frame.pack(fill='x', padx=10, pady=8)
+
+        ctk.CTkLabel(kiosk_url_frame, text="URL:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
+
+        self.kiosk_url_entry = ctk.CTkEntry(
+            kiosk_url_frame,
+            textvariable=self.kiosk_url_var,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            width=220
+        )
+        self.kiosk_url_entry.pack(side='left', padx=(5, 2))
+
+        self.kiosk_url_menu = ctk.CTkOptionMenu(
+            kiosk_url_frame,
+            values=["(저장된 URL)"],
+            command=self._on_kiosk_url_selected,
+            font=ctk.CTkFont(family="맑은 고딕", size=11),
+            width=30
+        )
+        self.kiosk_url_menu.pack(side='left', padx=2)
+
+        ctk.CTkButton(
+            kiosk_url_frame,
+            text="저장",
+            command=self._save_kiosk_url,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            fg_color="#4CAF50",
+            hover_color="#66BB6A",
+            width=60,
+            corner_radius=6
+        ).pack(side='left', padx=2)
+
+        ctk.CTkButton(
+            kiosk_url_frame,
+            text="삭제",
+            command=self._delete_kiosk_url,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            fg_color="#f44336",
+            hover_color="#EF5350",
+            width=60,
+            corner_radius=6
+        ).pack(side='left', padx=2)
+
+        kiosk_option_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
+        kiosk_option_frame.pack(fill='x', padx=10, pady=(0, 4))
+
+        ctk.CTkCheckBox(
+            kiosk_option_frame,
+            text="서버 시작 시 크롬 자동 열기 (풀스크린)",
+            variable=self.kiosk_auto_open_var,
+            command=self._on_kiosk_auto_open_changed,
+            font=ctk.CTkFont(family="맑은 고딕", size=12)
+        ).pack(side='left')
+
+        kiosk_zoom_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
+        kiosk_zoom_frame.pack(fill='x', padx=10, pady=(0, 8))
+
+        ctk.CTkLabel(kiosk_zoom_frame, text="확대율:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
+
+        self.kiosk_zoom_entry = ctk.CTkEntry(
+            kiosk_zoom_frame,
+            textvariable=self.kiosk_zoom_var,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            width=60
+        )
+        self.kiosk_zoom_entry.pack(side='left', padx=2)
+
+        ctk.CTkLabel(kiosk_zoom_frame, text="%", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left')
+
+        ctk.CTkButton(
+            kiosk_zoom_frame,
+            text="저장",
+            command=self._save_kiosk_zoom,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            fg_color="#4CAF50",
+            hover_color="#66BB6A",
+            width=60,
+            corner_radius=6
+        ).pack(side='left', padx=(10, 2))
+
+    def _build_template_tab(self, parent):
+        pass
 
     def _server_url(self):
         """표시용 서버 주소 — 외부 접속 허용 시 내부 IP, 차단 시 localhost."""

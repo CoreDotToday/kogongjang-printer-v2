@@ -560,7 +560,52 @@ class PrinterAPILauncher:
         ).pack(side='left', padx=(10, 2))
 
     def _build_template_tab(self, parent):
-        pass
+        select_row = ctk.CTkFrame(parent, fg_color="transparent")
+        select_row.pack(fill='x', padx=10, pady=(8, 4))
+        ctk.CTkLabel(select_row, text="템플릿:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
+        self.template_combo = ctk.CTkComboBox(
+            select_row, state='readonly', width=220,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            command=self._on_template_selected
+        )
+        self.template_combo.pack(side='left', padx=5)
+        ctk.CTkButton(
+            select_row, text="새로고침", command=self._refresh_templates,
+            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            fg_color="#FFC107", text_color="black", hover_color="#FFD54F",
+            width=80, corner_radius=6
+        ).pack(side='left', padx=5)
+
+        # 파라미터 입력 영역 (템플릿 선택 시 동적 생성)
+        self.template_params_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        self.template_params_frame.pack(fill='x', padx=10, pady=4)
+
+        action_row = ctk.CTkFrame(parent, fg_color="transparent")
+        action_row.pack(fill='x', padx=10, pady=4)
+        self.template_preview_button = ctk.CTkButton(
+            action_row, text="미리보기", command=self._template_preview,
+            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+            fg_color="#2196F3", hover_color="#42A5F5", width=110, corner_radius=6
+        )
+        self.template_preview_button.pack(side='left', padx=5)
+        self.template_print_button = ctk.CTkButton(
+            action_row, text="테스트 인쇄", command=self._template_test_print,
+            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+            fg_color="#4CAF50", hover_color="#66BB6A", width=110, corner_radius=6
+        )
+        self.template_print_button.pack(side='left', padx=5)
+
+        folder_row = ctk.CTkFrame(parent, fg_color="transparent")
+        folder_row.pack(fill='x', padx=10, pady=(4, 8))
+        for label, kind in (("템플릿 폴더", "templates"), ("배경 폴더", "backgrounds"), ("폰트 폴더", "fonts")):
+            ctk.CTkButton(
+                folder_row, text=label,
+                command=lambda k=kind: self._open_data_folder(k),
+                font=ctk.CTkFont(family="맑은 고딕", size=11),
+                fg_color="gray25", hover_color="gray35", width=90, corner_radius=6
+            ).pack(side='left', padx=4)
+
+        self._refresh_templates()
 
     def _server_url(self):
         """표시용 서버 주소 — 외부 접속 허용 시 내부 IP, 차단 시 localhost."""
@@ -861,6 +906,190 @@ class PrinterAPILauncher:
             self._append_log(f"크롬 키오스크 모드 열기: {url}\n")
         else:
             self._append_log(f"크롬 열기 실패: {error}\n")
+
+    # ── 템플릿 탭 ──────────────────────────────────
+
+    def _refresh_templates(self):
+        """템플릿 목록을 백그라운드에서 로드해 콤보 갱신."""
+        def worker():
+            try:
+                templates = {t["name"]: t for t in tpl.list_templates()}
+            except Exception as e:
+                logger.warning("템플릿 목록 로드 실패: %s", e)
+                templates = {}
+            self.root.after(0, lambda: self._apply_templates(templates))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_templates(self, templates):
+        self._templates = templates
+        names = list(templates)
+        current = self.template_combo.get()
+        self.template_combo.configure(values=names or ["(템플릿 없음)"])
+        if names:
+            selected = current if current in names else names[0]
+            self.template_combo.set(selected)
+            self._on_template_selected(selected)
+        else:
+            self.template_combo.set("(템플릿 없음)")
+            self._on_template_selected(None)
+
+    def _on_template_selected(self, name):
+        """파라미터 입력 행을 템플릿 스키마에 맞춰 재생성."""
+        for child in self.template_params_frame.winfo_children():
+            child.destroy()
+        self._template_param_widgets = {}
+        template = self._templates.get(name) if name else None
+        if template is None:
+            return
+        for el in template["elements"]:
+            row = ctk.CTkFrame(self.template_params_frame, fg_color="transparent")
+            row.pack(fill='x', pady=2)
+            suffix = " *" if el["required"] else ""
+            ctk.CTkLabel(
+                row, text=f"{el['param']}{suffix} ({el['type']})", width=140, anchor='w',
+                font=ctk.CTkFont(family="맑은 고딕", size=12)
+            ).pack(side='left', padx=5)
+            if el["type"] == "image":
+                path_var = tk.StringVar()
+                ctk.CTkButton(
+                    row, text="파일 선택",
+                    command=lambda v=path_var: self._pick_image_file(v),
+                    font=ctk.CTkFont(family="맑은 고딕", size=11),
+                    fg_color="gray25", hover_color="gray35", width=80, corner_radius=6
+                ).pack(side='left', padx=2)
+                ctk.CTkLabel(
+                    row, textvariable=path_var, anchor='w',
+                    font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray"
+                ).pack(side='left', padx=5, fill='x', expand=True)
+                self._template_param_widgets[el["param"]] = {"type": "image", "path_var": path_var}
+            else:
+                entry = ctk.CTkEntry(row, font=ctk.CTkFont(family="맑은 고딕", size=12), width=260)
+                entry.pack(side='left', padx=2)
+                self._template_param_widgets[el["param"]] = {"type": el["type"], "widget": entry}
+
+    def _pick_image_file(self, path_var):
+        path = filedialog.askopenfilename(
+            title="이미지 선택",
+            filetypes=[("이미지", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("모든 파일", "*.*")]
+        )
+        if path:
+            path_var.set(path)
+
+    def _selected_template(self):
+        name = self.template_combo.get()
+        template = self._templates.get(name)
+        if template is None:
+            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
+        return template
+
+    def _collect_template_params(self):
+        """입력 위젯에서 파라미터 dict 구성. 이미지 파일은 bytes로 읽는다."""
+        params = {}
+        for param, spec in self._template_param_widgets.items():
+            if spec["type"] == "image":
+                path = spec["path_var"].get().strip()
+                if path:
+                    with open(path, "rb") as f:
+                        params[param] = f.read()
+            else:
+                value = spec["widget"].get().strip()
+                if value:
+                    params[param] = value
+        return params
+
+    def _run_template_render(self, template, on_done):
+        """백그라운드 렌더 공통부. on_done(image or None, error or None)는 GUI 스레드에서 호출."""
+        if self._template_busy:
+            return
+        self._template_busy = True
+        self.template_preview_button.configure(state='disabled')
+        self.template_print_button.configure(state='disabled')
+        try:
+            params = self._collect_template_params()
+        except OSError as e:
+            self._template_render_done()
+            messagebox.showerror("오류", f"이미지 파일을 읽을 수 없습니다.\n{e}")
+            return
+
+        def worker():
+            try:
+                image = compose.render(template, params)
+                error = None
+            except tpl.TemplateParamError as e:
+                image, error = None, str(e)
+            except Exception as e:
+                logger.warning("조판 실패: %s", e)
+                image, error = None, f"조판 중 오류가 발생했습니다: {e}"
+            self.root.after(0, lambda: (self._template_render_done(), on_done(image, error)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _template_render_done(self):
+        self._template_busy = False
+        self.template_preview_button.configure(state='normal')
+        self.template_print_button.configure(state='normal')
+
+    def _template_preview(self):
+        template = self._selected_template()
+        if template is None:
+            return
+        preview_template = {**template, "dpi": 150}
+
+        def on_done(image, error):
+            if error:
+                messagebox.showwarning("미리보기 실패", error)
+                return
+            fd, path = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            image.save(path, "PNG")
+            self._append_log(f"미리보기 생성: {template['name']} → {path}\n")
+            self._open_path(path)
+
+        self._run_template_render(preview_template, on_done)
+
+    def _template_test_print(self):
+        template = self._selected_template()
+        if template is None:
+            return
+        printer = self.selected_printer.get()
+        if not printer:
+            messagebox.showwarning("경고", "먼저 [서버] 탭에서 프린터를 선택해주세요.")
+            return
+        if not messagebox.askyesno("테스트 인쇄", f"'{template['name']}' 템플릿을 '{printer}'로 인쇄할까요?"):
+            return
+
+        def on_done(image, error):
+            if error:
+                messagebox.showwarning("인쇄 실패", error)
+                return
+            fd, path = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            image.save(path, "PNG", dpi=(template["dpi"], template["dpi"]))
+            job_id = jobs.submit(path, printer, filename=f"{template['name']}.png")
+            self._append_log(f"테스트 인쇄 제출: {template['name']} → {printer} (job {job_id[:8]})\n")
+
+        self._run_template_render(template, on_done)
+
+    def _open_data_folder(self, kind):
+        path = os.path.join(tpl.data_dir(), kind)
+        try:
+            os.makedirs(path, exist_ok=True)
+            self._open_path(path)
+        except OSError as e:
+            messagebox.showerror("오류", f"폴더를 열 수 없습니다.\n{e}")
+
+    def _open_path(self, path):
+        """OS 기본 앱으로 파일/폴더 열기 (Windows 우선, 실패는 로그만)."""
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(path)   # noqa: Windows 전용
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            logger.warning("열기 실패 (%s): %s", path, e)
+            self._append_log(f"열기 실패: {path} ({e})\n")
 
     # 변경 태그 → 색상 (릴리스 노트 창에서 사용)
     _CHANGELOG_TAG_COLORS = {

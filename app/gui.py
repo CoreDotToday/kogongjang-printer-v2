@@ -266,11 +266,12 @@ class PrinterAPILauncher:
         version_inline.pack(side='left')
         version_inline.bind("<Button-1>", lambda e: self._show_changelog())
 
-        # ── 탭 ──
-        self.tabview = ctk.CTkTabview(self.root, height=380)
+        # ── 탭 ── [기본] = 서버+키오스크 한 화면 (운영 시 한눈에), [템플릿] = 조판 기능 분리
+        self.tabview = ctk.CTkTabview(self.root, height=460)
         self.tabview.pack(fill='x', padx=10, pady=(0, 4))
-        self._build_server_tab(self.tabview.add("서버"))
-        self._build_kiosk_tab(self.tabview.add("키오스크"))
+        tab_basic = self.tabview.add("기본")
+        self._build_server_tab(tab_basic)
+        self._build_kiosk_tab(tab_basic)
         self._build_template_tab(self.tabview.add("템플릿"))
 
         # 제어 버튼

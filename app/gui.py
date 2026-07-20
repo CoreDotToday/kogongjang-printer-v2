@@ -1064,7 +1064,7 @@ class PrinterAPILauncher:
             return
         printer = self.selected_printer.get()
         if not printer:
-            messagebox.showwarning("경고", "먼저 [서버] 탭에서 프린터를 선택해주세요.")
+            messagebox.showwarning("경고", "먼저 [기본] 탭에서 프린터를 선택해주세요.")
             return
         if not messagebox.askyesno("테스트 인쇄", f"'{template['name']}' 템플릿을 '{printer}'로 인쇄할까요?"):
             return

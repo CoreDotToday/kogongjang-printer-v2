@@ -141,5 +141,70 @@ class TemplateFilesTest(unittest.TestCase):
             self.assertEqual(json.load(f)["dpi"], 96)
 
 
+class AssetAndSaveTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.data = os.path.join(self.tmp, "data")
+        self.bundled = os.path.join(self.tmp, "assets")
+        for base in (self.data, self.bundled):
+            for kind in ("templates", "backgrounds", "fonts"):
+                os.makedirs(os.path.join(base, kind))
+        self.p1 = mock.patch.object(tpl, "data_dir", lambda: self.data)
+        self.p2 = mock.patch.object(tpl, "bundled_dir", lambda: self.bundled)
+        self.p1.start(); self.p2.start()
+
+    def tearDown(self):
+        self.p1.stop(); self.p2.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_template(self, base, stem, data):
+        with open(os.path.join(base, "templates", stem + ".json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+
+    def test_load_template_sets_id_from_filename(self):
+        self._write_template(self.data, "파일명", minimal_template())  # name 필드는 "테스트"
+        t = tpl.load_template("파일명")
+        self.assertEqual(t["id"], "파일명")
+        self.assertEqual(t["name"], "테스트")
+
+    def test_list_assets_merges_dedups_sorts(self):
+        open(os.path.join(self.data, "backgrounds", "b.png"), "w").close()
+        open(os.path.join(self.data, "backgrounds", "a.png"), "w").close()
+        open(os.path.join(self.bundled, "backgrounds", "a.png"), "w").close()
+        open(os.path.join(self.bundled, "backgrounds", "c.png"), "w").close()
+        self.assertEqual(tpl.list_assets("backgrounds"), ["a.png", "b.png", "c.png"])
+
+    def test_save_template_roundtrip_without_id_key(self):
+        saved = tpl.save_template("감사장사본", minimal_template())
+        self.assertEqual(saved["id"], "감사장사본")
+        path = os.path.join(self.data, "templates", "감사장사본.json")
+        with open(path, encoding="utf-8") as f:
+            on_disk = json.load(f)
+        self.assertNotIn("id", on_disk)
+        self.assertEqual(tpl.load_template("감사장사본")["name"], "테스트")
+
+    def test_save_template_strips_id_from_input(self):
+        data = minimal_template()
+        data["id"] = "무시됨"
+        tpl.save_template("실제이름", data)
+        with open(os.path.join(self.data, "templates", "실제이름.json"), encoding="utf-8") as f:
+            self.assertNotIn("id", json.load(f))
+
+    def test_save_template_rejects_bad_id(self):
+        for bad in ("../x", "a/b", "C:evil", "", ".."):
+            with self.assertRaises(tpl.TemplateError):
+                tpl.save_template(bad, minimal_template())
+
+    def test_save_template_rejects_invalid_data(self):
+        with self.assertRaises(tpl.TemplateError):
+            tpl.save_template("x", {"elements": "broken"})
+        self.assertFalse(os.path.exists(os.path.join(self.data, "templates", "x.json")))
+
+    def test_save_leaves_no_tmp_files(self):
+        tpl.save_template("정상", minimal_template())
+        leftovers = [f for f in os.listdir(os.path.join(self.data, "templates")) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+
 if __name__ == "__main__":
     unittest.main()

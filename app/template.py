@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 
 logger = logging.getLogger(__name__)
 
@@ -47,13 +48,15 @@ def _search_dirs(kind):
     return [os.path.join(data_dir(), kind), os.path.join(bundled_dir(), kind)]
 
 
+def _is_safe_name(name):
+    """경로 조작 방지 — 순수 파일명(확장자 유무 무관)만 허용."""
+    return bool(name) and os.path.basename(name) == name and ":" not in name and name not in (".", "..")
+
+
 def resolve_asset(kind, filename):
     """data/<kind>/ 우선, 번들 assets/<kind>/ 폴백. 없으면 None."""
-    if (not filename
-            or os.path.basename(filename) != filename
-            or ":" in filename
-            or filename in (".", "..")):
-        return None   # 경로 조작 방지 — 순수 파일명만 허용
+    if not _is_safe_name(filename):
+        return None
     for base in _search_dirs(kind):
         path = os.path.join(base, filename)
         if os.path.exists(path):
@@ -200,7 +203,9 @@ def load_template(name):
             data = json.load(f)
     except Exception as e:
         raise TemplateError(f"템플릿 파일을 읽을 수 없습니다 ({name}): {e}")
-    return validate_template(data)
+    normalized = validate_template(data)
+    normalized["id"] = name   # 저장 대상 파일명 스템 (name 필드와 다를 수 있음)
+    return normalized
 
 
 def list_templates():
@@ -226,3 +231,37 @@ def param_schema(template):
     """[{param, type, required}] — /templates 응답용."""
     return [{"param": el["param"], "type": el["type"], "required": el["required"]}
             for el in template["elements"]]
+
+
+def list_assets(kind):
+    """data/<kind> + 번들 <kind>의 파일명 합집합 (숨김 파일 제외, 정렬)."""
+    names = set()
+    for base in _search_dirs(kind):
+        if os.path.isdir(base):
+            names.update(n for n in os.listdir(base) if not n.startswith("."))
+    return sorted(names)
+
+
+def save_template(template_id, data):
+    """검증 후 data/templates/<id>.json에 원자적 저장. 정규화된 dict(id 포함) 반환."""
+    if not _is_safe_name(template_id):
+        raise TemplateError(f"잘못된 템플릿 이름입니다: {template_id!r}")
+    payload = {k: v for k, v in data.items() if k != "id"}
+    normalized = validate_template(payload)
+
+    target_dir = os.path.join(data_dir(), "templates")
+    os.makedirs(target_dir, exist_ok=True)
+    to_write = {k: v for k, v in normalized.items() if k != "id"}
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(to_write, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, os.path.join(target_dir, f"{template_id}.json"))
+    except OSError:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    normalized["id"] = template_id
+    return normalized

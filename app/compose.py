@@ -7,7 +7,7 @@ import re
 import urllib.request
 
 import qrcode
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .template import (
     MIN_FONT_PT, TemplateParamError, mm_to_px, page_size_mm, resolve_asset,
@@ -16,12 +16,25 @@ from .template import (
 logger = logging.getLogger(__name__)
 
 IMAGE_FETCH_TIMEOUT = 5.0
+MAX_IMAGE_BYTES = 20 * 1024 * 1024   # 이미지 파라미터(업로드·URL·data URI) 최대 크기
 _URL_RE = re.compile(r"^https?://", re.I)
 _DATA_URI_RE = re.compile(r"^data:image/[^;]+;base64,", re.I)
 
 
+def _read_limited(resp, limit):
+    """limit+1 바이트까지만 읽어 상한 초과를 감지 (거대 응답으로 메모리가 차는 것을 방지)."""
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise TemplateParamError(f"이미지가 너무 큽니다 (최대 {limit // (1024 * 1024)}MB)")
+    return data
+
+
 def _load_image_param(value, param):
-    """bytes(업로드) | http(s) URL | data:image;base64 URI → RGBA 이미지."""
+    """bytes(업로드) | http(s) URL | data:image;base64 URI → RGBA 이미지.
+
+    휴대폰 사진은 회전 정보가 EXIF에만 있으므로 exif_transpose로 실제 방향을 맞춘다.
+    (주의: 사설 IP 차단은 하지 않는다 — 행사장 LAN의 이미지 서버가 정상 사용처이기 때문)
+    """
     if isinstance(value, bytes):
         data = value
     elif isinstance(value, str) and _DATA_URI_RE.match(value):
@@ -32,13 +45,19 @@ def _load_image_param(value, param):
     elif isinstance(value, str) and _URL_RE.match(value):
         try:
             with urllib.request.urlopen(value, timeout=IMAGE_FETCH_TIMEOUT) as resp:
-                data = resp.read()
+                data = _read_limited(resp, MAX_IMAGE_BYTES)
+        except TemplateParamError:
+            raise
         except Exception as e:
             raise TemplateParamError(f"이미지 URL 다운로드 실패 ({param}): {e}")
     else:
         raise TemplateParamError(f"이미지 파라미터는 파일 업로드, http(s) URL 또는 data URI여야 합니다: {param}")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise TemplateParamError(f"이미지가 너무 큽니다 ({param}, 최대 {MAX_IMAGE_BYTES // (1024 * 1024)}MB)")
     try:
-        return Image.open(io.BytesIO(data)).convert("RGBA")
+        img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)
+        return img.convert("RGBA")
     except Exception:
         raise TemplateParamError(f"유효한 이미지가 아닙니다: {param}")
 

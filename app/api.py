@@ -172,7 +172,7 @@ def shutdown_windows(request: Request):
 # ============================================================
 
 PREVIEW_DPI = 150
-PREVIEW_DPI_MAX = 600
+PREVIEW_DPI_MAX = 300   # A4 300dpi ≈ 26MB 캔버스. 600은 요청당 100MB라 GET 미리보기로는 과함
 
 
 def _render_to_png_file(template, params):

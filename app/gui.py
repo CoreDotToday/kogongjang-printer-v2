@@ -110,7 +110,7 @@ class PrinterAPILauncher:
         self._saved_urls = []
 
         # 템플릿 탭 상태
-        self._templates = {}               # name → 정규화된 템플릿 (id 포함)
+        self._templates = {}               # id(파일명 스템) → 정규화된 템플릿
         self._template_param_widgets = {}  # param → {"type", "widget"|"path_var"}
         self._template_busy = False        # 크게 보기/테스트 인쇄 재진입 방지
         self._working_template = None      # 편집 중 작업 사본 (deepcopy)
@@ -1032,7 +1032,7 @@ class PrinterAPILauncher:
             return
         def worker():
             try:
-                templates = {t["name"]: t for t in tpl.list_templates()}
+                templates = {t["id"]: t for t in tpl.list_templates()}
             except Exception as e:
                 logger.warning("템플릿 목록 로드 실패: %s", e)
                 templates = {}
@@ -1066,7 +1066,7 @@ class PrinterAPILauncher:
         if not self._confirm_discard_changes():
             # 콤보 표시를 현재 작업 사본으로 되돌림
             if self._working_template is not None:
-                self.template_combo.set(self._working_template["name"])
+                self.template_combo.set(self._working_template["id"])
             return
         template = self._templates.get(name) if name else None
         self._working_template = copy.deepcopy(template) if template else None
@@ -1233,7 +1233,7 @@ class PrinterAPILauncher:
         except ValueError as e:   # TemplateError 포함 (ValueError 상속)
             messagebox.showerror("저장 실패", str(e))
             return
-        self._templates[saved["name"]] = saved
+        self._templates[saved["id"]] = saved
         self._working_template = copy.deepcopy(saved)
         self._template_dirty = False
         self._append_log(f"템플릿 레이아웃 저장됨: data/templates/{saved['id']}.json\n")

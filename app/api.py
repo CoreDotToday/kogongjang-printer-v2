@@ -197,7 +197,9 @@ def list_templates():
     templates = tpl.list_templates()
     return {
         "templates": [
-            {"name": t["name"], "size": t["size"], "dpi": t["dpi"],
+            # id = 파일명 스템 — /print-template·/preview-template의 template 값으로 쓴다.
+            # name은 표시용이며 파일명과 다를 수 있다.
+            {"id": t["id"], "name": t["name"], "size": t["size"], "dpi": t["dpi"],
              "orientation": t["orientation"], "params": tpl.param_schema(t)}
             for t in templates
         ],

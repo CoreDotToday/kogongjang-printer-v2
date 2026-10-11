@@ -50,6 +50,21 @@ class ConfigTest(unittest.TestCase):
         config.set("port", 9000)
         self.assertEqual(config.port, 9000)
 
+    def test_save_is_atomic_leaves_no_tmp(self):
+        config = Config(self.path)
+        config.set("printer", "P")
+        config.set("port", 9000)
+        leftovers = [f for f in os.listdir(os.path.dirname(self.path))
+                     if f.startswith("config.") and f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"printer": "P", "port": 9000})
+
+    def test_save_failure_does_not_raise(self):
+        config = Config(os.path.join(self.path, "no", "such", "dir.json"))
+        config.set("printer", "P")            # 디렉토리 없음 → 경고만
+        self.assertEqual(config.get("printer"), "P")
+
     def test_port_out_of_range_falls_back(self):
         config = Config(self.path)
         config.set("port", 80)

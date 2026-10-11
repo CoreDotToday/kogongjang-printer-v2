@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 
 from . import DEFAULT_PORT, PORT_MIN, PORT_MAX
@@ -46,11 +47,25 @@ class Config:
             self._save_locked()
 
     def _save_locked(self):
+        """임시 파일에 쓴 뒤 os.replace — 전원 차단 중에도 반쯤 쓰인 파일이 남지 않는다."""
+        tmp_path = None
         try:
-            with open(self.path, "w", encoding="utf-8") as f:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=os.path.dirname(self.path) or ".", prefix="config.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self._data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.path)
+            tmp_path = None
         except Exception as e:
             logger.warning("config.json 저장 실패: %s", e)
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     @property
     def port(self):

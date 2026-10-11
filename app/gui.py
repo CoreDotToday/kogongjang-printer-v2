@@ -69,7 +69,8 @@ class PrinterAPILauncher:
         self.root = ctk.CTk()
         self.root.title(f"{APP_NAME}  v{VERSION}")
         self.root.geometry("680x800")
-        self.root.resizable(False, False)
+        self.root.resizable(False, True)   # 세로만 조절 가능 — 1366×768 등 낮은 화면에서 하단이 잘리지 않게
+        self.root.minsize(680, 700)
 
         # 아이콘 설정
         try:
@@ -1221,8 +1222,8 @@ class PrinterAPILauncher:
                 size_pt = float(self._el_size_var.get())
             except ValueError:
                 raise ValueError("글자 크기는 숫자(pt)여야 합니다")
-            if not math.isfinite(size_pt) or size_pt < 8:
-                raise ValueError("글자 크기는 8pt 이상이어야 합니다")
+            if not math.isfinite(size_pt) or size_pt < tpl.MIN_FONT_PT:
+                raise ValueError(f"글자 크기는 {tpl.MIN_FONT_PT}pt 이상이어야 합니다")
             el["size_pt"] = size_pt
             if self._el_font_var.get():
                 el["font"] = self._el_font_var.get()
@@ -1283,10 +1284,13 @@ class PrinterAPILauncher:
         except OSError as e:
             self.preview_status.configure(text=f"이미지 파일 오류: {e}", text_color="#FFB454")
             return
-        # 필수 text 파라미터가 비어 있으면 샘플값으로 미리보기 (인쇄에는 적용 안 됨)
+        # 필수 text/qr 파라미터가 비어 있으면 샘플값으로 미리보기 (인쇄에는 적용 안 됨)
         for el in template["elements"]:
-            if el["type"] == "text" and el["required"] and not params.get(el["param"]):
-                params[el["param"]] = "홍길동"
+            if el["required"] and not params.get(el["param"]):
+                if el["type"] == "text":
+                    params[el["param"]] = "홍길동"
+                elif el["type"] == "qr":
+                    params[el["param"]] = "https://core.today"
 
         self._live_generation += 1
         gen = self._live_generation

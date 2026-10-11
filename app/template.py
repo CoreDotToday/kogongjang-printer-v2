@@ -123,7 +123,10 @@ def validate_template(data):
     t["orientation"] = orientation
 
     dpi = t.get("dpi", DEFAULT_DPI)
-    _require(isinstance(dpi, int) and 72 <= dpi <= 1200, f"dpi는 72~1200 정수여야 합니다: {dpi!r}")
+    if isinstance(dpi, float) and dpi.is_integer():
+        dpi = int(dpi)   # JSON에 300.0으로 저장된 경우 허용
+    _require(isinstance(dpi, int) and not isinstance(dpi, bool) and 72 <= dpi <= 1200,
+             f"dpi는 72~1200 정수여야 합니다: {dpi!r}")
     t["dpi"] = dpi
 
     background = t.get("background")

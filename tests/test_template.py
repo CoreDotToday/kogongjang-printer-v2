@@ -68,6 +68,16 @@ class ValidateTemplateTest(unittest.TestCase):
         t = tpl.validate_template(minimal_template(size=[100, 150], orientation="landscape"))
         self.assertEqual(tpl.page_size_mm(t), (150.0, 100.0))
 
+    def test_integral_float_dpi_accepted(self):
+        t = tpl.validate_template(minimal_template(dpi=300.0))
+        self.assertEqual(t["dpi"], 300)
+        self.assertIsInstance(t["dpi"], int)
+
+    def test_fractional_or_bool_dpi_rejected(self):
+        for bad in (300.5, True, "300"):
+            with self.assertRaises(tpl.TemplateError):
+                tpl.validate_template(minimal_template(dpi=bad))
+
     def test_a4_portrait_size(self):
         t = tpl.validate_template(minimal_template())
         self.assertEqual(tpl.page_size_mm(t), (210.0, 297.0))

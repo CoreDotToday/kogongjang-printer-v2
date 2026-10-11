@@ -138,7 +138,8 @@ def _draw_text_element(canvas, el, text, dpi):
         total_height = line_height * len(lines)
         if total_height <= h or size_pt <= MIN_FONT_PT:
             break
-        size_pt -= 1   # 박스를 넘으면 폰트를 1pt씩 축소 (최소 MIN_FONT_PT)
+        # 박스를 넘으면 1pt씩 축소하되 MIN_FONT_PT 아래로는 내려가지 않는다 (24.5 → … → 8.5 → 8)
+        size_pt = max(MIN_FONT_PT, size_pt - 1)
 
     if el["valign"] == "top":
         ty = y

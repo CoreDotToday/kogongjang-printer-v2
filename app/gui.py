@@ -876,8 +876,14 @@ class PrinterAPILauncher:
         set_selected_printer(self.selected_printer.get())
         self._update_status_label()
 
-        # 자동 실행 상태 반영
+        # 자동 실행 상태 반영. exe가 이동·이름 변경됐으면 레지스트리 경로를 현재 exe로 갱신
         self.auto_start_var.set(auto_start and autostart.is_auto_start_enabled())
+        if self.auto_start_var.get():
+            updated, error = autostart.ensure_current_path()
+            if updated:
+                self._append_log("자동 실행 경로를 현재 실행 파일로 갱신했습니다.\n")
+            elif error:
+                self._append_log(f"자동 실행 경로 갱신 실패: {error}\n")
         self._update_auto_start_info()
 
         # 자동 실행이면 서버 자동 시작

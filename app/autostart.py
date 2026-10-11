@@ -23,12 +23,44 @@ def get_exe_path():
     return exe
 
 
+def expected_command():
+    """레지스트리에 등록되어야 할 명령줄 (현재 실행 파일 기준)."""
+    return f'"{get_exe_path()}"'
+
+
+def registered_command():
+    """레지스트리에 등록된 명령줄. 미등록이면 None."""
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY, 0, winreg.KEY_READ)
+        try:
+            value, _type = winreg.QueryValueEx(key, REGISTRY_VALUE_NAME)
+        finally:
+            winreg.CloseKey(key)
+        return value
+    except OSError:
+        return None
+
+
+def ensure_current_path():
+    """등록된 명령줄이 현재 exe와 다르면 재등록 (exe 이동·이름 변경 대응).
+
+    (갱신 여부, 오류 메시지) 반환. 미등록이면 (False, None) — 사용자가 끈 상태를 존중.
+    """
+    current = registered_command()
+    if current is None or current == expected_command():
+        return False, None
+    ok, error = set_auto_start(True)
+    if ok:
+        logger.info("자동 실행 경로 갱신: %s → %s", current, expected_command())
+    return ok, error
+
+
 def set_auto_start(enabled):
     """자동 실행 등록/해제. (성공 여부, 오류 메시지) 반환."""
     try:
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY, 0, winreg.KEY_SET_VALUE)
         if enabled:
-            winreg.SetValueEx(key, REGISTRY_VALUE_NAME, 0, winreg.REG_SZ, f'"{get_exe_path()}"')
+            winreg.SetValueEx(key, REGISTRY_VALUE_NAME, 0, winreg.REG_SZ, expected_command())
         else:
             try:
                 winreg.DeleteValue(key, REGISTRY_VALUE_NAME)

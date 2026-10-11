@@ -3,7 +3,6 @@
 import io
 import logging
 import os
-import shutil
 import subprocess
 import tempfile
 from typing import Optional
@@ -17,9 +16,52 @@ from starlette.concurrency import run_in_threadpool
 from . import VERSION, compose, kiosk, printing
 from . import template as tpl
 from .config import get_config
-from .jobs import PrintJobQueue
+from .jobs import PrintJobQueue, QueueFull
 
 logger = logging.getLogger(__name__)
+
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024   # 업로드 1건 상한 — 초과 시 413
+UPLOAD_CHUNK = 1024 * 1024
+
+
+def _copy_upload_limited(src, dst, limit=MAX_UPLOAD_BYTES):
+    """업로드 스트림을 청크로 복사하며 상한을 넘으면 413. (메모리에 통째로 올리지 않는다)"""
+    total = 0
+    while True:
+        chunk = src.read(UPLOAD_CHUNK)
+        if not chunk:
+            return total
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413,
+                                detail=f"업로드 파일이 너무 큽니다 (최대 {limit // (1024 * 1024)}MB)")
+        dst.write(chunk)
+
+
+async def _read_upload_limited(upload, limit=MAX_UPLOAD_BYTES):
+    """UploadFile을 청크로 읽어 bytes 반환. 상한 초과 시 413."""
+    parts, total = [], 0
+    while True:
+        chunk = await upload.read(UPLOAD_CHUNK)
+        if not chunk:
+            return b"".join(parts)
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413,
+                                detail=f"업로드 파일이 너무 큽니다 (최대 {limit // (1024 * 1024)}MB)")
+        parts.append(chunk)
+
+
+def _submit_or_503(path, printer, filename):
+    """큐 제출. 대기열이 가득 차면 임시 파일을 지우고 503."""
+    try:
+        return jobs.submit(path, printer, filename=filename)
+    except QueueFull as e:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise HTTPException(status_code=503, detail=str(e))
 
 # GUI에서 선택된 프린터 (GUI 스레드가 설정, API가 참조)
 _selected_printer: Optional[str] = None
@@ -79,7 +121,7 @@ def print_image(
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp_path = tmp.name
-            shutil.copyfileobj(file.file, tmp)
+            _copy_upload_limited(file.file, tmp)
 
         try:
             with Image.open(tmp_path) as img:
@@ -88,6 +130,13 @@ def print_image(
             raise HTTPException(status_code=400, detail="유효한 이미지 파일이 아닙니다.")
 
         job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "")
+    except QueueFull as e:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise HTTPException(status_code=503, detail=str(e))
     except Exception:
         # submit 성공 전에 실패하면 임시 파일은 우리 소유 — 정리 후 재전파
         if tmp_path:
@@ -250,7 +299,7 @@ async def print_template(request: Request):
         if isinstance(value, str):
             params[key] = value
             continue
-        data = await value.read()
+        data = await _read_upload_limited(value)
         if element_types.get(key) in ("text", "qr"):
             try:
                 data = data.decode("utf-8")
@@ -264,10 +313,10 @@ async def print_template(request: Request):
     except tpl.TemplateParamError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    job_id = jobs.submit(tmp_path, target_printer, filename=f"{template['name']}.png")
+    job_id = _submit_or_503(tmp_path, target_printer, f"{template['name']}.png")
     return {
         "status": "queued",
-        "template": template["name"],
+        "template": template["id"],
         "printer": target_printer,
         "job_id": job_id,
     }

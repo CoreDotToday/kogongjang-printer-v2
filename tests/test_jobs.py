@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 
-from app.jobs import PrintJobQueue, QUEUED, PRINTING, DONE, ERROR
+from app.jobs import PrintJobQueue, QueueFull, CANCELLED_MESSAGE, QUEUED, PRINTING, DONE, ERROR
 
 
 def make_temp_file():
@@ -15,7 +15,7 @@ def make_temp_file():
 
 class PrintJobQueueTest(unittest.TestCase):
     def test_submit_returns_id_with_queued_status(self):
-        q = PrintJobQueue(print_func=lambda path, printer: None)
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: None)
         path = make_temp_file()
         try:
             job_id = q.submit(path, "P1", filename="a.png")
@@ -28,21 +28,21 @@ class PrintJobQueueTest(unittest.TestCase):
                 os.remove(path)
 
     def test_unknown_job_returns_none(self):
-        q = PrintJobQueue(print_func=lambda path, printer: None)
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: None)
         self.assertIsNone(q.get_job("nope"))
 
     def test_process_success_sets_done_and_removes_temp(self):
         calls = []
-        q = PrintJobQueue(print_func=lambda path, printer: calls.append((path, printer)))
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: calls.append((path, printer, doc_name)))
         path = make_temp_file()
-        job_id = q.submit(path, "P1")
+        job_id = q.submit(path, "P1", filename="photo.png")
         q._process(*q._queue.get_nowait())
         self.assertEqual(q.get_job(job_id)["status"], DONE)
-        self.assertEqual(calls, [(path, "P1")])
+        self.assertEqual(calls, [(path, "P1", "photo.png")])   # 문서명 = 원본 파일명
         self.assertFalse(os.path.exists(path))
 
     def test_process_error_sets_error_and_removes_temp(self):
-        def boom(path, printer):
+        def boom(path, printer, doc_name):
             raise RuntimeError("printer on fire")
 
         q = PrintJobQueue(print_func=boom)
@@ -55,7 +55,7 @@ class PrintJobQueueTest(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
 
     def test_finished_jobs_trimmed_to_max(self):
-        q = PrintJobQueue(print_func=lambda path, printer: None, max_finished=2)
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: None, max_finished=2)
         ids = []
         for _ in range(3):
             path = make_temp_file()
@@ -66,7 +66,7 @@ class PrintJobQueueTest(unittest.TestCase):
         self.assertEqual(q.get_job(ids[2])["status"], DONE)
 
     def test_worker_thread_processes_jobs(self):
-        q = PrintJobQueue(print_func=lambda path, printer: None)
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: None)
         q.start()
         path = make_temp_file()
         job_id = q.submit(path, "P1")
@@ -76,6 +76,34 @@ class PrintJobQueueTest(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertEqual(q.get_job(job_id)["status"], DONE)
+
+
+    def test_submit_rejects_when_queue_full(self):
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: None, max_queued=2)
+        paths = [make_temp_file() for _ in range(3)]
+        try:
+            q.submit(paths[0], "P1")
+            q.submit(paths[1], "P1")
+            with self.assertRaises(QueueFull):
+                q.submit(paths[2], "P1")
+            self.assertEqual(q.queued_count(), 2)
+            self.assertTrue(os.path.exists(paths[2]))   # 거부된 파일은 호출자 소유 (삭제 안 함)
+        finally:
+            for p in paths:
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_drain_cancels_queued_and_removes_files(self):
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: None)
+        paths = [make_temp_file() for _ in range(2)]
+        ids = [q.submit(p, "P1") for p in paths]
+        self.assertEqual(q.drain(), 2)
+        for job_id, path in zip(ids, paths):
+            job = q.get_job(job_id)
+            self.assertEqual(job["status"], ERROR)
+            self.assertEqual(job["error"], CANCELLED_MESSAGE)
+            self.assertFalse(os.path.exists(path))
+        self.assertEqual(q.drain(), 0)   # 비어 있으면 0
 
 
 if __name__ == "__main__":

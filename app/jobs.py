@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """인쇄 작업을 순차 처리하는 워커 스레드 큐.
 
-print_func(path, printer)를 주입받으므로 win32 없이도 테스트 가능하다.
+print_func(path, printer, doc_name)를 주입받으므로 win32 없이도 테스트 가능하다.
 """
 import logging
 import os
@@ -17,11 +17,19 @@ PRINTING = "printing"
 DONE = "done"
 ERROR = "error"
 
+DEFAULT_MAX_QUEUED = 20
+CANCELLED_MESSAGE = "앱 종료로 취소됨"
+
+
+class QueueFull(Exception):
+    """대기 중 작업이 상한에 도달 — API는 503으로 변환"""
+
 
 class PrintJobQueue:
-    def __init__(self, print_func, max_finished=100):
+    def __init__(self, print_func, max_finished=100, max_queued=DEFAULT_MAX_QUEUED):
         self._print_func = print_func
         self._max_finished = max_finished
+        self._max_queued = max_queued
         self._queue = queue.Queue()
         self._jobs = OrderedDict()   # job_id -> dict
         self._lock = threading.Lock()
@@ -34,10 +42,17 @@ class PrintJobQueue:
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
+    def queued_count(self):
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j["status"] == QUEUED)
+
     def submit(self, path, printer, filename=""):
-        """작업을 큐에 넣고 job_id를 반환한다."""
+        """작업을 큐에 넣고 job_id를 반환한다. 대기 상한 초과면 QueueFull (파일은 호출자 소유)."""
         job_id = uuid.uuid4().hex
         with self._lock:
+            queued = sum(1 for j in self._jobs.values() if j["status"] == QUEUED)
+            if queued >= self._max_queued:
+                raise QueueFull(f"인쇄 대기열이 가득 찼습니다 (대기 {queued}건). 잠시 후 다시 시도하세요.")
             self._jobs[job_id] = {
                 "id": job_id,
                 "status": QUEUED,
@@ -45,7 +60,7 @@ class PrintJobQueue:
                 "printer": printer,
                 "error": None,
             }
-        self._queue.put((job_id, path, printer))
+        self._queue.put((job_id, path, printer, filename))
         return job_id
 
     def get_job(self, job_id):
@@ -53,6 +68,20 @@ class PrintJobQueue:
         with self._lock:
             job = self._jobs.get(job_id)
             return dict(job) if job else None
+
+    def drain(self):
+        """아직 시작하지 않은 작업을 모두 취소하고 임시 파일을 삭제 (앱 종료 시). 취소 건수 반환."""
+        cancelled = 0
+        while True:
+            try:
+                job_id, path, _printer, _filename = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self._set_status(job_id, ERROR, CANCELLED_MESSAGE)
+            self._remove_file(path)
+            self._queue.task_done()
+            cancelled += 1
+        return cancelled
 
     def _set_status(self, job_id, status, error=None):
         with self._lock:
@@ -69,28 +98,32 @@ class PrintJobQueue:
         for jid in finished[:excess] if excess > 0 else []:
             del self._jobs[jid]
 
-    def _process(self, job_id, path, printer):
+    @staticmethod
+    def _remove_file(path):
+        try:
+            os.remove(path)
+        except OSError as e:
+            logger.warning("임시 파일 삭제 실패: %s", e)
+
+    def _process(self, job_id, path, printer, filename=""):
         """단일 작업 처리. 임시 파일은 성공/실패와 무관하게 삭제한다."""
         self._set_status(job_id, PRINTING)
         try:
-            self._print_func(path, printer)
+            self._print_func(path, printer, filename or None)
             self._set_status(job_id, DONE)
         except Exception as e:
             logger.warning("인쇄 실패 (job %s, printer %s): %s", job_id, printer, e)
             self._set_status(job_id, ERROR, str(e))
         finally:
-            try:
-                os.remove(path)
-            except OSError as e:
-                logger.warning("임시 파일 삭제 실패: %s", e)
+            self._remove_file(path)
 
     def _worker(self):
         while True:
-            job_id, path, printer = self._queue.get()
+            item = self._queue.get()
             try:
                 try:
-                    self._process(job_id, path, printer)
+                    self._process(*item)
                 except Exception:
-                    logger.exception("작업 처리 중 예기치 못한 오류 (job %s)", job_id)
+                    logger.exception("작업 처리 중 예기치 못한 오류 (job %s)", item[0])
             finally:
                 self._queue.task_done()

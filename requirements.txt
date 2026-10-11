@@ -1,9 +1,12 @@
-fastapi>=0.104.1
-uvicorn[standard]>=0.24.0
-python-multipart>=0.0.6
-pillow>=10.1.0
-pywin32>=306
-customtkinter
-qrcode
-nuitka
-ordered-set
+# 런타임 의존성 — 빌드 재현성을 위해 고정 (실측: 2026-07 빌드 venv 기준)
+fastapi==0.135.1
+uvicorn[standard]==0.41.0
+python-multipart==0.0.22
+pillow==12.1.1
+pywin32==311; sys_platform == "win32"
+customtkinter==5.2.2
+qrcode==8.2
+
+# 빌드 전용
+nuitka==4.0.2
+ordered-set==4.1.0

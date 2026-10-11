@@ -1,0 +1,47 @@
+name: CI
+
+# push/PR: Windows에서 단위 테스트 (WSL에서 못 보는 win32·PIL 경로 포함)
+# 태그(v*.*) 또는 수동 실행: Nuitka onefile 빌드 후 exe 아티팩트 업로드
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Import smoke (win32 모듈 포함 전체 import)
+        run: python -c "import app.api, app.gui, app.printing, app.autostart; print('import ok')"
+
+  build:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Nuitka onefile build
+        shell: cmd
+        run: echo. | python build_release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CoreDotPrinter-exe
+          path: |
+            release/CoreDotPrinter-*.exe
+            release/프린터서버.exe
+          if-no-files-found: error

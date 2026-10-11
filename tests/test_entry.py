@@ -5,6 +5,9 @@ import sys
 import tempfile
 import unittest
 
+import io
+from unittest import mock
+
 import printer_server
 
 
@@ -49,6 +52,64 @@ class NormalizeArgv0Test(unittest.TestCase):
         broken = os.path.dirname(os.path.abspath(sys.argv[0]))
         self.assertEqual(os.path.realpath(broken),
                          os.path.realpath(os.path.join(self.sub, "sub")))
+
+
+class RotateErrorLogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _log(self, name="error.log"):
+        return os.path.join(self.tmp, name)
+
+    def test_previous_log_preserved_as_dot1(self):
+        with open(self._log(), "w", encoding="utf-8") as f:
+            f.write("crash #1\n")
+        printer_server._rotate_error_log(self.tmp)
+        self.assertFalse(os.path.exists(self._log()))
+        with open(self._log("error.log.1"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "crash #1\n")
+
+    def test_second_rotation_overwrites_dot1(self):
+        for content in ("old\n", "new\n"):
+            with open(self._log(), "w", encoding="utf-8") as f:
+                f.write(content)
+            printer_server._rotate_error_log(self.tmp)
+        with open(self._log("error.log.1"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new\n")
+
+    def test_empty_log_not_rotated(self):
+        open(self._log(), "w").close()
+        printer_server._rotate_error_log(self.tmp)
+        self.assertTrue(os.path.exists(self._log()))
+        self.assertFalse(os.path.exists(self._log("error.log.1")))
+
+    def test_missing_log_is_noop(self):
+        printer_server._rotate_error_log(self.tmp)   # 예외 없음
+        self.assertFalse(os.path.exists(self._log("error.log.1")))
+
+
+class AlreadyRunningTest(unittest.TestCase):
+    def _respond(self, body):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        resp.read.return_value = body.encode("utf-8")
+        return resp
+
+    def test_our_server_detected_by_app_id(self):
+        with mock.patch("urllib.request.urlopen", return_value=self._respond(
+                '{"status":"ok","app":"coredot-printer","version":"2.8.0"}')):
+            self.assertTrue(printer_server._already_running(8000))
+
+    def test_other_service_with_status_ok_is_not_ours(self):
+        with mock.patch("urllib.request.urlopen", return_value=self._respond('{"status":"ok"}')):
+            self.assertFalse(printer_server._already_running(8000))
+
+    def test_connection_error_means_not_running(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("refused")):
+            self.assertFalse(printer_server._already_running(8000))
 
 
 if __name__ == "__main__":

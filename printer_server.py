@@ -57,8 +57,21 @@ def _hide_console():
         pass
 
 
+def _rotate_error_log(base_dir):
+    """이전 실행의 error.log를 error.log.1로 보존 (비어 있으면 그대로 둠).
+
+    자동 실행 환경에서 크래시 → 재기동 시 원인 로그가 지워지는 것을 막는다.
+    """
+    path = os.path.join(base_dir, "error.log")
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+
+
 def _already_running(port):
-    """중복 실행 감지 — /health 응답으로 '우리 서버'인지 식별.
+    """중복 실행 감지 — /health 응답의 app 식별자로 '우리 서버'인지 판정.
 
     포트를 쓰는 게 남의 프로세스면 False (GUI를 띄워 포트 변경 가능하게).
     """
@@ -66,7 +79,7 @@ def _already_running(port):
     try:
         with urllib.request.urlopen(f"http://localhost:{port}/health", timeout=1) as resp:
             body = resp.read().decode("utf-8", errors="replace")
-        return '"status"' in body and '"ok"' in body
+        return '"coredot-printer"' in body
     except Exception:
         return False
 
@@ -78,10 +91,12 @@ if __name__ == "__main__":
     os.chdir(_base_dir())
     _hide_console()
 
-    # stderr를 로그 파일로 리다이렉트 (에러 진단용)
+    # stderr를 로그 파일로 리다이렉트 (에러 진단용). 이전 로그는 error.log.1로 보존,
+    # 라인 버퍼링으로 하드 크래시 직전 줄까지 남긴다.
     try:
+        _rotate_error_log(_base_dir())
         sys.stdout = open(os.devnull, "w")
-        sys.stderr = open(os.path.join(_base_dir(), "error.log"), "w", encoding="utf-8")
+        sys.stderr = open(os.path.join(_base_dir(), "error.log"), "w", encoding="utf-8", buffering=1)
     except Exception:
         pass
 

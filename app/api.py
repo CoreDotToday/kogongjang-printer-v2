@@ -16,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import VERSION, compose, kiosk, printing
 from . import template as tpl
+from .config import get_config
 from .jobs import PrintJobQueue
 
 logger = logging.getLogger(__name__)
@@ -119,9 +120,34 @@ async def health_check():
     return {"status": "ok", "app": "coredot-printer", "version": VERSION}
 
 
+_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+def is_loopback_request(request):
+    """요청이 같은 PC(루프백)에서 왔는지. client 정보가 없으면 False."""
+    client = request.client
+    return bool(client and client.host in _LOOPBACK_HOSTS)
+
+
+def _require_remote_control(request):
+    """파괴적 엔드포인트 보호 — allow_remote_control이 꺼져 있으면 같은 PC 요청만 허용.
+
+    기본 바인드가 0.0.0.0 + CORS *라서, 이 검사가 없으면 같은 네트워크의 아무 기기나
+    브라우저가 방문한 아무 페이지가 PC를 끌 수 있다. (토큰 인증은 스코프 제외 — 설정 토글로 대신)
+    """
+    if get_config().get("allow_remote_control", False):
+        return
+    if not is_loopback_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="원격 제어가 허용되지 않았습니다 (같은 PC에서만 가능). "
+                   "GUI의 '원격 제어 허용'을 켜면 같은 네트워크에서도 사용할 수 있습니다.")
+
+
 @api.post("/close-kiosk")
-def close_kiosk():
-    """키오스크 Chrome 프로세스 종료"""
+def close_kiosk(request: Request):
+    """키오스크 Chrome 프로세스 종료 (allow_remote_control 꺼짐 시 같은 PC 요청만)"""
+    _require_remote_control(request)
     status, message = kiosk.close_kiosk()
     result = {"status": status}
     if message:
@@ -130,8 +156,9 @@ def close_kiosk():
 
 
 @api.post("/shutdown")
-def shutdown_windows():
-    """Windows 시스템 종료"""
+def shutdown_windows(request: Request):
+    """Windows 시스템 종료 (allow_remote_control 꺼짐 시 같은 PC 요청만)"""
+    _require_remote_control(request)
     try:
         subprocess.Popen(["shutdown", "/s", "/t", "5"], creationflags=subprocess.CREATE_NO_WINDOW)
         return {"status": "ok", "message": "5초 후 시스템이 종료됩니다."}

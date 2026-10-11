@@ -93,6 +93,7 @@ class PrinterAPILauncher:
         self.log_queue = queue.Queue()
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.allow_external_var = tk.BooleanVar(value=True)
+        self.allow_remote_control_var = tk.BooleanVar(value=False)
 
         # 프린터 관련 변수
         self.available_printers = []
@@ -500,6 +501,18 @@ class PrinterAPILauncher:
         )
         self.allow_external_check.pack(side='left', padx=(20, 0))
 
+        # 원격 제어 허용 (POST /shutdown, /close-kiosk를 같은 네트워크에서도 허용)
+        remote_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
+        remote_frame.pack(fill='x', padx=10, pady=(0, 8))
+        self.allow_remote_control_check = ctk.CTkCheckBox(
+            remote_frame,
+            text="원격 제어 허용 — 다른 기기에서 /shutdown·/close-kiosk 호출 가능 (기본: 같은 PC만)",
+            variable=self.allow_remote_control_var,
+            command=self._on_allow_remote_control_changed,
+            font=ctk.CTkFont(family="맑은 고딕", size=12)
+        )
+        self.allow_remote_control_check.pack(side='left')
+
     def _build_kiosk_tab(self, parent):
         # 키오스크 설정 프레임
         kiosk_frame = create_labeled_frame(parent, "키오스크 설정")
@@ -810,14 +823,22 @@ class PrinterAPILauncher:
         if self.is_running:
             messagebox.showinfo("알림", f"외부 접속이 {state}으로 저장되었습니다.\n서버 재시작 후 적용됩니다.")
 
+    def _on_allow_remote_control_changed(self):
+        """원격 제어 허용 체크박스 — 즉시 적용 (요청마다 설정을 읽는다)."""
+        allow = self.allow_remote_control_var.get()
+        self.config.set("allow_remote_control", allow)
+        state = "허용 (같은 네트워크)" if allow else "차단 (같은 PC만)"
+        self._append_log(f"원격 제어(/shutdown, /close-kiosk) {state}\n")
+
     def _apply_saved_settings(self):
         """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
         # 저장된 포트 복원 + URL 라벨 갱신
         self.port_var.set(str(self.config.port))
         self._update_url_label()
 
-        # 외부 접속 허용 상태 복원
+        # 외부 접속 허용·원격 제어 상태 복원
         self.allow_external_var.set(self.config.get("allow_external", True))
+        self.allow_remote_control_var.set(bool(self.config.get("allow_remote_control", False)))
 
         # 키오스크 설정 로드
         self._saved_urls = self.config.get("saved_urls", [])

@@ -39,6 +39,17 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -r requirements.txt
+      # Nuitka 컴파일 캐시(clcache 오브젝트·다운로드물) 보존 — 러너는 매번 새 머신이라
+      # 이게 없으면 C 파일 600여 개를 매번 처음부터 컴파일한다 (약 41분).
+      # key에 sha를 넣어 빌드마다 새 캐시를 저장하고, restore-keys로 가장 가까운 이전 캐시를 받는다.
+      - name: Nuitka cache
+        uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\Nuitka\Nuitka\Cache
+          key: nuitka-${{ runner.os }}-${{ hashFiles('requirements.txt') }}-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-${{ hashFiles('requirements.txt') }}-
+            nuitka-${{ runner.os }}-
       - name: Nuitka onefile build
         shell: cmd
         run: echo. | python build_release.py

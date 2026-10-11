@@ -14,7 +14,7 @@ from fastapi.responses import Response
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
-from . import compose, kiosk, printing
+from . import VERSION, compose, kiosk, printing
 from . import template as tpl
 from .jobs import PrintJobQueue
 
@@ -115,8 +115,8 @@ def get_print_job(job_id: str):
 
 @api.get("/health")
 async def health_check():
-    """서버 상태 확인"""
-    return {"status": "ok"}
+    """서버 상태 확인 — app 식별자·버전 포함 (중복 실행 감지, 키오스크 앱의 버전 확인용)"""
+    return {"status": "ok", "app": "coredot-printer", "version": VERSION}
 
 
 @api.post("/close-kiosk")

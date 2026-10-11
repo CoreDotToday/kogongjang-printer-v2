@@ -5,7 +5,6 @@ import sys
 import tempfile
 import unittest
 
-import io
 from unittest import mock
 
 import printer_server
@@ -52,43 +51,6 @@ class NormalizeArgv0Test(unittest.TestCase):
         broken = os.path.dirname(os.path.abspath(sys.argv[0]))
         self.assertEqual(os.path.realpath(broken),
                          os.path.realpath(os.path.join(self.sub, "sub")))
-
-
-class RotateErrorLogTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _log(self, name="error.log"):
-        return os.path.join(self.tmp, name)
-
-    def test_previous_log_preserved_as_dot1(self):
-        with open(self._log(), "w", encoding="utf-8") as f:
-            f.write("crash #1\n")
-        printer_server._rotate_error_log(self.tmp)
-        self.assertFalse(os.path.exists(self._log()))
-        with open(self._log("error.log.1"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), "crash #1\n")
-
-    def test_second_rotation_overwrites_dot1(self):
-        for content in ("old\n", "new\n"):
-            with open(self._log(), "w", encoding="utf-8") as f:
-                f.write(content)
-            printer_server._rotate_error_log(self.tmp)
-        with open(self._log("error.log.1"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), "new\n")
-
-    def test_empty_log_not_rotated(self):
-        open(self._log(), "w").close()
-        printer_server._rotate_error_log(self.tmp)
-        self.assertTrue(os.path.exists(self._log()))
-        self.assertFalse(os.path.exists(self._log("error.log.1")))
-
-    def test_missing_log_is_noop(self):
-        printer_server._rotate_error_log(self.tmp)   # 예외 없음
-        self.assertFalse(os.path.exists(self._log("error.log.1")))
 
 
 class AlreadyRunningTest(unittest.TestCase):

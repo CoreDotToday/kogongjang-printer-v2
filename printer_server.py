@@ -2,6 +2,9 @@
 """
 프린터 API 서버 - 진입점
 본체는 app/ 패키지에 있다. Nuitka onefile 빌드 대상.
+
+기동 단계는 startup.log(app.diag.mark)에 기록되어, 어느 단계에서 멈췄는지 추적할 수 있다.
+콘솔 모드는 attach — 더블클릭이면 콘솔 없음, cmd에서 실행하면 그 창에 출력이 붙는다.
 """
 import os
 import sys
@@ -22,11 +25,23 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(sys.argv[0]))
 
 
+def _emergency_log(message):
+    """app.diag조차 import되지 않을 때(onefile 손상 등)의 최후 기록. 실패는 무시."""
+    for folder in (_base_dir(), os.path.join(os.environ.get("LOCALAPPDATA", ""), "CoreDotPrinter")):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "startup.log"), "a", encoding="utf-8") as f:
+                f.write(message + "\n")
+            return
+        except Exception:
+            continue
+
+
 def show_startup_error(title, message):
     """시작 시 에러를 사용자에게 보여주는 함수 (GUI 초기화 전에도 동작)"""
     try:
-        with open(os.path.join(_base_dir(), "error.log"), "w", encoding="utf-8") as f:
-            f.write(f"{title}\n{message}\n")
+        sys.stderr.write(f"{title}\n{message}\n")
+        sys.stderr.flush()
     except Exception:
         pass
     try:
@@ -37,36 +52,6 @@ def show_startup_error(title, message):
         mb.showerror(title, message)
         root.destroy()
     except Exception:
-        pass
-
-
-def _hide_console():
-    """콘솔 창 숨기기 + 작업표시줄 제거 (Nuitka onefile 호환)"""
-    try:
-        import ctypes
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-        if hwnd:
-            GWL_EXSTYLE = -20
-            WS_EX_APPWINDOW = 0x00040000
-            WS_EX_TOOLWINDOW = 0x00000080
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            style = (style & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-            ctypes.windll.user32.ShowWindow(hwnd, 0)
-    except Exception:
-        pass
-
-
-def _rotate_error_log(base_dir):
-    """이전 실행의 error.log를 error.log.1로 보존 (비어 있으면 그대로 둠).
-
-    자동 실행 환경에서 크래시 → 재기동 시 원인 로그가 지워지는 것을 막는다.
-    """
-    path = os.path.join(base_dir, "error.log")
-    try:
-        if os.path.exists(path) and os.path.getsize(path) > 0:
-            os.replace(path, path + ".1")
-    except OSError:
         pass
 
 
@@ -88,28 +73,36 @@ if __name__ == "__main__":
     _normalize_argv0()
 
     # 작업 디렉토리를 exe가 있는 디렉토리로 변경 (레지스트리 자동 실행 시 CWD가 System32일 수 있음)
-    os.chdir(_base_dir())
-    _hide_console()
-
-    # stderr를 로그 파일로 리다이렉트 (에러 진단용). 이전 로그는 error.log.1로 보존,
-    # 라인 버퍼링으로 하드 크래시 직전 줄까지 남긴다.
     try:
-        _rotate_error_log(_base_dir())
-        sys.stdout = open(os.devnull, "w")
-        sys.stderr = open(os.path.join(_base_dir(), "error.log"), "w", encoding="utf-8", buffering=1)
+        os.chdir(_base_dir())
+    except OSError as e:
+        _emergency_log(f"chdir 실패: {e}")
+
+    try:
+        from app import diag
     except Exception:
-        pass
+        _emergency_log("app.diag import 실패 (배포 파일 손상 가능):\n" + traceback.format_exc())
+        raise
+
+    diag.mark("start", " | ".join(diag.environment_summary()))
+    diag.redirect_output()          # stderr → error.log (+콘솔), 이전 로그는 error.log.1
+    diag.mark("output redirected", f"console={diag.has_console()}")
 
     try:
         import logging
         logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 
         from tkinter import messagebox
+        from app import VERSION
         from app.config import get_config
         from app.gui import PrinterAPILauncher
+        diag.mark("imports ok", f"version={VERSION}")
 
         port = get_config().port
+        diag.mark("config ok", f"port={port}")
         if _already_running(port):
+            diag.mark("already running → exit")
+            diag.dismiss_onefile_splash()
             messagebox.showwarning(
                 "경고",
                 f"프린터 API 서버가 이미 실행 중입니다.\n(포트 {port})"
@@ -117,11 +110,17 @@ if __name__ == "__main__":
             sys.exit(0)
 
         PrinterAPILauncher().run()
+        diag.mark("exit", "mainloop 종료")
+    except SystemExit:
+        raise
     except Exception as e:
+        diag.mark("FATAL", f"{type(e).__name__}: {e}")
+        diag.dismiss_onefile_splash()
         show_startup_error(
             "프린터 서버 실행 오류",
             f"오류: {type(e).__name__}: {e}\n\n"
             f"상세:\n{traceback.format_exc()}\n\n"
-            f"이 오류가 계속되면 고객지원에 문의해주세요."
+            f"로그 폴더: {diag.log_dir()}\n"
+            f"이 오류가 계속되면 startup.log·error.log를 고객지원에 보내주세요."
         )
         sys.exit(1)

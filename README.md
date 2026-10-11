@@ -47,6 +47,9 @@ python build_release.py
 
 - 결과: `dist/프린터서버.exe` → `release/프린터서버.exe`, `release/CoreDotPrinter-<major.minor>.exe` 복사
 - Nuitka `--mode=onefile`, `--enable-plugin=tk-inter`, 번들 자산 `assets/` 포함. 첫 빌드는 수 분 소요
+- 콘솔 모드 `attach`: 더블클릭이면 콘솔 없음, cmd에서 실행하면 그 창에 출력이 붙음
+- 압축 해제 폴더 고정 `%LOCALAPPDATA%\CoreDotPrinter\<버전>`: 한 번만 풀고 재사용 (두 번째 실행부터 즉시 기동)
+- 빌드 시 PIL로 `dist/splash.png`를 생성해 onefile 스플래시로 사용 (창 생성 시 `app.diag`가 내림)
 - **`--zig`는 쓰지 않습니다.** zig 링커가 `.pdb`를 만들어 onefile 빌드가 FATAL로 실패합니다
   (공개 repo `docs/nuitka-customtkinter-guide.md`)
 - 새 패키지를 추가하면 보통 `build_release.py`의 `--include-package` 목록에도 넣어야 합니다
@@ -56,10 +59,11 @@ python build_release.py
 ## 2. 저장소 구조
 
 ```
-printer_server.py      진입점 (~130줄): argv0 정규화, chdir, 콘솔 숨김, stderr→error.log,
-                       error.log.1 회전, /health로 중복 실행 감지, GUI 기동
+printer_server.py      진입점 (~120줄): argv0 정규화, chdir, 진단 로그(startup.log) 단계 기록,
+                       stderr→error.log(+콘솔), /health로 중복 실행 감지, GUI 기동
 app/
   __init__.py          VERSION·APP_NAME·포트 상수 — 외부 의존성 없음 (어디서든 import 가능)
+  diag.py              기동 진단 — startup.log 단계 기록, 로그 폴더 폴백, stderr Tee, onefile 스플래시 내리기
   config.py            config.json 싱글턴 (스레드 안전, 원자적 저장, 검증된 port 프로퍼티)
   jobs.py              PrintJobQueue — 단일 워커 스레드 순차 인쇄, 상태 추적, 임시 파일 정리, 대기열 상한, drain
   printing.py          [win32] 프린터 열거·상태 비트 해석·여백 없는 인쇄 (DC 음수 오프셋)
@@ -88,8 +92,8 @@ requirements.txt       고정 버전 의존성 (런타임 + 빌드)
 
 ### 기동 순서 (`printer_server.py` → `gui.PrinterAPILauncher`)
 
-1. `sys.argv[0]` 절대 경로화 → exe 폴더로 `chdir` → 콘솔 창 숨김
-2. 이전 `error.log`를 `error.log.1`로 보존하고 stderr를 새 `error.log`로 (라인 버퍼링)
+1. `sys.argv[0]` 절대 경로화 → exe 폴더로 `chdir` → `startup.log`에 "start" + 환경 정보 기록
+2. 이전 `error.log`를 `error.log.1`로 보존하고 stderr를 새 `error.log`로 (콘솔이 있으면 양쪽에, 라인 버퍼링)
 3. `config.port`로 `GET /health` 프로브 → 응답에 `"coredot-printer"`가 있으면 "이미 실행 중" 경고 후 종료
    (남의 서비스가 포트를 쓰는 경우엔 GUI를 띄워 포트를 바꿀 수 있게 함)
 4. GUI: `data/`에 번들 기본 자산 1회 복사 → 설정 복원 → 인쇄 워커 기동 → 프린터 목록 백그라운드 조회
@@ -175,8 +179,11 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 ## 6. 로그와 진단
 
+exe 옆 폴더에 쓸 수 없으면(Program Files·네트워크 드라이브) `%LOCALAPPDATA%\CoreDotPrinter\`에 기록된다.
+
 | 파일 (exe 옆) | 내용 |
 |---|---|
+| `startup.log` | 기동 단계: start(환경 정보) → output redirected → imports ok → config ok → gui created → mainloop → exit/FATAL. 어느 단계에서 멈췄는지 바로 보인다. 256KB 넘으면 `.1`로 회전 |
 | `error.log` | stderr. 시작 실패 traceback, `logging` WARNING 이상. 기동마다 새로 씀 |
 | `error.log.1` | 직전 실행의 `error.log` (비어 있지 않았을 때만) |
 | `server.log` (+`.1`~`.3`) | INFO. uvicorn 접근 로그(/health 제외)·앱 로그. 1MB마다 회전 |
@@ -248,5 +255,6 @@ win32·PIL 경로(`printing`, `autostart`, `compose`, `api`, `gui`)는 자동 �
 | 빌드가 `.pdb` FATAL로 실패 | `--zig` 사용 흔적. MSVC 또는 MinGW64(자동 다운로드) 사용 |
 | `config.json`이 `src\src\config.json`에 생김 | 옛 버그. `_normalize_argv0`로 해결됨 (`test_entry.py` 회귀 테스트) |
 | 실행 즉시 "이미 실행 중" | 같은 포트의 다른 인스턴스. 작업 관리자에서 `프린터서버.exe` 확인 |
+| 더블클릭해도 아무것도 안 뜸 | `startup.log`가 없으면 Python 시작 전 실패(백신·AppLocker·압축 해제). cmd에서 exe를 실행하면 부트스트랩 오류가 콘솔에 보임. `%LOCALAPPDATA%\CoreDotPrinter\<버전>` 폴더를 지우면 다시 풀어 씀 |
 | `/close-kiosk`가 `no_process`인데 창이 남음 | v2.8.0 이전 동작. PowerShell 정리로 해결됨 |
 | 다른 기기에서 `/shutdown` 403 | 기본 동작. GUI "원격 제어 허용" 체크 |

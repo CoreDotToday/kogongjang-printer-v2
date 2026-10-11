@@ -9,6 +9,35 @@ import sys
 import os
 import shutil
 
+SPLASH_PATH = os.path.join("dist", "splash.png")
+
+
+def make_splash(version):
+    """onefile 압축 해제 동안 보여줄 스플래시 이미지 생성 (PIL + 번들 나눔 폰트).
+
+    "더블클릭했는데 아무것도 안 뜸" 오해를 막는 것이 목적. 생성 실패 시 None (스플래시 없이 빌드).
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        font_path = os.path.join("assets", "fonts", "nanum.ttf")
+        w, h = 460, 200
+        img = Image.new("RGB", (w, h), (28, 30, 36))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, w - 1, h - 1], outline=(70, 110, 190), width=3)
+        title = ImageFont.truetype(font_path, 26)
+        body = ImageFont.truetype(font_path, 16)
+        small = ImageFont.truetype(font_path, 13)
+        draw.text((30, 44), "코어닷투데이 프린터 서버", font=title, fill=(235, 235, 240))
+        draw.text((30, 96), "시작하는 중입니다… 잠시만 기다려 주세요.", font=body, fill=(180, 190, 210))
+        draw.text((30, 124), "처음 실행은 파일을 준비하느라 더 걸릴 수 있습니다.", font=small, fill=(130, 140, 160))
+        draw.text((30, 160), f"v{version}", font=small, fill=(90, 150, 255))
+        os.makedirs(os.path.dirname(SPLASH_PATH), exist_ok=True)
+        img.save(SPLASH_PATH, "PNG")
+        return SPLASH_PATH
+    except Exception as e:
+        print(f"[경고] 스플래시 이미지 생성 실패 ({e}) — 스플래시 없이 빌드합니다.")
+        return None
+
 
 def check_nuitka():
     """Nuitka 설치 확인 및 자동 설치"""
@@ -45,6 +74,10 @@ def build_exe():
     if not has_icon:
         print(f"[경고] {icon_file} 파일이 없습니다. 기본 아이콘을 사용합니다.")
 
+    from app import VERSION
+    version4 = ".".join((VERSION.split(".") + ["0", "0", "0"])[:4])   # 2.9.0 → 2.9.0.0 (Windows 버전 리소스)
+    splash = make_splash(VERSION)
+
     # 이전 빌드 잔여물 정리 (Nuitka가 예상 밖 파일을 빌드 산출물로 오인하지 않도록)
     for leftover in ("_nuitka_temp.exe", "_nuitka_temp.pdb"):
         leftover_path = os.path.join("dist", leftover)
@@ -59,7 +92,17 @@ def build_exe():
     cmd = [
         sys.executable, "-m", "nuitka",
         "--mode=onefile",
-        "--windows-console-mode=disable",
+        # attach: 더블클릭이면 콘솔 없음, cmd에서 실행하면 그 창에 stdout/stderr가 붙는다 (현장 진단용)
+        "--windows-console-mode=attach",
+        # 압축 해제 폴더를 고정 — 한 번만 풀고 재사용(두 번째 실행부터 즉시 기동),
+        # %TEMP% 정리 정책·AppLocker의 TEMP 실행 차단 영향 축소, 폴더를 열어 상태 확인 가능
+        "--onefile-tempdir-spec={CACHE_DIR}\\CoreDotPrinter\\{VERSION}",
+        # Windows 버전 리소스 (exe 속성에 표시, {VERSION} 치환에도 사용)
+        "--company-name=CoreDot Today",
+        "--product-name=CoreDotPrinter",
+        f"--product-version={version4}",
+        f"--file-version={version4}",
+        "--file-description=CoreDot Today Printer API Server",
         # CI 등 비대화형 환경에서 Dependency Walker·MinGW 자동 다운로드 프롬프트에 멈추지 않도록
         "--assume-yes-for-downloads",
         "--output-filename=프린터서버.exe",
@@ -92,6 +135,11 @@ def build_exe():
         # 빌드 후 중간 파일 정리
         "--remove-output",
     ]
+
+    # 스플래시 (onefile 압축 해제 동안 표시, 창 생성 시 app.diag가 내림)
+    if splash:
+        cmd.append(f"--onefile-windows-splash-screen-image={splash}")
+        print(f"[OK] 스플래시: {splash}")
 
     # 아이콘 추가
     if has_icon:
@@ -136,7 +184,6 @@ def build_exe():
 
         # GitHub 릴리스 자산용 ASCII 파일명 사본
         # (한글 자산명은 GitHub이 'default.exe'로 바꿔버리므로 ASCII 이름이 필요)
-        from app import VERSION
         release_tag = ".".join(VERSION.split(".")[:2])   # 2.4.0 → 태그 관례 '2.4'
         asset_exe = os.path.join(release_dir, f"CoreDotPrinter-{release_tag}.exe")
         shutil.copy2(exe_path, asset_exe)

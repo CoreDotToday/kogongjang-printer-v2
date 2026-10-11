@@ -18,7 +18,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import autostart, kiosk
+from . import autostart, diag, kiosk
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
@@ -153,6 +153,10 @@ class PrinterAPILauncher:
 
         # 종료 시 정리
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+        # 창이 만들어졌으니 onefile 스플래시를 내리고 기동 단계를 기록
+        diag.dismiss_onefile_splash()
+        diag.mark("gui created", f"log_dir={diag.log_dir()}")
 
     def log(self, message):
         """로그 메시지를 큐에 추가"""
@@ -1572,4 +1576,5 @@ class PrinterAPILauncher:
         self.root.destroy()
 
     def run(self):
+        diag.mark("mainloop")
         self.root.mainloop()

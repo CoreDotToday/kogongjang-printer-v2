@@ -203,9 +203,11 @@ class PrinterAPILauncher:
             for name in self.available_printers
         ]
 
-        # 현재 선택 보존: 목록에서 사라졌으면 기본 프린터로 대체
+        # 현재 선택 보존. 아직 아무것도 선택되지 않았을 때만 기본 프린터로 대체한다.
+        # 선택된 프린터가 목록에서 잠시 사라진 경우(USB 분리·절전)는 선택을 유지하고
+        # '미연결'로 표시 — 되돌아오면 그대로 다시 쓰인다.
         current = self.selected_printer.get()
-        if current not in self.available_printers:
+        if not current:
             current = default_printer if default_printer in self.available_printers else ""
             self.selected_printer.set(current)
 
@@ -237,8 +239,14 @@ class PrinterAPILauncher:
         if not name:
             self.printer_combo.set("")
             return
-        label = self._printer_statuses.get(name, ("", ""))[0]
+        label = self._printer_status_for(name)[0]
         self.printer_combo.set(f"{name}{STATUS_SEP}{label}" if label else name)
+
+    def _printer_status_for(self, name):
+        """선택 프린터의 (라벨, 색상키). 목록에 없으면 '미연결'."""
+        if self._printers_loaded and name not in self.available_printers:
+            return ("미연결", "red")
+        return self._printer_statuses.get(name, ("상태 조회 필요", "gray"))
 
     def _update_status_label(self):
         """선택된 프린터의 상태를 라벨에 반영"""
@@ -246,7 +254,7 @@ class PrinterAPILauncher:
         if not name:
             self.printer_status_label.configure(text="", text_color="gray")
             return
-        label, color = self._printer_statuses.get(name, ("상태 조회 필요", "gray"))
+        label, color = self._printer_status_for(name)
         self.printer_status_label.configure(
             text=f"● {label}",
             text_color=STATUS_COLORS.get(color, "gray")
@@ -854,11 +862,15 @@ class PrinterAPILauncher:
         saved_printer = self.config.get("printer", "")
         auto_start = self.config.get("auto_start", False)
 
-        # 저장된 프린터가 현재 설치된 목록에 있으면 선택
-        if saved_printer and saved_printer in self.available_printers:
+        # 저장된 프린터를 선택 — 지금 목록에 없어도(미연결) 선택을 유지해 재연결 시 그대로 사용
+        if saved_printer:
             self.selected_printer.set(saved_printer)
             self._set_combo_display(saved_printer)
-            self._append_log(f"저장된 프린터 선택: {saved_printer}\n")
+            if saved_printer in self.available_printers:
+                self._append_log(f"저장된 프린터 선택: {saved_printer}\n")
+            else:
+                self._append_log(f"저장된 프린터 '{saved_printer}'가 현재 연결되어 있지 않습니다 (미연결). "
+                                 f"연결되면 자동으로 사용됩니다.\n")
 
         # 현재 선택을 모듈 상태 + 상태 라벨에 반영
         set_selected_printer(self.selected_printer.get())

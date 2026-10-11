@@ -96,10 +96,14 @@ def get_printer_status(name):
     return ("알 수 없음", "gray")
 
 
-def print_without_margins(path, printer):
-    """여백 없이 이미지 인쇄. 실패 시 예외를 던지고 DC를 정리한다."""
+def print_without_margins(path, printer, doc_name=None):
+    """여백 없이 이미지 인쇄. 실패 시 예외를 던지고 DC를 정리한다.
+
+    doc_name: Windows 인쇄 대기열에 표시될 문서명 (기본: 파일명). 임시 경로가 그대로 보이지 않게.
+    """
     if not os.path.exists(path):
         raise FileNotFoundError(path)
+    doc_name = (doc_name or os.path.basename(path))[:200]
 
     image = Image.open(path)
     try:
@@ -112,7 +116,7 @@ def print_without_margins(path, printer):
             printable_area = hdc.GetDeviceCaps(110), hdc.GetDeviceCaps(111)
             printer_margins = (hdc.GetDeviceCaps(112), hdc.GetDeviceCaps(113))
 
-            hdc.StartDoc(path)
+            hdc.StartDoc(doc_name)
             doc_started = True
             hdc.StartPage()
 

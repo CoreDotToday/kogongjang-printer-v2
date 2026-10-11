@@ -1556,6 +1556,9 @@ class PrinterAPILauncher:
             if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?"):
                 return
             self.stop_server()
+        cancelled = jobs.drain()   # 아직 시작 안 한 인쇄의 임시 파일 정리 (워커는 데몬이라 그냥 죽음)
+        if cancelled:
+            logger.warning("종료로 취소된 대기 인쇄 작업: %d건", cancelled)
         self.root.destroy()
 
     def run(self):

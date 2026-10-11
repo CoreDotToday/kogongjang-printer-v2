@@ -60,6 +60,8 @@ def build_exe():
         sys.executable, "-m", "nuitka",
         "--mode=onefile",
         "--windows-console-mode=disable",
+        # CI 등 비대화형 환경에서 Dependency Walker·MinGW 자동 다운로드 프롬프트에 멈추지 않도록
+        "--assume-yes-for-downloads",
         "--output-filename=프린터서버.exe",
         "--output-dir=dist",
         # 패키지 포함

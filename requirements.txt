@@ -11,4 +11,5 @@ qrcode==8.2
 
 # 빌드 전용
 nuitka==4.0.2
+zstandard==0.25.0   # onefile 압축 (없으면 비압축 exe + 경고)
 ordered-set==4.1.0

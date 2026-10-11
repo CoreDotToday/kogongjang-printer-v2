@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """백그라운드 uvicorn 서버 래퍼."""
 import logging
+import os
+import sys
 import threading
+from logging.handlers import RotatingFileHandler
 
 import uvicorn
 
@@ -18,6 +21,35 @@ class HealthAccessFilter(logging.Filter):
 
 
 _health_filter = HealthAccessFilter()
+
+SERVER_LOG_NAME = "server.log"
+SERVER_LOG_MAX_BYTES = 1024 * 1024
+SERVER_LOG_BACKUPS = 3
+
+_file_handler = None   # 지연 생성 — 실패하면 False로 표시해 재시도하지 않음
+
+
+def server_log_path():
+    """exe(또는 스크립트) 옆 server.log 경로."""
+    return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), SERVER_LOG_NAME)
+
+
+def get_file_handler():
+    """운영 로그 파일 핸들러 (회전 1MB×3). GUI 링 버퍼는 1,000줄뿐이라 현장 문의 대응용으로 남긴다."""
+    global _file_handler
+    if _file_handler is None:
+        try:
+            handler = RotatingFileHandler(
+                server_log_path(), maxBytes=SERVER_LOG_MAX_BYTES,
+                backupCount=SERVER_LOG_BACKUPS, encoding="utf-8")
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+            handler.setLevel(logging.INFO)
+            _file_handler = handler
+        except OSError as e:
+            logger.warning("server.log 생성 실패: %s", e)
+            _file_handler = False
+    return _file_handler or None
 
 
 class QueueLogHandler(logging.Handler):
@@ -61,18 +93,25 @@ class UvicornServer:
         access_logger = logging.getLogger("uvicorn.access")
         if _health_filter not in access_logger.filters:
             access_logger.addFilter(_health_filter)
-        if not self.log_callback:
+        handlers = []
+        if self.log_callback:
+            handler = QueueLogHandler(self.log_callback)
+            handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
+            handlers.append(handler)
+        file_handler = get_file_handler()
+        if file_handler:
+            handlers.append(file_handler)
+        if not handlers:
             return
-        handler = QueueLogHandler(self.log_callback)
-        handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
         for name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
             log = logging.getLogger(name)
-            log.handlers = [handler]
+            log.handlers = list(handlers)
             log.propagate = False
-        # app 패키지 로거(jobs/printing의 인쇄 실패 경고 등)도 GUI 로그로 전달.
+        # app 패키지 로거(jobs/printing의 인쇄 실패 경고 등)도 GUI 로그·server.log로 전달.
         # propagate는 유지 — root(stderr → error.log) 경로 보존.
         app_logger = logging.getLogger("app")
-        app_logger.handlers = [handler]
+        app_logger.handlers = list(handlers)
+        app_logger.setLevel(logging.INFO)
         app_logger.propagate = True
 
     def _run(self):
@@ -88,6 +127,7 @@ class UvicornServer:
         self._setup_log_redirect()
         if self.log_callback:
             self.log_callback(f"Uvicorn running on http://{self.host}:{self.port}\n")
+        logger.info("서버 시작: http://%s:%d", self.host, self.port)
 
         try:
             self.server.run()

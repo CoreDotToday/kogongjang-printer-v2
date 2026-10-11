@@ -9,6 +9,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  PYTHONUTF8: "1"        # Windows 러너 콘솔(cp1252)에서 한글 출력이 UnicodeEncodeError로 죽는 것 방지
+  PYTHONIOENCODING: utf-8
+
 jobs:
   test:
     runs-on: windows-latest

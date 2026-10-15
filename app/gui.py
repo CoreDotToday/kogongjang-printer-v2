@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """customtkinter GUI 런처."""
 import copy
+import ctypes
 import logging
 import math
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from tkinter import filedialog
@@ -18,37 +20,95 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import autostart, diag, kiosk
+from . import aliases, autostart, central, devmode, diag, kiosk, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
 from .changelog import CHANGELOG, parse_change
 from .config import get_config
 from .netutil import get_local_ip
-from .printing import get_available_printers, get_default_printer, get_printer_status
-from .server import UvicornServer
+from .printing import get_available_printers, get_default_printer, is_printer_connected
+from .server import UvicornServer, attach_app_logging
+from .usbport import usb_port_presence
 
 logger = logging.getLogger(__name__)
 
-# 콤보박스 표시용: "프린터이름  ·  상태" 구분자
-STATUS_SEP = "  ·  "
-# 상태 색상 키 → CTk 색상
-STATUS_COLORS = {
-    "green": "#4CAF50",
-    "orange": "#FFC107",
-    "red": "#f44336",
-    "gray": "gray",
-}
+# 프린터 연결 표시 — 연결 여부만 보여 준다 (True 연결됨 / False 미연결 / None 아직 모름)
+LAMP_COLORS = {True: "#4CAF50", False: "#f44336", None: "gray"}
+CONNECTION_TEXT = {True: "연결됨", False: "미연결", None: ""}
+STATUS_SEP = "  ·  "          # 프린터 선택 목록의 "프린터 이름  ·  연결됨" 구분자
 
 MAX_LOG_LINES = 1000          # GUI 로그 최대 줄 수 (링 버퍼)
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
 SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
 
+MAX_KIOSK_ARG_ROWS = 5        # 키오스크 시작 옵션 입력 칸 최대 수
+DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안의 열기 요청은 무시 (다시 눌러 닫기)
+WINDOW_WIDTH = 680
+WINDOW_HEIGHT = 840           # 처음 열 때의 창 높이
+WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼과 하단 정보 줄이 보인다 (로그 창만 줄어든다)
+MAX_PRINTER_ROWS = 6          # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
+EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
+EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
+KIOSK_ARGS_MENU_LABEL = "저장된 옵션"
+KIOSK_ARGS_MENU_EMPTY = "(저장된 옵션 없음)"
+
 LIVE_PREVIEW_DEBOUNCE_MS = 300   # 편집 중 미리보기 재렌더 디바운스
 LIVE_PREVIEW_DPI = 72            # 내장 미리보기 렌더 해상도 (A4 → 595×842px)
 PREVIEW_MAX_W = 250              # 미리보기 표시 최대 폭(px)
 PREVIEW_MAX_H = 340              # 미리보기 표시 최대 높이(px)
+
+
+class Tooltip:
+    """위젯에 마우스를 올리면 짧은 설명을 띄운다. 글자는 띄울 때마다 text_func로 구한다 (상태처럼 바뀌는 값용)."""
+
+    def __init__(self, widget, text_func):
+        self._widget = widget
+        self._text_func = text_func
+        self._tip = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+
+    def _show(self, _event=None):
+        text = self._text_func()
+        if self._tip is not None or not text:
+            return
+        self._tip = tip = tk.Toplevel(self._widget)
+        tip.wm_overrideredirect(True)
+        tip.attributes("-topmost", True)
+        tk.Label(tip, text=text, bg="gray20", fg="white", font=("맑은 고딕", 9), padx=8, pady=4).pack()
+        tip.wm_geometry(f"+{self._widget.winfo_rootx() + 18}+{self._widget.winfo_rooty() + 22}")
+
+    def _hide(self, _event=None):
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
+
+def make_dropdowns_toggle():
+    """드롭다운(프린터 선택·저장된 URL 등)이 열려 있을 때 같은 자리를 다시 누르면 닫히기만 하게 한다.
+
+    Windows에서는 열린 메뉴 바깥을 누르면 메뉴가 닫힌 뒤 그 클릭이 아래 위젯에 그대로 전달된다.
+    그래서 콤보박스를 다시 누르면 닫히자마자 또 열려, 몇 번을 눌러도 목록이 계속 떠 있었다.
+    메뉴가 닫힌 직후(DROPDOWN_REOPEN_GUARD_SEC 이내)의 열기 요청은 그 클릭으로 보고 무시한다.
+    customtkinter의 모든 드롭다운이 이 메뉴를 쓰므로 한 번만 호출하면 된다.
+    """
+    from customtkinter.windows.widgets.core_widget_classes import DropdownMenu
+    if getattr(DropdownMenu, "_toggle_patched", False):
+        return
+    original_open = DropdownMenu.open
+
+    def open_unless_just_closed(self, x, y):
+        if time.monotonic() - getattr(self, "_closed_at", 0.0) < DROPDOWN_REOPEN_GUARD_SEC:
+            return
+        try:
+            original_open(self, x, y)      # Windows에서는 메뉴가 닫힐 때까지 여기서 기다린다
+        finally:
+            self._closed_at = time.monotonic()
+
+    DropdownMenu.open = open_unless_just_closed
+    DropdownMenu._toggle_patched = True
 
 
 def create_labeled_frame(parent, title):
@@ -68,9 +128,9 @@ class PrinterAPILauncher:
 
         self.root = ctk.CTk()
         self.root.title(f"{APP_NAME}  v{VERSION}")
-        self.root.geometry("680x800")
+        self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.root.resizable(False, True)   # 세로만 조절 가능 — 1366×768 등 낮은 화면에서 하단이 잘리지 않게
-        self.root.minsize(680, 700)
+        self.root.minsize(WINDOW_WIDTH, WINDOW_MIN_HEIGHT)
 
         # 아이콘 설정
         try:
@@ -98,17 +158,29 @@ class PrinterAPILauncher:
 
         # 프린터 관련 변수
         self.available_printers = []
-        self.selected_printer = tk.StringVar()   # raw 이름만 저장 (콤보 표시값 아님)
-        self._printer_statuses = {}              # name → (라벨, 색상키)
+        self.selected_printer = tk.StringVar()   # 기본 프린터 (첫 줄의 프린터)
+        self._printer_connected = {}             # 프린터 이름 → 연결 여부
         self._printers_loading = False           # 백그라운드 조회 재진입 방지
         self._printers_loaded = False   # 최초 조회 완료 여부
         self.auto_start_var = tk.BooleanVar(value=False)
+
+        # 중앙제어 — 이 PC 의 프린터를 중앙 큐에 맡긴다 (app.central). 서버와 별개로 켜고 끈다
+        self.central_enabled_var = tk.BooleanVar(value=False)
+        self.central_url_var = tk.StringVar()
+        self.central_host_var = tk.StringVar()
+        self.central_link = None
 
         # 키오스크 관련 변수
         self.kiosk_url_var = tk.StringVar()
         self.kiosk_auto_open_var = tk.BooleanVar(value=False)
         self.kiosk_zoom_var = tk.StringVar(value="100")
         self._saved_urls = []
+        self._kiosk_arg_rows = []          # 시작 옵션 입력 칸 [{frame, entry, menu}]
+        self._saved_kiosk_args = []        # '저장된 옵션' 목록
+        self._printer_rows = []            # 프린터 줄 [{frame, lamp, entry, combo, summary, devmode, paper, status, saved}]
+        self._default_paper_cache = {}     # 프린터 → Windows 기본 설정의 용지 (드라이버 조회 결과, 새로고침 때 비움)
+        self._extra_rows_height = 0        # 추가한 줄(프린터·시작 옵션) 때문에 늘린 창 높이
+        self._fit_pending = False          # 창이 그려진 뒤 높이를 다시 맞출 예약 여부
 
         # 템플릿 탭 상태
         self._templates = {}               # id(파일명 스템) → 정규화된 템플릿
@@ -137,13 +209,31 @@ class PrinterAPILauncher:
         tpl.ensure_default_data()
 
         # UI 초기화
+        make_dropdowns_toggle()
         self.setup_ui()
+
+        # 터치 화면 보조 — 입력 칸을 터치하면 터치 키보드, 길게 누르면 편집 메뉴 (키보드 없는 키오스크용)
+        touch.install(self.root)
+
+        # app.* 로그를 서버를 켜기 전부터 로그 창·server.log 로 — 중앙제어는 서버 없이도 돈다
+        attach_app_logging(self.log)
 
         # 비프린터 설정(포트·외부접속·키오스크)은 프린터 조회를 기다리지 않고 즉시 복원
         self._apply_saved_settings()
 
         # 인쇄 작업 워커 기동
         jobs.start()
+
+        # 중앙제어 — 설정이 켜져 있으면 바로 붙는다 (서버 시작과 무관)
+        self.central_link = central.CentralLink(
+            self.config,
+            central.LocalPrinters(jobs.submit, jobs.get_job, self.config.get),
+            on_event=lambda kind, value: self.root.after(0, lambda: self._apply_central_event(kind, value)),
+        )
+        central.set_link(self.central_link)
+        self.central_host_var.set(self.central_link.host)
+        if self.central_enabled_var.get():
+            self.central_link.start()
 
         # 프린터 목록 로드 (백그라운드) 후 프린터 관련 설정 적용
         self.load_printers(then=self._apply_saved_printer)
@@ -174,7 +264,7 @@ class PrinterAPILauncher:
         self.log_text.see(tk.END)
 
     def load_printers(self, then=None):
-        """프린터 목록·상태를 백그라운드 스레드에서 조회 (GUI 블로킹 방지).
+        """프린터 목록·연결 여부를 백그라운드 스레드에서 조회 (GUI 블로킹 방지).
 
         then: 조회 완료 후 GUI 스레드에서 실행할 콜백 (설정 적용 등).
         """
@@ -186,27 +276,23 @@ class PrinterAPILauncher:
             try:
                 printers = get_available_printers()
                 default = get_default_printer()
-                statuses = {p["name"]: get_printer_status(p["name"]) for p in printers}
+                usb_presence = usb_port_presence()
+                connected = {p["name"]: is_printer_connected(p["name"], usb_presence) for p in printers}
             except Exception as e:
                 logger.warning("프린터 조회 실패: %s", e)
-                printers, default, statuses = [], None, {}
-            self.root.after(0, lambda: self._apply_printer_data(printers, default, statuses, then))
+                printers, default, connected = [], None, {}
+            self.root.after(0, lambda: self._apply_printer_data(printers, default, connected, then))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_printer_data(self, printers, default_printer, statuses, then=None):
+    def _apply_printer_data(self, printers, default_printer, connected, then=None):
         """백그라운드 조회 결과를 GUI에 반영 (GUI 스레드에서 실행)."""
         self._printers_loading = False
         changed = (not self._printers_loaded
                    or [p["name"] for p in printers] != self.available_printers)
         self._printers_loaded = True
         self.available_printers = [p["name"] for p in printers]
-        self._printer_statuses = statuses
-
-        display_values = [
-            f"{name}{STATUS_SEP}{statuses.get(name, ('', ''))[0]}"
-            for name in self.available_printers
-        ]
+        self._printer_connected = connected
 
         # 현재 선택 보존. 아직 아무것도 선택되지 않았을 때만 기본 프린터로 대체한다.
         # 선택된 프린터가 목록에서 잠시 사라진 경우(USB 분리·절전)는 선택을 유지하고
@@ -219,9 +305,13 @@ class PrinterAPILauncher:
         # 모듈 상태 반영 (API 엔드포인트가 참조)
         set_selected_printer(current)
 
-        self.printer_combo.configure(values=display_values or [""])
-        self._set_combo_display(current)
-        self._update_status_label()
+        first = self._printer_rows[0]
+        if first["combo"].get() != current:
+            first["combo"].set(current)
+        for row in self._printer_rows:
+            row["combo"].configure(values=self._printer_choices(row["combo"].get()))
+            self._refresh_row_summary(row)
+            self._refresh_row_status(row, announce=True)
 
         # 주기 자동 갱신 시 로그 스팸 방지 — 목록이 실제로 바뀐 경우(최초 로드 포함)만 출력
         if changed:
@@ -239,34 +329,15 @@ class PrinterAPILauncher:
         self.load_printers()
         self.root.after(STATUS_REFRESH_MS, self._auto_refresh_printers)
 
-    def _set_combo_display(self, name):
-        """콤보박스의 표시값을 '이름 · 상태'로 설정"""
-        if not name:
-            self.printer_combo.set("")
-            return
-        label = self._printer_status_for(name)[0]
-        self.printer_combo.set(f"{name}{STATUS_SEP}{label}" if label else name)
-
-    def _printer_status_for(self, name):
-        """선택 프린터의 (라벨, 색상키). 목록에 없으면 '미연결'."""
-        if self._printers_loaded and name not in self.available_printers:
-            return ("미연결", "red")
-        return self._printer_statuses.get(name, ("상태 조회 필요", "gray"))
-
-    def _update_status_label(self):
-        """선택된 프린터의 상태를 라벨에 반영"""
-        name = self.selected_printer.get()
-        if not name:
-            self.printer_status_label.configure(text="", text_color="gray")
-            return
-        label, color = self._printer_status_for(name)
-        self.printer_status_label.configure(
-            text=f"● {label}",
-            text_color=STATUS_COLORS.get(color, "gray")
-        )
+    def _is_connected(self, name):
+        """프린터 연결 여부. 첫 조회가 끝나기 전이면 None, 목록에 없는(Windows에서 지워진) 프린터는 False."""
+        if not self._printers_loaded:
+            return None
+        return bool(self._printer_connected.get(name, False))
 
     def refresh_printers(self):
-        """프린터 목록 새로고침"""
+        """프린터 목록 새로고침 — 모든 프린터 줄의 선택지·연결 상태·용지 표시에 반영된다"""
+        self._default_paper_cache.clear()
         self._append_log("\n프린터 목록을 새로고침합니다...\n")
         self._printers_loaded = False   # 수동 새로고침은 목록 불변이어도 결과 로그 출력
         self.load_printers()
@@ -281,6 +352,11 @@ class PrinterAPILauncher:
 
         self.status_label = ctk.CTkLabel(status_frame, text="서버 중지됨", font=ctk.CTkFont(family="맑은 고딕", size=16, weight="bold"))
         self.status_label.pack(side='left', padx=10)
+
+        # 중앙제어 상태 — 어느 탭에 있든 보이게 상태 줄 오른쪽에 (연결 번호가 뜨면 여기에도 크게)
+        self.central_status_label = ctk.CTkLabel(
+            status_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"), text_color="gray")
+        self.central_status_label.pack(side='right', padx=12)
 
         # 서버 정보
         info_frame = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -312,6 +388,7 @@ class PrinterAPILauncher:
         tab_basic = self.tabview.add("기본")
         self._build_server_tab(tab_basic)
         self._build_kiosk_tab(tab_basic)
+        self._build_central_tab(self.tabview.add("중앙제어"))
         self._build_template_tab(self.tabview.add("템플릿"))
 
         # 제어 버튼
@@ -376,9 +453,11 @@ class PrinterAPILauncher:
         )
         self.log_text.pack(fill='both', expand=True, padx=5, pady=5)
 
-        # 하단 정보
+        # 하단 정보 (상태 문구·고객지원·버전) — 로그 창보다 먼저 자리를 받게 한다.
+        # pack은 배치 순서대로 공간을 나눠 주는데, 로그 창은 원하는 높이가 커서 남은 공간을 전부 가져간다.
+        # 뒤에 배치하면 창이 넉넉하지 않을 때 이 줄이 아예 그려지지 않는다 (창을 아래로 늘려야만 보였다).
         bottom_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        bottom_frame.pack(fill='x', padx=10, pady=5)
+        bottom_frame.pack(side='bottom', fill='x', padx=10, pady=5, before=log_frame)
 
         self.info_label = ctk.CTkLabel(bottom_frame, text="준비됨", font=ctk.CTkFont(family="맑은 고딕", size=12), text_color="gray")
         self.info_label.pack(side='left')
@@ -432,51 +511,37 @@ class PrinterAPILauncher:
             corner_radius=6
         ).pack(side='left', padx=2)
 
-        # 프린터 선택 프레임
-        printer_frame = create_labeled_frame(parent, "프린터 설정")
+        # 프린터 설정 — 제목 옆에 새로고침(전체 프린터 목록·상태), 그 아래 프린터 줄
+        printer_frame = ctk.CTkFrame(parent, border_width=1, border_color="gray40")
         printer_frame.pack(fill='x', padx=10, pady=5)
 
-        printer_select_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
-        printer_select_frame.pack(fill='x', padx=10, pady=8)
-
-        ctk.CTkLabel(printer_select_frame, text="선택된 프린터:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
-
-        # variable= 바인딩하지 않음 — 콤보는 "이름 · 상태" 표시용,
-        # self.selected_printer는 raw 이름 유지 (_on_printer_changed에서 동기화)
-        self.printer_combo = ctk.CTkComboBox(
-            printer_select_frame,
-            state='readonly',
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=280,
-            command=self._on_printer_changed
-        )
-        self.printer_combo.pack(side='left', padx=5)
-
+        printer_header = ctk.CTkFrame(printer_frame, fg_color="transparent")
+        printer_header.pack(fill='x', padx=10, pady=(8, 4))
+        ctk.CTkLabel(
+            printer_header, text="프린터 설정",
+            font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold")
+        ).pack(side='left')
         ctk.CTkButton(
-            printer_select_frame,
+            printer_header,
             text="새로고침",
             command=self.refresh_printers,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            font=ctk.CTkFont(family="맑은 고딕", size=11),
             fg_color="#FFC107",
             text_color="black",
             hover_color="#FFD54F",
-            width=80,
+            width=70,
+            height=24,
             corner_radius=6
-        ).pack(side='left', padx=5)
+        ).pack(side='left', padx=(10, 0))
 
-        # 선택된 프린터 상태 라벨 ("● 준비됨" 등)
-        self.printer_status_label = ctk.CTkLabel(
-            printer_frame,
-            text="",
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            text_color="gray",
-            anchor='w'
-        )
-        self.printer_status_label.pack(fill='x', padx=16, pady=(0, 2))
+        # 프린터 줄 — 첫 줄이 기본 프린터(끝에 +), +로 추가한 줄은 끝에 −
+        self.printer_rows_container = ctk.CTkFrame(printer_frame, fg_color="transparent")
+        self.printer_rows_container.pack(fill='x', padx=10, pady=(2, 0))
+        self._add_printer_row()
 
         ctk.CTkLabel(
             printer_frame,
-            text="※ API 요청 시 프린터를 지정하지 않으면 위에서 선택된 프린터가 기본값으로 사용됩니다. 상태는 '새로고침'으로 갱신됩니다.",
+            text="※ 첫 줄 = 기본 프린터 (요청에 printer가 없을 때 사용). 별칭을 비우면 Windows 프린터 이름으로 지정합니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11),
             text_color="gray",
             wraplength=620,
@@ -525,6 +590,124 @@ class PrinterAPILauncher:
             font=ctk.CTkFont(family="맑은 고딕", size=12)
         )
         self.allow_remote_control_check.pack(side='left')
+
+    # ── 중앙제어 탭 ──────────────────────────────
+    def _build_central_tab(self, parent):
+        """중앙제어 — 이 PC 의 프린터를 중앙 큐에 맡기고, 사이트의 카드는 중앙으로 넘긴다."""
+        font = ctk.CTkFont(family="맑은 고딕", size=12)
+        frame = create_labeled_frame(parent, "중앙제어 (여러 PC 의 프린터를 중앙 한 곳에서)")
+        frame.pack(fill='x', padx=10, pady=(8, 0))
+
+        ctk.CTkLabel(
+            frame,
+            text="켜면 이 PC 는 중앙 프린터앱의 인쇄 대행이 됩니다 — 이 PC 의 프린터가 중앙 대시보드에 나타나고, "
+                 "키오스크 사이트가 여기로 보낸 카드는 중앙 큐로 넘어가 비는 프린터에서 나옵니다 "
+                 "(이 PC 의 프린터가 고장 나면 다른 PC 의 프린터로). 중앙에 닿지 않으면 예전처럼 이 PC 에서 바로 뽑습니다.",
+            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=620, justify='left'
+        ).pack(padx=10, pady=(6, 4), anchor='w')
+
+        row1 = ctk.CTkFrame(frame, fg_color="transparent")
+        row1.pack(fill='x', padx=10, pady=(0, 4))
+        self.central_check = ctk.CTkCheckBox(
+            row1, text="중앙제어 사용", variable=self.central_enabled_var,
+            command=self._on_central_enabled_changed, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"))
+        self.central_check.pack(side='left')
+        self.central_state_dot = ctk.CTkLabel(row1, text="●", font=ctk.CTkFont(size=18), text_color="gray")
+        self.central_state_dot.pack(side='left', padx=(20, 4))
+        self.central_state_text = ctk.CTkLabel(row1, text="꺼짐", font=font)
+        self.central_state_text.pack(side='left')
+
+        row2 = ctk.CTkFrame(frame, fg_color="transparent")
+        row2.pack(fill='x', padx=10, pady=(0, 4))
+        ctk.CTkLabel(row2, text="중앙 주소:", font=font).pack(side='left', padx=(0, 4))
+        self.central_url_entry = ctk.CTkEntry(
+            row2, textvariable=self.central_url_var, font=font, width=260,
+            placeholder_text="비우면 같은 네트워크에서 자동으로 찾습니다")
+        self.central_url_entry.pack(side='left', padx=2)
+        ctk.CTkButton(row2, text="저장", command=self._save_central_url, font=font,
+                      fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
+        ctk.CTkLabel(row2, text="이 PC 이름:", font=font).pack(side='left', padx=(16, 4))
+        ctk.CTkLabel(row2, textvariable=self.central_host_var, font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+                     text_color="#5599FF").pack(side='left')
+
+        # 연결 번호 — 페어링 중에만 보인다. 운영자가 중앙 대시보드에서 이 번호를 친다
+        self.central_code_frame = ctk.CTkFrame(frame, fg_color="#2b2b1a", corner_radius=8)
+        ctk.CTkLabel(self.central_code_frame, text="중앙제어 연결 번호", font=font, text_color="#FFC107").pack(pady=(8, 0))
+        self.central_code_label = ctk.CTkLabel(
+            self.central_code_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=44, weight="bold"), text_color="white")
+        self.central_code_label.pack(pady=(0, 2))
+        self.central_code_hint = ctk.CTkLabel(
+            self.central_code_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=600)
+        self.central_code_hint.pack(pady=(0, 8))
+
+        row3 = ctk.CTkFrame(frame, fg_color="transparent")
+        row3.pack(fill='x', padx=10, pady=(0, 8))
+        ctk.CTkButton(row3, text="연결 해제 (새 번호 받기)", command=self._on_central_forget, font=font,
+                      fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
+        ctk.CTkLabel(
+            row3,
+            text="별칭을 중앙의 종류 이름(포토카드 / 스티커 / A4)과 같게 두면 사이트가 보낸 printer 값이 그 종류로 갑니다.",
+            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
+        ).pack(side='left', padx=(12, 0))
+
+    def _on_central_enabled_changed(self):
+        enabled = self.central_enabled_var.get()
+        self.config.set(central.KEY_ENABLED, enabled)
+        if not self.central_link:
+            return
+        if enabled:
+            self._append_log("중앙제어를 켭니다...\n")
+            self.central_link.start()
+        else:
+            self._append_log("중앙제어를 끕니다 — 이 PC 에서 바로 인쇄합니다.\n")
+            self.central_link.stop(timeout=1.0)
+
+    def _save_central_url(self):
+        url = central.normalize_url(self.central_url_var.get())
+        self.central_url_var.set(url)
+        self.config.set(central.KEY_URL, url)
+        self._append_log(f"중앙 주소 저장: {url or '(자동 찾기)'}\n")
+        # 돌고 있으면 새 주소로 다시 붙는다
+        if self.central_link and self.central_enabled_var.get():
+            self.central_link.stop(timeout=1.0)
+            self.central_link.start()
+
+    def _on_central_forget(self):
+        if not self.central_link:
+            return
+        if not messagebox.askyesno("연결 해제", "중앙과의 연결(토큰)을 지우고 새 연결 번호를 받을까요?\n"
+                                            "중앙 대시보드에서 다시 번호를 쳐야 합니다."):
+            return
+        self.central_link.forget_token()
+        self._append_log("중앙 연결을 지웠습니다 — 켜져 있으면 곧 새 연결 번호가 뜹니다.\n")
+
+    def _apply_central_event(self, kind, value):
+        """CentralLink 의 상태 변화를 화면에 (GUI 스레드에서)."""
+        if kind == "state":
+            colors = {"connected": "#4CAF50", "disconnected": "#f44336", "pairing": "#FFC107",
+                      "finding": "#FFC107", "off": "gray"}
+            self.central_state_dot.configure(text_color=colors.get(value, "gray"))
+            self.central_state_text.configure(text=central.STATUS_TEXT.get(value, value))
+            if value == "off":
+                self.central_status_label.configure(text="", text_color="gray")
+            elif value == "pairing" and self.central_link and self.central_link.code:
+                pass   # 번호 줄이 이미 상태 줄을 차지한다
+            else:
+                self.central_status_label.configure(
+                    text=f"중앙제어: {central.STATUS_TEXT.get(value, value)}", text_color=colors.get(value, "gray"))
+        elif kind == "code":
+            if value:
+                self.central_code_label.configure(text=f"{value[:2]} {value[2:]}")
+                self.central_code_hint.configure(
+                    text=f"중앙 대시보드의 '키오스크 PC' 에서 {self.central_link.host if self.central_link else ''} 를 고르고 "
+                         f"이 번호를 치세요. (번호는 4분마다 바뀝니다)")
+                self.central_code_frame.pack(fill='x', padx=10, pady=(0, 6))
+                self.central_status_label.configure(text=f"중앙제어 연결 번호  {value[:2]} {value[2:]}", text_color="#FFC107")
+                self.tabview.set("중앙제어")
+            else:
+                self.central_code_frame.pack_forget()
+        elif kind == "url":
+            self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)
 
     def _build_kiosk_tab(self, parent):
         # 키오스크 설정 프레임
@@ -575,19 +758,9 @@ class PrinterAPILauncher:
             corner_radius=6
         ).pack(side='left', padx=2)
 
-        kiosk_option_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        kiosk_option_frame.pack(fill='x', padx=10, pady=(0, 4))
-
-        ctk.CTkCheckBox(
-            kiosk_option_frame,
-            text="서버 시작 시 크롬 자동 열기 (풀스크린)",
-            variable=self.kiosk_auto_open_var,
-            command=self._on_kiosk_auto_open_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
-        ).pack(side='left')
-
+        # 확대율 + 자동 열기를 한 줄에 — 시작 옵션 칸이 들어갈 세로 공간 확보 (탭이 길어지면 로그 창이 줄어든다)
         kiosk_zoom_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        kiosk_zoom_frame.pack(fill='x', padx=10, pady=(0, 8))
+        kiosk_zoom_frame.pack(fill='x', padx=10, pady=(0, 4))
 
         ctk.CTkLabel(kiosk_zoom_frame, text="확대율:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
 
@@ -611,6 +784,86 @@ class PrinterAPILauncher:
             width=60,
             corner_radius=6
         ).pack(side='left', padx=(10, 2))
+
+        ctk.CTkCheckBox(
+            kiosk_zoom_frame,
+            text="서버 시작 시 크롬 자동 열기 (풀스크린)",
+            variable=self.kiosk_auto_open_var,
+            command=self._on_kiosk_auto_open_changed,
+            font=ctk.CTkFont(family="맑은 고딕", size=12)
+        ).pack(side='left', padx=(24, 0))
+
+        # Chrome 시작 옵션 — 고정 옵션 뒤에 덧붙임 (다음에 키오스크를 열 때 적용). 기본 1칸, +로 칸 추가 / −로 제거
+        self.kiosk_args_container = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
+        self.kiosk_args_container.pack(fill='x', padx=10, pady=(0, 4))
+        self._add_kiosk_arg_row()
+
+    def _add_kiosk_arg_row(self, text=""):
+        """시작 옵션 입력 칸 추가. 첫 칸에는 +(칸 추가), 나머지 칸에는 −(칸 제거) 버튼이 붙는다."""
+        first = not self._kiosk_arg_rows
+        font = ctk.CTkFont(family="맑은 고딕", size=12)
+        frame = ctk.CTkFrame(self.kiosk_args_container, fg_color="transparent")
+        frame.pack(fill='x', pady=(0, EXTRA_ROW_GAP))
+        row = {"frame": frame}
+
+        ctk.CTkLabel(frame, text="시작 옵션:" if first else "", font=font, width=64, anchor='w').pack(side='left', padx=5)
+
+        # textvariable을 쓰면 placeholder가 표시되지 않아 Entry 값을 직접 읽고 쓴다 (_kiosk_arg_text/_set_kiosk_arg_text)
+        row["entry"] = ctk.CTkEntry(
+            frame, placeholder_text="예: --disable-pinch", font=font, width=220)
+        row["entry"].pack(side='left', padx=(5, 2))
+        if text:
+            row["entry"].insert(0, text)
+
+        # 고른 값은 입력 칸에 넣고 메뉴 표시는 고정 라벨로 되돌린다 — 긴 옵션이 줄을 밀어내지 않게
+        row["menu"] = ctk.CTkOptionMenu(
+            frame,
+            values=[KIOSK_ARGS_MENU_EMPTY],
+            command=lambda value, r=row: self._on_kiosk_arg_selected(r, value),
+            font=ctk.CTkFont(family="맑은 고딕", size=11),
+            width=100,
+            dynamic_resizing=False
+        )
+        row["menu"].set(KIOSK_ARGS_MENU_LABEL)
+        row["menu"].pack(side='left', padx=2)
+
+        ctk.CTkButton(
+            frame,
+            text="저장",
+            command=lambda r=row: self._save_kiosk_arg(r),
+            font=font,
+            fg_color="#4CAF50",
+            hover_color="#66BB6A",
+            width=60,
+            corner_radius=6
+        ).pack(side='left', padx=2)
+
+        ctk.CTkButton(
+            frame,
+            text="삭제",
+            command=lambda r=row: self._delete_kiosk_arg(r),
+            font=font,
+            fg_color="#f44336",
+            hover_color="#EF5350",
+            width=60,
+            corner_radius=6
+        ).pack(side='left', padx=2)
+
+        ctk.CTkButton(
+            frame,
+            text="+" if first else "−",
+            command=self._on_add_kiosk_arg_row if first else (lambda r=row: self._remove_kiosk_arg_row(r)),
+            font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
+            fg_color="#2196F3" if first else "gray40",
+            hover_color="#42A5F5" if first else "gray50",
+            width=30,
+            corner_radius=6
+        ).pack(side='left', padx=2)
+
+        self._kiosk_arg_rows.append(row)
+        self._update_kiosk_arg_menus()
+        self._fit_extra_rows()
+        return row
 
     def _build_template_tab(self, parent):
         select_row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -853,6 +1106,10 @@ class PrinterAPILauncher:
         self.allow_external_var.set(self.config.get("allow_external", True))
         self.allow_remote_control_var.set(bool(self.config.get("allow_remote_control", False)))
 
+        # 중앙제어 설정 복원 (연결 자체는 CentralLink 가 만들어진 뒤 __init__ 에서)
+        self.central_enabled_var.set(bool(self.config.get(central.KEY_ENABLED, False)))
+        self.central_url_var.set(central.normalize_url(self.config.get(central.KEY_URL, "")))
+
         # 키오스크 설정 로드
         self._saved_urls = self.config.get("saved_urls", [])
         self._update_kiosk_url_menu()
@@ -861,6 +1118,27 @@ class PrinterAPILauncher:
             self.kiosk_url_var.set(kiosk_url)
         self.kiosk_auto_open_var.set(self.config.get("kiosk_auto_open", False))
         self.kiosk_zoom_var.set(str(self.config.get("kiosk_zoom", 100)))
+        saved_args = self.config.get("saved_kiosk_args", [])
+        self._saved_kiosk_args = [a for a in saved_args if isinstance(a, str)] if isinstance(saved_args, list) else []
+        active_args = self.config.get("kiosk_args", [])
+        if isinstance(active_args, str):
+            active_args = [active_args]
+        elif not isinstance(active_args, list):
+            active_args = []
+        active_args = [a.strip() for a in active_args if isinstance(a, str) and a.strip()]
+        if active_args:
+            self._set_kiosk_arg_text(self._kiosk_arg_rows[0], active_args[0])
+            for text in active_args[1:MAX_KIOSK_ARG_ROWS]:
+                self._add_kiosk_arg_row(text)
+        self._update_kiosk_arg_menus()
+
+        # 프린터 줄 복원 (첫 줄 = 기본 프린터)
+        rows = aliases.load_rows(self.config.get)
+        self._load_printer_row(self._printer_rows[0], rows[0])
+        for saved in rows[1:]:
+            self._add_printer_row(saved)
+        if rows[0]["printer"]:
+            self.selected_printer.set(rows[0]["printer"])
 
     def _apply_saved_printer(self):
         """프린터 관련 저장 설정을 적용 (프린터 목록 로드 완료 후 호출)."""
@@ -870,16 +1148,14 @@ class PrinterAPILauncher:
         # 저장된 프린터를 선택 — 지금 목록에 없어도(미연결) 선택을 유지해 재연결 시 그대로 사용
         if saved_printer:
             self.selected_printer.set(saved_printer)
-            self._set_combo_display(saved_printer)
             if saved_printer in self.available_printers:
                 self._append_log(f"저장된 프린터 선택: {saved_printer}\n")
             else:
                 self._append_log(f"저장된 프린터 '{saved_printer}'가 현재 연결되어 있지 않습니다 (미연결). "
                                  f"연결되면 자동으로 사용됩니다.\n")
 
-        # 현재 선택을 모듈 상태 + 상태 라벨에 반영
+        # 현재 선택을 모듈 상태에 반영
         set_selected_printer(self.selected_printer.get())
-        self._update_status_label()
 
         # 자동 실행 상태 반영. exe가 이동·이름 변경됐으면 레지스트리 경로를 현재 exe로 갱신
         self.auto_start_var.set(auto_start and autostart.is_auto_start_enabled())
@@ -941,27 +1217,24 @@ class PrinterAPILauncher:
         else:
             self.auto_start_info.configure(text="")
 
-    def _on_printer_changed(self, display_value=None):
-        """프린터 선택이 변경될 때 호출. 콤보는 '이름 · 상태' display를 전달"""
-        if display_value and STATUS_SEP in display_value:
-            printer = display_value.split(STATUS_SEP)[0]
-        else:
-            printer = display_value or ""
-
+    def _on_printer_changed(self, printer):
+        """기본 프린터(첫 줄)가 바뀔 때 — 저장 버튼 없이 바로 적용한다 (요청에 printer가 없을 때 쓰이는 프린터)."""
         if not printer or printer not in self.available_printers:
             return
 
         self.selected_printer.set(printer)
         set_selected_printer(printer)
-        self._update_status_label()
         self.config.set("printer", printer)
+        first = self._printer_rows[0]
+        first["saved"] = {"alias": first["saved"]["alias"], "printer": printer, "devmode": None, "paper": None}
+        self._write_printer_rows()
 
         if self.auto_start_var.get():
             autostart.set_auto_start(True)
             self._update_auto_start_info()
             self._append_log(f"자동 실행 프린터 변경: {printer}\n")
         else:
-            self._append_log(f"프린터 선택: {printer}\n")
+            self._append_log(f"기본 프린터 선택: {printer}\n")
 
     def _save_kiosk_url(self):
         """현재 입력된 URL을 저장 목록에 추가"""
@@ -1008,6 +1281,402 @@ class PrinterAPILauncher:
         self.config.set("kiosk_zoom", zoom_val)
         self._append_log(f"키오스크 확대율 저장됨: {zoom_val}%\n")
 
+    # ── 프린터 줄 (첫 줄 = 기본 프린터) ─────────────
+
+    def _printer_choices(self, current=""):
+        """줄의 프린터 선택 목록 — 프린터마다 "이름  ·  연결됨/미연결"로 보여 준다.
+
+        지금 목록에 없는(뽑아 두었다가 Windows에서 사라진) 프린터도 연결은 유지할 수 있게 넣는다.
+        고른 뒤에는 칸에 이름만 남긴다 (_on_row_printer_changed).
+        """
+        names = list(self.available_printers)
+        if current and current not in names:
+            names.append(current)
+        choices = []
+        for name in names:
+            state = CONNECTION_TEXT[self._is_connected(name)]
+            choices.append(f"{name}{STATUS_SEP}{state}" if state else name)
+        return choices or [""]
+
+    def _add_printer_row(self, saved=None):
+        """프린터 줄 추가 — 연결 상태 표시등, 별칭, 프린터, 그 줄의 드라이버 속성.
+
+        첫 줄은 기본 프린터(요청에 printer가 없을 때 사용)라 뺄 수 없고, 끝에 +(줄 추가)가 붙는다.
+        별칭은 사이트가 printer 값으로 보낼 이름이고, 비우면 Windows 프린터 이름이 그 줄의 이름이 된다
+        (같은 기종 여러 대는 Windows가 '… (복사 1)'처럼 이름을 나눠 준다). 같은 프린터로 줄을 여러 개 만들어
+        용지를 다르게 쓸 수 있다. saved: 설정에서 복원한 줄 {alias, printer, devmode, paper}.
+        """
+        first = not self._printer_rows
+        font = ctk.CTkFont(family="맑은 고딕", size=12)
+        frame = ctk.CTkFrame(self.printer_rows_container, fg_color="transparent")
+        frame.pack(fill='x', pady=(0, EXTRA_ROW_GAP))
+        row = {"frame": frame, "devmode": None, "paper": None, "status": None,
+               "saved": {"alias": "", "printer": "", "devmode": None, "paper": None} if first else None}
+
+        # 연결 표시등 — 초록 연결됨 / 빨강 미연결. 마우스를 올리면 글자로도 보여 준다
+        row["lamp"] = ctk.CTkLabel(frame, text="●", font=font, width=14, text_color="gray")
+        row["lamp"].pack(side='left', padx=(4, 2))
+        Tooltip(row["lamp"], lambda r=row: self._row_status_tip(r))
+
+        row["entry"] = ctk.CTkEntry(
+            frame, placeholder_text="별칭 (선택)", font=font, width=106)
+        row["entry"].pack(side='left', padx=(0, 4))
+
+        # 프린터를 바꾸면 속성은 버린다 — 드라이버 설정은 프린터마다 형식이 달라 옮겨 쓸 수 없다
+        row["combo"] = ctk.CTkComboBox(
+            frame, values=self._printer_choices(), state='readonly', font=font, width=210,
+            command=lambda _value, r=row: self._on_row_printer_changed(r))
+        row["combo"].set("")
+        row["combo"].pack(side='left', padx=(0, 4))
+        # 화살표뿐 아니라 이름 칸을 눌러도 목록이 열리게 한다 — 터치로 누르기에는 화살표가 작다
+        row["combo"]._entry.bind("<Button-1>", row["combo"]._clicked, add="+")
+
+        # 용지 크기·종류·방향 등 (드라이버 설정 창). 이 프로그램의 인쇄에만 적용된다
+        ctk.CTkButton(
+            frame, text="속성", command=lambda r=row: self._edit_row_properties(r),
+            font=font, fg_color="#2196F3", hover_color="#42A5F5", width=56, corner_radius=6
+        ).pack(side='left', padx=2)
+        ctk.CTkButton(
+            frame, text="저장", command=lambda r=row: self._save_printer_row(r),
+            font=font, fg_color="#4CAF50", hover_color="#66BB6A", width=56, corner_radius=6
+        ).pack(side='left', padx=2)
+        ctk.CTkButton(
+            frame, text="+" if first else "−",
+            command=self._on_add_printer_row if first else (lambda r=row: self._remove_printer_row(r)),
+            font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
+            fg_color="#2196F3" if first else "gray40",
+            hover_color="#42A5F5" if first else "gray50",
+            width=30, corner_radius=6
+        ).pack(side='left', padx=2)
+
+        # 이 줄로 인쇄될 용지 크기 — 파란색 ✔ 는 속성을 지정한 것, 회색은 Windows 기본 설정
+        row["summary"] = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), anchor='w')
+        row["summary"].pack(side='left', padx=(6, 0))
+
+        self._printer_rows.append(row)
+        if saved:
+            self._load_printer_row(row, saved)
+        self._fit_extra_rows()
+        return row
+
+    def _load_printer_row(self, row, saved):
+        """설정에서 읽은 값을 줄에 채운다."""
+        row["entry"].delete(0, tk.END)
+        if saved["alias"]:
+            row["entry"].insert(0, saved["alias"])
+        row["combo"].configure(values=self._printer_choices(saved["printer"]))
+        row["combo"].set(saved["printer"])
+        row["devmode"] = devmode.decode(saved["devmode"])
+        row["paper"] = saved["paper"] if row["devmode"] else None
+        row["saved"] = dict(saved)
+        self._refresh_row_summary(row)
+        self._refresh_row_status(row)
+
+    @staticmethod
+    def _paper_size_text(paper):
+        return f"{paper['width_mm']:g}×{paper['height_mm']:g}mm" if paper else ""
+
+    def _default_paper(self, printer):
+        """Windows 기본 설정으로 인쇄할 때의 용지 (드라이버 조회 — 프린터별로 한 번만 묻는다)."""
+        if not printer:
+            return None
+        if printer not in self._default_paper_cache:
+            self._default_paper_cache[printer] = devmode.paper_info(printer)
+        return self._default_paper_cache[printer]
+
+    def _refresh_row_summary(self, row):
+        """이 줄로 인쇄될 용지 크기 표시."""
+        if row["devmode"]:
+            text = f"✔ {self._paper_size_text(row['paper']) or '속성 지정됨'}"
+            row["summary"].configure(text=text, text_color="#5599FF")
+        else:
+            paper = self._default_paper(row["combo"].get().strip())
+            row["summary"].configure(text=self._paper_size_text(paper), text_color="gray")
+
+    def _refresh_row_status(self, row, announce=False):
+        """줄의 연결 표시등 갱신 (초록 연결됨 / 빨강 미연결). 프린터 목록을 조회할 때마다(30초 주기·새로고침) 불린다.
+
+        announce: 연결 여부가 바뀌면 로그에 남긴다 — 운영 중 프린터가 빠지거나 돌아온 시점을 알 수 있게.
+        """
+        printer = row["combo"].get().strip()
+        state = self._is_connected(printer) if printer else None
+        previous, row["status"] = row["status"], state
+        row["lamp"].configure(text_color=LAMP_COLORS[state])
+        if announce and previous is not None and state is not None and previous != state:
+            alias = row["entry"].get().strip()
+            name = f"{alias} ({printer})" if alias else printer
+            self._append_log(f"프린터 연결 상태 변경: {name} — "
+                             f"{CONNECTION_TEXT[previous]} → {CONNECTION_TEXT[state]}\n")
+
+    def _row_status_tip(self, row):
+        printer = row["combo"].get().strip()
+        if not printer:
+            return "프린터를 선택하세요"
+        return f"{printer}: {CONNECTION_TEXT[row['status']] or '확인 중'}"
+
+    def _on_add_printer_row(self):
+        if len(self._printer_rows) >= MAX_PRINTER_ROWS:
+            messagebox.showinfo("알림", f"프린터 줄은 최대 {MAX_PRINTER_ROWS}개입니다.")
+            return
+        if not self._room_for_another_row():
+            messagebox.showinfo("알림", "화면 높이가 부족해 줄을 더 추가할 수 없습니다.")
+            return
+        self._add_printer_row()["entry"].focus_set()
+
+    def _on_row_printer_changed(self, row):
+        # 목록에서 고르면 "이름  ·  연결됨"이 들어온다 — 칸에는 이름만 남긴다
+        row["combo"].set(row["combo"].get().split(STATUS_SEP)[0].strip())
+        row["devmode"], row["paper"] = None, None
+        self._refresh_row_summary(row)
+        self._refresh_row_status(row)
+        if row is self._printer_rows[0]:
+            # 기본 프린터는 고르는 즉시 저장된다 — 다른 줄과 이름이 겹치면 받아들이지 않고 되돌린다
+            printer = row["combo"].get().strip()
+            error = self._row_conflict(row, row["saved"]["alias"], printer)
+            if error:
+                messagebox.showwarning("경고", error)
+                self._load_printer_row(row, row["saved"])
+                return
+            self._on_printer_changed(printer)
+
+    def _choose_printer_properties(self, printer, current_blob):
+        """드라이버의 인쇄 설정 창으로 속성을 고른다. ("set", 설정, 용지) / ("reset", None, None) / None(취소).
+
+        Windows의 '인쇄 기본 설정'을 바꾸는 것이 아니다 — 고른 결과를 이 프로그램이 저장해 두었다가
+        인쇄할 때마다 함께 넘긴다 (다른 프로그램의 인쇄에는 영향이 없다).
+        """
+        if current_blob:
+            answer = messagebox.askyesnocancel(
+                "프린터 속성",
+                "이 줄에 지정해 둔 속성이 있습니다.\n\n"
+                "예: 속성 창을 열어 다시 지정\n"
+                "아니요: 지정을 지우고 Windows 기본 설정으로 되돌리기")
+            if answer is None:
+                return None
+            if not answer:
+                return "reset", None, None
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            chosen = devmode.prompt(printer, hwnd, current_blob)
+        except OSError as e:
+            messagebox.showwarning("경고", f"프린터 속성 창을 열 수 없습니다.\n\n{e}")
+            return None
+        if chosen is None:      # 취소
+            return None
+        return "set", chosen, devmode.paper_info(printer, chosen)
+
+    def _edit_row_properties(self, row):
+        """이 줄의 속성 지정 — 이 줄로 들어온 인쇄에만 적용된다. 지정하면 바로 저장한다."""
+        printer = row["combo"].get().strip()
+        if not printer:
+            messagebox.showwarning("경고", "먼저 프린터를 선택해주세요.")
+            return
+        result = self._choose_printer_properties(printer, row["devmode"])
+        if result is None:
+            return
+        _action, row["devmode"], row["paper"] = result
+        self._refresh_row_summary(row)
+        self._save_printer_row(row)
+
+    def _row_conflict(self, row, alias, printer):
+        """이 줄을 (별칭, 프린터)로 두면 저장된 다른 줄과 부딪히는지. 문제가 있으면 안내 메시지, 없으면 None.
+
+        별칭은 비워도 된다 — 그 줄은 Windows 프린터 이름으로 불린다. 줄 이름(별칭 또는 프린터 이름)만 서로 다르면 된다.
+        """
+        others = [(r["saved"]["alias"], r["saved"]["printer"]) for r in self._printer_rows
+                  if r is not row and r["saved"] and r["saved"]["printer"]]
+        return aliases.validate(others + [(alias, printer)], self.available_printers)
+
+    def _save_printer_row(self, row):
+        """이 줄을 설정에 반영 (서버 재시작 없이 다음 인쇄 요청부터 적용). 성공 여부 반환.
+
+        줄마다 따로 저장된다 — 아직 채우지 않은 다른 줄 때문에 막히지 않는다.
+        """
+        first = row is self._printer_rows[0]
+        alias, printer = row["entry"].get().strip(), row["combo"].get().strip()
+        if not printer:
+            messagebox.showwarning("경고", "프린터를 선택해주세요.")
+            return False
+        error = self._row_conflict(row, alias, printer)
+        if error:
+            messagebox.showwarning("경고", error)
+            return False
+        row["saved"] = {
+            "alias": alias,
+            "printer": printer,
+            "devmode": devmode.encode(row["devmode"]) if row["devmode"] else None,
+            "paper": row["paper"] if row["devmode"] else None,
+        }
+        if first:
+            self.selected_printer.set(printer)
+            set_selected_printer(printer)
+            self.config.set("printer", printer)
+        self._write_printer_rows()
+        detail = (f"{alias} → {printer}" if alias else printer) + (" (속성 지정됨)" if row["devmode"] else "")
+        self._append_log(f"{'기본 프린터' if first else '프린터 줄'} 저장됨: {detail}\n")
+        return True
+
+    def _remove_printer_row(self, row):
+        """추가한 줄 제거 (첫 줄은 남긴다). 저장돼 있던 줄이면 설정에서도 지운다."""
+        if row not in self._printer_rows or row is self._printer_rows[0]:
+            return
+        self._printer_rows.remove(row)
+        row["frame"].destroy()
+        self._fit_extra_rows()
+        if row["saved"]:
+            self._write_printer_rows()
+            saved = row["saved"]
+            detail = f"{saved['alias']} → {saved['printer']}" if saved["alias"] else saved["printer"]
+            self._append_log(f"프린터 줄 제거됨: {detail}\n")
+
+    def _write_printer_rows(self):
+        """저장된 줄들을 설정에 기록 (첫 줄은 항상 포함 — 순서가 곧 의미다)."""
+        self.config.set("printer_rows", [dict(r["saved"]) for r in self._printer_rows if r["saved"]])
+
+    # ── 키오스크 시작 옵션 칸 ──────────────────────
+
+    @staticmethod
+    def _kiosk_arg_text(row):
+        return row["entry"].get().strip()
+
+    @staticmethod
+    def _set_kiosk_arg_text(row, text):
+        row["entry"].delete(0, tk.END)
+        if text:
+            row["entry"].insert(0, text)
+
+    def _kiosk_arg_values(self):
+        """입력 칸에 적힌 시작 옵션 목록 (빈 칸 제외) — 키오스크를 열 때 이 값이 쓰인다."""
+        values = (self._kiosk_arg_text(row) for row in self._kiosk_arg_rows)
+        return [value for value in values if value]
+
+    def _persist_kiosk_args(self):
+        """현재 칸 구성을 설정에 반영 (다음 실행 때 그대로 복원)."""
+        self.config.set("kiosk_args", self._kiosk_arg_values())
+
+    def _update_kiosk_arg_menus(self):
+        """모든 칸의 '저장된 옵션' 메뉴 값 갱신"""
+        values = self._saved_kiosk_args or [KIOSK_ARGS_MENU_EMPTY]
+        for row in self._kiosk_arg_rows:
+            row["menu"].configure(values=values)
+
+    def _extra_rows_planned(self):
+        """추가한 줄(둘째부터의 프린터 줄·시작 옵션 칸)이 차지하는 높이."""
+        count = max(len(self._printer_rows) - 1, 0) + max(len(self._kiosk_arg_rows) - 1, 0)
+        return count * EXTRA_ROW_HEIGHT
+
+    def _screen_height_limit(self):
+        """창이 쓸 수 있는 최대 높이 (geometry 단위). 창이 그려지기 전이면 None."""
+        if not self.root.winfo_viewable():
+            return None
+        try:
+            height = int(self.root.geometry().split("+")[0].split("x")[1])
+            return (self.root.winfo_screenheight() - 80) * height / self.root.winfo_height()
+        except (ValueError, IndexError, ZeroDivisionError, tk.TclError):
+            return None
+
+    def _room_for_another_row(self):
+        """줄을 하나 더 넣어도 시작 버튼·로그가 화면 안에 남는지 (낮은 화면에서 버튼이 밀려나지 않게)."""
+        limit = self._screen_height_limit()
+        if limit is None:
+            return True
+        return WINDOW_MIN_HEIGHT + self._extra_rows_planned() + EXTRA_ROW_HEIGHT <= limit
+
+    def _fit_extra_rows(self):
+        """추가한 줄만큼 창 높이를 조정 — 탭은 내용에 맞춰 늘어나므로, 창을 그대로 두면 로그 창이 그만큼 줄어든다."""
+        # 줄어들 수 있는 한계도 같이 올린다 — 줄을 추가한 뒤 창을 줄여도 시작 버튼·하단 정보 줄이 가려지지 않게
+        self.root.minsize(WINDOW_WIDTH, WINDOW_MIN_HEIGHT + self._extra_rows_planned())
+        if not self.root.winfo_viewable():
+            # 기동 중(저장된 줄 복원)에는 창 크기를 아직 알 수 없다 — 창이 그려진 뒤 한 번 다시 맞춘다
+            if not self._fit_pending:
+                self._fit_pending = True
+                self.root.after(200, self._retry_fit_extra_rows)
+            return
+        extra = self._extra_rows_planned()
+        delta = extra - self._extra_rows_height
+        if not delta:
+            return
+        try:   # 화면 높이는 넘지 않게
+            self.root.update_idletasks()   # 직전에 요청한 창 크기가 반영된 뒤 읽는다 (연속 호출 대비)
+            width, height = (int(v) for v in self.root.geometry().split("+")[0].split("x"))
+            limit = int(self._screen_height_limit() or height + delta)
+            self.root.geometry(f"{width}x{max(min(height + delta, limit), WINDOW_MIN_HEIGHT)}")
+            self._extra_rows_height = extra
+        except (ValueError, tk.TclError):
+            pass
+
+    def _retry_fit_extra_rows(self):
+        self._fit_pending = False
+        self._fit_extra_rows()
+
+    def _on_add_kiosk_arg_row(self):
+        if len(self._kiosk_arg_rows) >= MAX_KIOSK_ARG_ROWS:
+            messagebox.showinfo(
+                "알림",
+                f"시작 옵션 칸은 최대 {MAX_KIOSK_ARG_ROWS}개입니다.\n"
+                "한 칸에 여러 옵션을 공백으로 구분해 적을 수 있습니다.")
+            return
+        if not self._room_for_another_row():
+            messagebox.showinfo("알림", "화면 높이가 부족해 칸을 더 추가할 수 없습니다.\n"
+                                      "한 칸에 여러 옵션을 공백으로 구분해 적을 수 있습니다.")
+            return
+        self._add_kiosk_arg_row()["entry"].focus_set()
+
+    def _remove_kiosk_arg_row(self, row):
+        """추가한 칸 제거 (첫 칸은 남긴다)"""
+        if row not in self._kiosk_arg_rows or row is self._kiosk_arg_rows[0]:
+            return
+        removed = self._kiosk_arg_text(row)
+        self._kiosk_arg_rows.remove(row)
+        row["frame"].destroy()
+        self._fit_extra_rows()
+        if removed:
+            self._persist_kiosk_args()
+            self._append_log(f"키오스크 시작 옵션 칸 제거: {removed} (다음에 열 때 적용)\n")
+
+    def _on_kiosk_arg_selected(self, row, value):
+        """저장된 옵션 목록에서 선택 시 해당 칸에 반영"""
+        row["menu"].set(KIOSK_ARGS_MENU_LABEL)
+        if value and not value.startswith("("):
+            self._set_kiosk_arg_text(row, value)
+            self._persist_kiosk_args()
+
+    def _save_kiosk_arg(self, row):
+        """이 칸의 옵션을 저장 목록에 추가하고 현재 칸 구성을 설정에 반영"""
+        text = self._kiosk_arg_text(row)
+        if not text:
+            messagebox.showwarning("경고", "시작 옵션을 입력해주세요.")
+            return
+        rejected = kiosk.rejected_extra_args(kiosk.parse_extra_args(text))
+        if rejected:
+            messagebox.showwarning(
+                "경고",
+                "사용할 수 없는 옵션이 있습니다:\n" + "\n".join(rejected) + "\n\n"
+                "옵션은 '--'로 시작해야 하며, 프로필 경로(--user-data-dir)와 "
+                "확대율(--force-device-scale-factor)은 지정할 수 없습니다 (확대율은 위 칸에서 설정)."
+            )
+            return
+
+        if text not in self._saved_kiosk_args:
+            self._saved_kiosk_args.append(text)
+            self.config.set("saved_kiosk_args", self._saved_kiosk_args)
+        self._persist_kiosk_args()
+        self._update_kiosk_arg_menus()
+        self._append_log(f"키오스크 시작 옵션 저장됨: {text} (다음에 열 때 적용)\n")
+
+    def _delete_kiosk_arg(self, row):
+        """이 칸의 옵션을 저장 목록에서 삭제하고 칸을 비운다"""
+        text = self._kiosk_arg_text(row)
+        if not text:
+            return
+        if text in self._saved_kiosk_args:
+            self._saved_kiosk_args.remove(text)
+            self.config.set("saved_kiosk_args", self._saved_kiosk_args)
+        self._set_kiosk_arg_text(row, "")
+        self._persist_kiosk_args()
+        self._update_kiosk_arg_menus()
+        self._append_log(f"키오스크 시작 옵션 삭제됨: {text} (다음에 열 때 적용)\n")
+
     def _save_port(self):
         """서버 포트 저장 — 다음 서버 시작 시 적용"""
         raw = self.port_var.get().strip()
@@ -1041,9 +1710,13 @@ class PrinterAPILauncher:
         url = self.kiosk_url_var.get().strip()
         if not url:
             return
-        success, error = kiosk.open_kiosk(url, zoom=self.config.get("kiosk_zoom", 100))
+        extra_args = self._kiosk_arg_values()
+        success, error = kiosk.open_kiosk(
+            url, zoom=self.config.get("kiosk_zoom", 100), extra_args=extra_args)
         if success:
             self._append_log(f"크롬 키오스크 모드 열기: {url}\n")
+            if extra_args:
+                self._append_log(f"  시작 옵션: {' '.join(extra_args)}\n")
         else:
             self._append_log(f"크롬 열기 실패: {error}\n")
 
@@ -1441,7 +2114,9 @@ class PrinterAPILauncher:
                 fd, path = tempfile.mkstemp(suffix=".png")
                 os.close(fd)
                 image.save(path, "PNG", dpi=(template["dpi"], template["dpi"]))
-                job_id = jobs.submit(path, printer, filename=f"{template['name']}.png")
+                first = self._printer_rows[0]
+                blob = first["devmode"] if first["combo"].get().strip() == printer else None
+                job_id = jobs.submit(path, printer, filename=f"{template['name']}.png", devmode_blob=blob)
                 self._append_log(f"테스트 인쇄 제출: {template['name']} → {printer} (job {job_id[:8]})\n")
             except Exception as e:
                 logger.warning("테스트 인쇄 결과 처리 실패: %s", e)
@@ -1570,6 +2245,8 @@ class PrinterAPILauncher:
             if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?"):
                 return
             self.stop_server()
+        if self.central_link:
+            self.central_link.stop(timeout=1.0)   # 중앙 대시보드에서 이 PC 가 '끊김'으로 바뀐다
         cancelled = jobs.drain()   # 아직 시작 안 한 인쇄의 임시 파일 정리 (워커는 데몬이라 그냥 죽음)
         if cancelled:
             logger.warning("종료로 취소된 대기 인쇄 작업: %d건", cancelled)

@@ -15,8 +15,49 @@ logger = logging.getLogger(__name__)
 
 PROFILE_DIR_NAME = "CoreDotKiosk"      # %LOCALAPPDATA%\CoreDotKiosk\ChromeData — 종료 시 식별자로도 쓴다
 PROCESS_WAIT_SEC = 3.0
+# 앱이 직접 관리하는 옵션 — 사용자 시작 옵션으로 덮어쓰면 창 종료(프로필 기준 정리)·확대율 설정이 깨진다
+RESERVED_SWITCHES = ("--user-data-dir", "--force-device-scale-factor")
 
 _kiosk_process = None
+
+
+def parse_extra_args(text):
+    """시작 옵션 문자열을 인자 목록으로 분리.
+
+    공백으로 구분하고, 큰따옴표로 묶은 부분은 공백을 포함한 채 한 인자로 둔다 (따옴표는 제거).
+    역슬래시는 그대로 둔다 — Windows 경로를 값으로 쓸 수 있도록.
+    문자열 목록(GUI 입력 칸마다 하나)을 주면 각각 분리해 이어 붙인다.
+    """
+    if isinstance(text, (list, tuple)):
+        return [arg for item in text for arg in parse_extra_args(item)]
+    if not isinstance(text, str):
+        return []
+    args, current, quoted = [], [], False
+    for ch in text:
+        if ch == '"':
+            quoted = not quoted
+        elif ch.isspace() and not quoted:
+            if current:
+                args.append("".join(current))
+                current = []
+        else:
+            current.append(ch)
+    if current:
+        args.append("".join(current))
+    return args
+
+
+def rejected_extra_args(args):
+    """시작 옵션 중 쓸 수 없는 것 목록.
+
+    '-'로 시작하지 않는 값은 Chrome이 주소로 여겨 탭을 하나 더 열고, 앱이 관리하는 옵션은
+    덮어쓰면 안 된다 (RESERVED_SWITCHES).
+    """
+    return [
+        a for a in args
+        if not a.startswith("-") or not a.strip("-")
+        or a.split("=", 1)[0].lower() in RESERVED_SWITCHES
+    ]
 
 
 def find_chrome():
@@ -76,9 +117,12 @@ def _kill_by_profile_dir():
         f"($p | Measure-Object).Count"
     )
     try:
+        # stdin을 반드시 지정한다 — 콘솔 없이 뜬 exe(더블클릭·자동 실행)는 표준 입력 핸들이 무효라,
+        # 생략하면 subprocess가 그 핸들을 복제하다 [WinError 6]으로 실패해 PowerShell이 뜨지도 않는다.
         result = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=15, creationflags=_no_window_flags(),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+            creationflags=_no_window_flags(),
         )
         return int((result.stdout or "0").strip().splitlines()[-1] or 0)
     except Exception as e:
@@ -86,16 +130,23 @@ def _kill_by_profile_dir():
         return 0
 
 
-def open_kiosk(url, zoom=100):
+def open_kiosk(url, zoom=100, extra_args=""):
     """Chrome을 키오스크 모드로 실행. (성공 여부, 오류 메시지) 반환.
 
-    이미 떠 있는 키오스크 인스턴스는 먼저 닫는다 — 그래야 새 URL·확대율이 적용되고
+    이미 떠 있는 키오스크 인스턴스는 먼저 닫는다 — 그래야 새 URL·확대율·시작 옵션이 적용되고
     Popen 핸들이 실제 창을 가리킨다.
+    extra_args: 사용자가 설정한 추가 Chrome 옵션 — 문자열 또는 문자열 목록 (config의 kiosk_args).
+    쓸 수 없는 것은 무시.
     """
     global _kiosk_process
     chrome = find_chrome()
     if not chrome:
         return False, "Chrome을 찾을 수 없습니다. Chrome이 설치되어 있는지 확인해주세요."
+    extra = parse_extra_args(extra_args)
+    rejected = rejected_extra_args(extra)
+    if rejected:
+        logger.warning("키오스크 시작 옵션 무시: %s", " ".join(rejected))
+        extra = [a for a in extra if a not in rejected]
     _terminate_handle()
     _kill_by_profile_dir()
     try:
@@ -107,6 +158,7 @@ def open_kiosk(url, zoom=100):
             "--no-default-browser-check",
             f"--user-data-dir={profile_dir()}",
             f"--force-device-scale-factor={zoom / 100.0}",
+            *extra,
             url,
         ])
         return True, None

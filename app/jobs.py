@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """인쇄 작업을 순차 처리하는 워커 스레드 큐.
 
-print_func(path, printer, doc_name)를 주입받으므로 win32 없이도 테스트 가능하다.
+print_func(path, printer, doc_name[, devmode_blob=…])를 주입받으므로 win32 없이도 테스트 가능하다.
 """
 import logging
 import os
@@ -46,8 +46,12 @@ class PrintJobQueue:
         with self._lock:
             return sum(1 for j in self._jobs.values() if j["status"] == QUEUED)
 
-    def submit(self, path, printer, filename=""):
-        """작업을 큐에 넣고 job_id를 반환한다. 대기 상한 초과면 QueueFull (파일은 호출자 소유)."""
+    def submit(self, path, printer, filename="", devmode_blob=None, offset=None):
+        """작업을 큐에 넣고 job_id를 반환한다. 대기 상한 초과면 QueueFull (파일은 호출자 소유).
+
+        devmode_blob: 이 작업에만 적용할 프린터 드라이버 설정 (용도별 프린터). 없으면 Windows 기본 설정.
+        offset: (x, y) px — 중앙제어가 그 프린터에 지정한 위치 보정. 없으면 보정 없음.
+        """
         job_id = uuid.uuid4().hex
         with self._lock:
             queued = sum(1 for j in self._jobs.values() if j["status"] == QUEUED)
@@ -60,7 +64,7 @@ class PrintJobQueue:
                 "printer": printer,
                 "error": None,
             }
-        self._queue.put((job_id, path, printer, filename))
+        self._queue.put((job_id, path, printer, filename, devmode_blob, offset))
         return job_id
 
     def get_job(self, job_id):
@@ -74,7 +78,7 @@ class PrintJobQueue:
         cancelled = 0
         while True:
             try:
-                job_id, path, _printer, _filename = self._queue.get_nowait()
+                job_id, path, _printer, _filename, _devmode, _offset = self._queue.get_nowait()
             except queue.Empty:
                 break
             self._set_status(job_id, ERROR, CANCELLED_MESSAGE)
@@ -105,11 +109,19 @@ class PrintJobQueue:
         except OSError as e:
             logger.warning("임시 파일 삭제 실패: %s", e)
 
-    def _process(self, job_id, path, printer, filename=""):
-        """단일 작업 처리. 임시 파일은 성공/실패와 무관하게 삭제한다."""
+    def _process(self, job_id, path, printer, filename="", devmode_blob=None, offset=None):
+        """단일 작업 처리. 임시 파일은 성공/실패와 무관하게 삭제한다.
+
+        선택 인자(드라이버 설정·위치 보정)는 있을 때만 넘긴다 — print_func 가 모르는 인자를 받지 않게.
+        """
         self._set_status(job_id, PRINTING)
         try:
-            self._print_func(path, printer, filename or None)
+            extra = {}
+            if devmode_blob:
+                extra["devmode_blob"] = devmode_blob
+            if offset:
+                extra["offset"] = offset
+            self._print_func(path, printer, filename or None, **extra)
             self._set_status(job_id, DONE)
         except Exception as e:
             logger.warning("인쇄 실패 (job %s, printer %s): %s", job_id, printer, e)

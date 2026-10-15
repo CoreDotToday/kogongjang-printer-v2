@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Windows 프린터 열거·상태 조회·여백 없는 인쇄. Windows 전용."""
+"""Windows 프린터 열거·연결 여부 조회·여백 없는 인쇄. Windows 전용."""
 import logging
 import os
 
 import win32print
 import win32ui
 from PIL import Image, ImageWin
+
+from . import devmode, usbport
 
 logger = logging.getLogger(__name__)
 
@@ -42,37 +44,16 @@ def printer_exists(name):
     return any(p["name"] == name for p in get_available_printers())
 
 
-# 프린터 상태 비트 → (한글 라벨, 색상 키). winspool.h PRINTER_STATUS_* 값
-_PRINTER_STATUS_FLAGS = [
-    (0x00000008, "용지 걸림", "red"),
-    (0x00400000, "덮개 열림", "red"),
-    (0x00000002, "오류", "red"),
-    (0x00000080, "오프라인", "red"),
-    (0x00001000, "사용 불가", "red"),
-    (0x00200000, "메모리 부족", "red"),
-    (0x00100000, "사용자 조치 필요", "red"),
-    (0x00000040, "용지 문제", "orange"),
-    (0x00000010, "용지 없음", "orange"),
-    (0x00040000, "토너 없음", "orange"),
-    (0x00000001, "일시중지", "orange"),
-    (0x00020000, "토너 부족", "orange"),
-    (0x00000800, "출력함 가득 참", "orange"),
-    (0x00000400, "인쇄 중", "green"),
-    (0x00004000, "처리 중", "green"),
-    (0x00002000, "대기 중", "green"),
-    (0x00000200, "사용 중", "green"),
-    (0x00010000, "예열 중", "green"),
-    (0x00008000, "초기화 중", "green"),
-    (0x01000000, "절전 중", "green"),
-    (0x00000100, "통신 중", "green"),
-    (0x00000020, "수동 급지", "green"),
-]
-# "오프라인으로 사용" — 사용자가 명시적으로 끈 경우 (PRINTER_ATTRIBUTE_WORK_OFFLINE)
-_PRINTER_ATTRIBUTE_WORK_OFFLINE = 0x00000400
+def is_printer_connected(name, usb_presence=None):
+    """프린터가 지금 연결되어 있는지.
 
+    연결 여부만 본다 — 용지 없음·잉크 부족 같은 세부 상태는 드라이버가 Windows에 올려줄 때만 알 수 있어
+    (엡손 등은 자체 상태 창에만 보여 준다) 믿을 수 없다.
+    USB 프린터는 실제 장치가 꽂혀 있는지로 판단한다 (스풀러는 뽑힌 프린터도 정상으로 보고한다).
+    그 밖(가상·네트워크 프린터)은 판단할 방법이 없어 연결된 것으로 본다. Windows에 없는 프린터는 False.
 
-def get_printer_status(name):
-    """프린터 상태를 (라벨, 색상키) 튜플로 반환. 색상 키: green/orange/red/gray"""
+    usb_presence: usbport.usb_port_presence() 결과. 여러 프린터를 한 번에 조회할 때 넘겨 재사용한다.
+    """
     try:
         h = win32print.OpenPrinter(name)
         try:
@@ -80,37 +61,44 @@ def get_printer_status(name):
         finally:
             win32print.ClosePrinter(h)
     except Exception:
-        return ("조회 실패", "gray")
-
-    if info.get('Attributes', 0) & _PRINTER_ATTRIBUTE_WORK_OFFLINE:
-        return ("오프라인으로 사용", "red")
-
-    status = info.get('Status', 0)
-    if status == 0:
-        return ("준비됨", "green")
-
-    for bit, label, color in _PRINTER_STATUS_FLAGS:
-        if status & bit:
-            return (label, color)
-
-    return ("알 수 없음", "gray")
+        return False
+    if usb_presence is None:
+        usb_presence = usbport.usb_port_presence()
+    return not usbport.is_disconnected(info.get('pPortName'), usb_presence)
 
 
-def print_without_margins(path, printer, doc_name=None):
+def _create_printer_dc(printer, devmode_blob=None):
+    """프린터 DC 생성. devmode_blob(용도별 프린터에 저장한 드라이버 설정)이 있으면 이 인쇄에만 적용한다.
+
+    설정을 쓸 수 없으면(드라이버 교체 등) 경고를 남기고 Windows 기본 설정으로 인쇄한다 — 인쇄 자체를 막지 않는다.
+    """
+    if devmode_blob:
+        usable = devmode.validated(printer, devmode_blob)
+        if usable:
+            return win32ui.CreateDCFromHandle(devmode.create_dc(printer, usable))
+        logger.warning("저장된 프린터 설정을 쓸 수 없어 Windows 기본 설정으로 인쇄합니다: %s", printer)
+    hdc = win32ui.CreateDC()
+    hdc.CreatePrinterDC(printer)
+    return hdc
+
+
+def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offset=None):
     """여백 없이 이미지 인쇄. 실패 시 예외를 던지고 DC를 정리한다.
 
     doc_name: Windows 인쇄 대기열에 표시될 문서명 (기본: 파일명). 임시 경로가 그대로 보이지 않게.
+    devmode_blob: 이 인쇄에만 적용할 드라이버 설정 (용지·방향 등). 없으면 Windows 기본 설정.
+    offset: (x, y) px — 그림 전체를 그만큼 옮겨 찍는다 (중앙제어가 프린터마다 지정한 위치 보정).
     """
     if not os.path.exists(path):
         raise FileNotFoundError(path)
     doc_name = (doc_name or os.path.basename(path))[:200]
+    dx, dy = (int(offset[0]), int(offset[1])) if offset else (0, 0)
 
     image = Image.open(path)
     try:
         # CreatePrinterDC 실패 시 hdc는 네이티브 핸들이 없는 상태이므로
         # DeleteDC를 호출하면 오히려 예외가 난다 — 정리 범위는 attach 성공 이후부터가 맞다.
-        hdc = win32ui.CreateDC()
-        hdc.CreatePrinterDC(printer)
+        hdc = _create_printer_dc(printer, devmode_blob)
         doc_started = False
         try:
             printable_area = hdc.GetDeviceCaps(110), hdc.GetDeviceCaps(111)
@@ -122,10 +110,10 @@ def print_without_margins(path, printer, doc_name=None):
 
             dib = ImageWin.Dib(image)
             dib.draw(hdc.GetHandleOutput(), (
-                -printer_margins[0],
-                -printer_margins[1],
-                printable_area[0] - printer_margins[0],
-                printable_area[1] - printer_margins[1],
+                -printer_margins[0] + dx,
+                -printer_margins[1] + dy,
+                printable_area[0] - printer_margins[0] + dx,
+                printable_area[1] - printer_margins[1] + dy,
             ))
 
             hdc.EndPage()

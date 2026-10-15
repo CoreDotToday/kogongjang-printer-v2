@@ -13,7 +13,7 @@ from fastapi.responses import Response
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, compose, kiosk, printing
+from . import VERSION, aliases, central, compose, devmode, kiosk, printing
 from . import template as tpl
 from .config import get_config
 from .jobs import PrintJobQueue, QueueFull
@@ -52,10 +52,10 @@ async def _read_upload_limited(upload, limit=MAX_UPLOAD_BYTES):
         parts.append(chunk)
 
 
-def _submit_or_503(path, printer, filename):
+def _submit_or_503(path, printer, filename, devmode_blob=None):
     """큐 제출. 대기열이 가득 차면 임시 파일을 지우고 503."""
     try:
-        return jobs.submit(path, printer, filename=filename)
+        return jobs.submit(path, printer, filename=filename, devmode_blob=devmode_blob)
     except QueueFull as e:
         try:
             os.remove(path)
@@ -76,6 +76,28 @@ def get_selected_printer():
     return _selected_printer
 
 
+def _resolve_target_printer(requested):
+    """인쇄 대상 프린터 결정. (프린터 이름, 드라이버 설정 bytes 또는 None, 오류 메시지) 반환.
+
+    우선순위: 요청 파라미터(별칭이면 그 줄의 프린터) > GUI 첫 줄(기본 프린터) > Windows 시스템 기본.
+    GUI의 '속성'으로 지정한 드라이버 설정(용지·방향 등)이 있으면 함께 돌려준다 — 그 인쇄에만 적용된다.
+    별칭으로 온 요청은 그 줄의 속성을, 그 밖(프린터 미지정·이름 직접 지정)은 그 프린터를 쓰는 맨 위 줄의 속성을 쓴다.
+    프린터 줄은 요청마다 config에서 읽어 GUI에서 바꾼 즉시 반영된다.
+    """
+    rows = aliases.load_rows(get_config().get)
+    target, row, alias = aliases.resolve(requested, rows)
+    if not target:
+        target = get_selected_printer() or printing.get_default_printer()
+        row = aliases.first_row_for(target, rows)
+    if not target:
+        return None, None, "사용 가능한 프린터가 없습니다."
+    if not printing.printer_exists(target):
+        if alias:
+            return None, None, f"프린터를 찾을 수 없습니다: {target} (별칭 '{alias}')"
+        return None, None, f"프린터를 찾을 수 없습니다: {target}"
+    return target, devmode.decode(row["devmode"]) if row else None, None
+
+
 jobs = PrintJobQueue(print_func=printing.print_without_margins)
 
 api = FastAPI(title="프린터 API 서버")
@@ -89,14 +111,90 @@ api.add_middleware(
 )
 
 
+def _describe_aliases():
+    """용도별 프린터 목록 {별칭: {printer, custom_settings, paper}}.
+
+    paper는 그 별칭으로 인쇄될 용지(mm·px) — 이미지를 용지에 꽉 채워 늘려 찍으므로 사이트가 비율을 맞추는 데 쓴다.
+    GUI에서 지정한 속성이 없으면(custom_settings=false) Windows 기본 설정의 용지를 조회해 돌려준다.
+    """
+    described = aliases.describe_all(aliases.load_rows(get_config().get))
+    for entry in described.values():
+        if entry["paper"] is None:
+            entry["paper"] = devmode.paper_info(entry["printer"])
+    return described
+
+
+def _describe_default_printer():
+    """요청에 printer가 없을 때 실제로 쓰이는 프린터 (GUI 첫 줄 > Windows 시스템 기본). 없으면 None.
+
+    {name, alias, connected, custom_settings, paper} — 프린터가 한 대뿐인 키오스크도 이것만 보면
+    인쇄 전에 연결 여부를 확인하고 용지 비율에 맞춰 이미지를 만들 수 있다.
+    paper·custom_settings의 뜻은 aliases 항목과 같다.
+    """
+    name = get_selected_printer() or printing.get_default_printer()
+    if not name:
+        return None
+    row = aliases.first_row_for(name, aliases.load_rows(get_config().get))   # _resolve_target_printer와 같은 기준
+    custom = bool(row and row["devmode"])
+    return {
+        "name": name,
+        "alias": row["alias"] if row else "",
+        "connected": printing.is_printer_connected(name),
+        "custom_settings": custom,
+        "paper": (row["paper"] if custom else None) or devmode.paper_info(name),
+    }
+
+
 @api.get("/printers")
 def list_printers():
-    """설치된 프린터 목록 조회"""
+    """설치된 프린터 목록 조회.
+
+    default는 Windows 시스템 기본 프린터 이름(기존 항목), default_printer는 이 프로그램이
+    printer 없는 요청에 실제로 쓰는 프린터의 상세 정보다 — 둘은 다를 수 있다.
+    """
     printers = printing.get_available_printers()
     return {
         "printers": printers,
         "default": printing.get_default_printer(),
         "count": len(printers),
+        "default_printer": _describe_default_printer(),
+        "aliases": _describe_aliases(),
+    }
+
+
+def _forward_to_central(tmp_path, filename, printer, kind, name, ref):
+    """중앙제어가 켜져 연결돼 있으면 카드를 중앙 큐로 넘긴다. 넘겼으면 응답 dict, 아니면 None (이 PC 에서 인쇄).
+
+    중앙에 닿지 않으면 로그만 남기고 None — 손님 앞에서 카드가 안 나오는 것보다 이 PC 에서라도 나오는 게 낫다.
+    중앙이 거절(4xx)하면 그대로 오류 — 설정 문제(모르는 종류 등)는 숨기지 않는다.
+    """
+    link = central.get_link()
+    if link is None or not link.enabled or not link.connected:
+        return None
+    if not kind:
+        kind = central.kind_for_request(printer, aliases.load_rows(get_config().get))
+    with open(tmp_path, "rb") as f:
+        data = f.read()
+    suffix = os.path.splitext(filename or "")[1].lower()
+    content_type = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+    try:
+        job = link.forward_print(data, filename or "card.png", kind=kind, name=name, ref=ref,
+                                 source=f"{printer or 'kiosk'}-{link.host}", content_type=content_type)
+    except central.CentralRefused as e:
+        raise HTTPException(status_code=e.status if e.status in (400, 409, 413) else 502,
+                            detail=f"중앙이 거절했습니다: {e.detail}")
+    except central.CentralUnavailable as e:
+        logger.warning("[중앙제어] 중앙에 넘기지 못해 이 PC 에서 인쇄합니다 — %s", e)
+        return None
+    print_no = int(job.get("print_no") or 0)
+    return {
+        "status": "queued",
+        "file": filename,
+        "printer": "중앙",
+        "job_id": f"central-{print_no}",
+        "print_no": print_no,
+        "kind": job.get("kind"),
+        "central": True,
     }
 
 
@@ -104,17 +202,23 @@ def list_printers():
 def print_image(
     file: UploadFile = File(...),
     printer: Optional[str] = Form(None),
+    kind: Optional[str] = Form(None),
+    name: Optional[str] = Form(None),
+    ref: Optional[str] = Form(None),
 ):
     """이미지를 지정된 프린터로 인쇄 (여백 없이).
 
-    우선순위: 요청 파라미터 > GUI 선택 > Windows 시스템 기본.
+    우선순위: 요청 파라미터(프린터 이름 또는 용도별 별칭) > GUI 선택 > Windows 시스템 기본.
     프린터 존재·이미지 유효성을 사전 검증하고, 실패는 즉시 4xx로 반환한다.
+
+    **중앙제어**가 켜져 연결돼 있으면 이 PC 에서 뽑지 않고 중앙 큐로 넘긴다 (응답에 `central: true`,
+    `print_no`). 그때 `kind`(없으면 `printer` 별칭)·`name`·`ref` 가 중앙으로 함께 간다.
     """
-    target_printer = printer or get_selected_printer() or printing.get_default_printer()
-    if not target_printer:
-        raise HTTPException(status_code=400, detail="사용 가능한 프린터가 없습니다.")
-    if not printing.printer_exists(target_printer):
-        raise HTTPException(status_code=400, detail=f"프린터를 찾을 수 없습니다: {target_printer}")
+    target_printer, devmode_blob, printer_error = _resolve_target_printer(printer)
+    link = central.get_link()
+    via_central = link is not None and link.enabled and link.connected
+    if printer_error and not via_central:
+        raise HTTPException(status_code=400, detail=printer_error)
 
     suffix = os.path.splitext(file.filename or "")[1] or ".png"
     tmp_path = None
@@ -129,7 +233,14 @@ def print_image(
         except Exception:
             raise HTTPException(status_code=400, detail="유효한 이미지 파일이 아닙니다.")
 
-        job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "")
+        forwarded = _forward_to_central(tmp_path, file.filename or "", printer, kind, name, ref)
+        if forwarded is not None:
+            os.remove(tmp_path)
+            return forwarded
+        if printer_error:
+            raise HTTPException(status_code=400, detail=printer_error)
+
+        job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob)
     except QueueFull as e:
         if tmp_path:
             try:
@@ -156,7 +267,16 @@ def print_image(
 
 @api.get("/print-jobs/{job_id}")
 def get_print_job(job_id: str):
-    """인쇄 작업 상태 조회 (queued/printing/done/error)"""
+    """인쇄 작업 상태 조회 (queued/printing/done/error). `central-<번호>` 는 중앙 큐의 작업."""
+    if job_id.startswith("central-"):
+        link = central.get_link()
+        number = job_id[len("central-"):]
+        if link is None or not number.isdigit():
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        job = link.job_status(int(number))
+        if job is None:
+            raise HTTPException(status_code=502, detail="중앙에 닿지 않아 작업 상태를 알 수 없습니다.")
+        return job
     job = jobs.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
@@ -268,7 +388,7 @@ def _load_template_or_http_error(name):
 @api.post("/print-template")
 async def print_template(request: Request):
     """템플릿 조판 인쇄. multipart/form-data:
-    template(필수)·printer(선택)·요소 파라미터(텍스트/QR=문자열, 이미지=파일 또는 URL/base64)"""
+    template(필수)·printer(선택, 프린터 이름 또는 용도별 별칭)·요소 파라미터(텍스트/QR=문자열, 이미지=파일 또는 URL/base64)"""
     form = await request.form()
 
     template_name = form.get("template")
@@ -276,18 +396,8 @@ async def print_template(request: Request):
         raise HTTPException(status_code=400, detail="template 필드가 필요합니다.")
     template = _load_template_or_http_error(template_name.strip())
 
-    printer = form.get("printer")
-    printer = printer.strip() if isinstance(printer, str) else ""
-
-    def _resolve_printer():
-        target = printer or get_selected_printer() or printing.get_default_printer()
-        if not target:
-            return None, "사용 가능한 프린터가 없습니다."
-        if not printing.printer_exists(target):
-            return None, f"프린터를 찾을 수 없습니다: {target}"
-        return target, None
-
-    target_printer, printer_error = await run_in_threadpool(_resolve_printer)
+    target_printer, devmode_blob, printer_error = await run_in_threadpool(
+        _resolve_target_printer, form.get("printer"))
     if printer_error:
         raise HTTPException(status_code=400, detail=printer_error)
 
@@ -313,7 +423,7 @@ async def print_template(request: Request):
     except tpl.TemplateParamError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    job_id = _submit_or_503(tmp_path, target_printer, f"{template['name']}.png")
+    job_id = _submit_or_503(tmp_path, target_printer, f"{template['name']}.png", devmode_blob)
     return {
         "status": "queued",
         "template": template["id"],

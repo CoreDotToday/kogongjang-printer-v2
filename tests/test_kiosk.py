@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """kiosk 모듈 — subprocess를 mock해 핸들 관리 로직만 검증 (Chrome 불필요)."""
+import os
+import subprocess
 import unittest
 from unittest import mock
 
@@ -39,6 +41,23 @@ class KioskHandleTest(unittest.TestCase):
         self.assertIn("--force-device-scale-factor=1.5", args)
         self.assertIn("--kiosk", args)
 
+    def test_open_inserts_extra_args_before_url(self):
+        with mock.patch.object(kiosk.subprocess, "Popen", return_value=fake_proc()) as popen:
+            kiosk.open_kiosk("http://x", extra_args=["--disable-pinch", "--kiosk-printing  --incognito"])
+        args = popen.call_args[0][0]
+        self.assertEqual(args[-4:], ["--disable-pinch", "--kiosk-printing", "--incognito", "http://x"])
+        self.assertIn("--kiosk", args)
+
+    def test_open_drops_unusable_extra_args(self):
+        """주소로 열릴 값·앱이 관리하는 옵션은 빼고 실행한다 (config.json을 손으로 고친 경우 대비)."""
+        with mock.patch.object(kiosk.subprocess, "Popen", return_value=fake_proc()) as popen, \
+             self.assertLogs(kiosk.logger, level="WARNING"):
+            kiosk.open_kiosk("http://x", extra_args="--user-data-dir=C:\\other evil.com --disable-pinch")
+        args = popen.call_args[0][0]
+        self.assertEqual(args[-2:], ["--disable-pinch", "http://x"])
+        self.assertEqual(sum(a.startswith("--user-data-dir=") for a in args), 1)
+        self.assertNotIn("evil.com", args)
+
     def test_close_terminates_live_handle(self):
         proc = fake_proc()
         kiosk._kiosk_process = proc
@@ -61,6 +80,81 @@ class KioskHandleTest(unittest.TestCase):
             ok, message = kiosk.open_kiosk("http://x")
         self.assertFalse(ok)
         self.assertIn("Chrome", message)
+
+
+class ExtraArgsTest(unittest.TestCase):
+    """키오스크 시작 옵션(사용자 입력) 분리·검증."""
+
+    def test_split_on_whitespace(self):
+        self.assertEqual(
+            kiosk.parse_extra_args("  --disable-pinch\t--kiosk-printing  "),
+            ["--disable-pinch", "--kiosk-printing"])
+
+    def test_quotes_keep_spaces_and_are_removed(self):
+        self.assertEqual(
+            kiosk.parse_extra_args('--user-agent="My Kiosk 1.0" --disable-pinch'),
+            ["--user-agent=My Kiosk 1.0", "--disable-pinch"])
+
+    def test_backslashes_are_kept(self):
+        self.assertEqual(
+            kiosk.parse_extra_args(r"--disk-cache-dir=C:\Temp\cache"),
+            [r"--disk-cache-dir=C:\Temp\cache"])
+
+    def test_empty_or_non_string(self):
+        for value in ("", "   ", None, 5, [], [None, 5, ""]):
+            self.assertEqual(kiosk.parse_extra_args(value), [], repr(value))
+
+    def test_list_of_rows_is_flattened(self):
+        """GUI 입력 칸마다 하나씩 — 한 칸에 여러 옵션을 적어도 된다."""
+        self.assertEqual(
+            kiosk.parse_extra_args(["--disable-pinch", "--kiosk-printing --incognito", ""]),
+            ["--disable-pinch", "--kiosk-printing", "--incognito"])
+
+    def test_rejects_non_switches(self):
+        self.assertEqual(
+            kiosk.rejected_extra_args(["--disable-pinch", "evil.com", "--", "-kiosk"]),
+            ["evil.com", "--"])
+
+    def test_rejects_reserved_switches(self):
+        self.assertEqual(
+            kiosk.rejected_extra_args(
+                ["--User-Data-Dir=C:\\x", "--force-device-scale-factor=2", "--user-data-dir", "--ok"]),
+            ["--User-Data-Dir=C:\\x", "--force-device-scale-factor=2", "--user-data-dir"])
+
+
+@unittest.skipUnless(os.name == "nt", "Windows 전용 — PowerShell·표준 핸들")
+class KillByProfileDirTest(unittest.TestCase):
+    """_kill_by_profile_dir의 PowerShell 호출 (v2.9.0 회귀: [WinError 6] 핸들이 잘못되었습니다)."""
+
+    def test_passes_devnull_stdin_and_parses_count(self):
+        result = mock.MagicMock(stdout="2\n")
+        with mock.patch.object(kiosk.subprocess, "run", return_value=result) as run:
+            self.assertEqual(kiosk._kill_by_profile_dir(), 2)
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_runs_with_invalid_stdin_handle(self):
+        """콘솔 없이 뜬 exe(더블클릭·자동 실행)를 재현 — 표준 입력 핸들이 무효여도 정리가 동작해야 한다.
+
+        실제 PowerShell을 띄운다. 어떤 Chrome도 닫지 않도록 식별자를 존재하지 않는 값으로 바꾼다.
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+        std_input = 0xFFFFFFF6          # STD_INPUT_HANDLE (-10)
+        bogus = 0x0FFFFFFC              # NULL은 아니지만 열려 있지 않은 핸들 값
+
+        original = kernel32.GetStdHandle(std_input)
+        kernel32.SetStdHandle(std_input, bogus)
+        try:
+            with mock.patch.object(kiosk, "PROFILE_DIR_NAME", "CoreDotKioskTest-no-such-profile"):
+                with self.assertNoLogs(kiosk.logger, level="WARNING"):
+                    self.assertEqual(kiosk._kill_by_profile_dir(), 0)
+        finally:
+            kernel32.SetStdHandle(std_input, original)
 
 
 if __name__ == "__main__":

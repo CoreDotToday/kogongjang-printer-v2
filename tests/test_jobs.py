@@ -41,6 +41,21 @@ class PrintJobQueueTest(unittest.TestCase):
         self.assertEqual(calls, [(path, "P1", "photo.png")])   # 문서명 = 원본 파일명
         self.assertFalse(os.path.exists(path))
 
+    def test_devmode_is_passed_only_when_given(self):
+        """용도별 프린터의 드라이버 설정은 그 작업에만 실린다. 설정이 없는 작업은 기존과 똑같이 호출된다."""
+        calls = []
+
+        def fake_print(path, printer, doc_name, devmode_blob="(생략)"):
+            calls.append((printer, devmode_blob))
+
+        q = PrintJobQueue(print_func=fake_print)
+        plain, custom = make_temp_file(), make_temp_file()
+        q.submit(plain, "P1")
+        q.submit(custom, "P1", devmode_blob=b"settings")
+        q._process(*q._queue.get_nowait())
+        q._process(*q._queue.get_nowait())
+        self.assertEqual(calls, [("P1", "(생략)"), ("P1", b"settings")])
+
     def test_process_error_sets_error_and_removes_temp(self):
         def boom(path, printer, doc_name):
             raise RuntimeError("printer on fire")

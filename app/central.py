@@ -1,0 +1,847 @@
+# -*- coding: utf-8 -*-
+"""중앙제어 — 이 PC 의 프린터를 중앙 프린터앱(card_print 중앙 큐)에 맡긴다.
+
+행사장에는 키오스크 PC 가 여러 대이고 프린터는 그 PC 들에 흩어져 꽂혀 있다. 중앙 PC 는 큐와
+대시보드만 가진다. 이 모듈이 켜지면 이 프로그램이 **인쇄 대행**이 된다:
+
+1. 몇 초마다 중앙에 "나는 PC `KIOSK1`, 프린터 A·B 가 있고 상태는 이렇다"를 알린다
+   (`POST /agents/heartbeat`). 윈도우 인쇄 대기열의 작업 목록도 같이 — 중앙이 그걸 보고
+   "카드가 나왔다"를 판단한다.
+2. 중앙의 명령을 기다린다 (`GET /agents/{host}/poll`, 긴 폴링). `print` 가 오면 그 번호의 그림을
+   중앙에서 받아(`GET /jobs/{no}/image`) 이 PC 의 인쇄 큐로 뽑고 결과를 돌려준다
+   (`POST /agents/{host}/result`). `test-print` 는 프린터 이름이 적힌 식별용 한 장.
+3. 키오스크 사이트가 이 PC 의 `/print-image` 로 보낸 카드는 **중앙 큐로 넘긴다** (`api.py` 가
+   `forward_print` 를 부른다). 그래서 사이트는 예전처럼 `http://localhost:8000` 만 알면 된다.
+
+**연결은 모두 이쪽 → 중앙**이다. 키오스크 PC 의 방화벽을 열 일이 없고 중앙에 이 PC 의 주소를
+적어 둘 일도 없다. 중앙 주소조차 비워 두면 중앙의 UDP 방송(38000)을 듣고 스스로 찾는다.
+
+인증은 **연결 번호**: 토큰이 없으면 4자리 번호를 만들어 화면에 띄우고 중앙에 알린다
+(`/agents/pair/offer`). 운영자가 중앙 대시보드의 '키오스크 PC' 에서 이 PC 를 고르고 번호를 치면
+이 PC 만의 토큰이 생기고(`/agents/pair/status`), config.json 에 저장돼 그 뒤로는 켜기만 하면 붙는다.
+중앙이 연결을 해제하면(401) 토큰을 버리고 다시 번호를 띄운다.
+
+이 모듈은 stdlib 만 쓴다. 윈도우 프린터를 만지는 부분은 `LocalPrinters` 에 모여 있고 그 안에서만
+win32 를 늦게 import 하므로, 나머지(연결·페어링·명령 처리·전달)는 가짜 프린터로 어디서든 테스트된다.
+"""
+import io
+import json
+import logging
+import mimetypes
+import os
+import secrets
+import socket
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+from . import VERSION
+
+logger = logging.getLogger(__name__)
+
+AGENT_VERSION = f"coredot-{VERSION}"
+HEARTBEAT_SECONDS = 3.0
+RETRY_SECONDS = 3.0
+POLL_TIMEOUT = 25.0            # 중앙의 긴 폴링 상한과 같다 — 응답 대기는 이보다 조금 길게
+PAIR_POLL_SECONDS = 3.0
+PAIR_RENEW_SECONDS = 240.0     # 중앙의 번호 수명(300초)보다 먼저 새 번호
+DISCOVERY_PORT = 38000
+DISCOVERY_APP_ID = "card-print-central"
+DISCOVERY_WAIT_SECONDS = 15.0
+PRINT_WAIT_SECONDS = 180.0     # 이 PC 의 인쇄 큐가 윈도우에 넘길 때까지 기다리는 상한
+STATUS_TEXT = {
+    "off": "꺼짐",
+    "finding": "중앙을 찾는 중",
+    "pairing": "연결 번호 대기",
+    "connected": "연결됨",
+    "disconnected": "연결 끊김",
+}
+
+# config.json 키
+KEY_ENABLED = "central_enabled"
+KEY_URL = "central_url"
+KEY_TOKEN = "central_token"
+KEY_API_KEY = "central_api_key"
+KEY_HOST = "central_host"
+
+
+class CentralUnavailable(Exception):
+    """중앙에 닿지 않았다 — 호출자는 이 PC 에서 바로 인쇄하는 쪽으로 돌아간다."""
+
+
+class CentralRefused(Exception):
+    """중앙이 요청을 거절했다 (4xx) — 설정 문제라 바로 인쇄로 돌아가지 않고 그대로 알린다."""
+
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+# ── 순수 로직 ──────────────────────────────────
+
+def host_name_of(raw):
+    """PC 이름을 중앙이 쓰는 모양으로 — 영문·숫자·-·_ 만, 32자 (중앙의 host_name_of 와 같은 규칙)."""
+    return "".join(c for c in (raw or "") if c.isalnum() or c in "-_")[:32] or "pc"
+
+
+def default_host():
+    try:
+        return host_name_of(socket.gethostname())
+    except Exception:
+        return "pc"
+
+
+def normalize_url(text):
+    """`192.168.0.10:8000` → `http://192.168.0.10:8000`. 비어 있으면 빈 문자열."""
+    text = (text or "").strip().rstrip("/")
+    if not text:
+        return ""
+    return text if "://" in text else "http://" + text
+
+
+def new_pair_code():
+    """화면에 띄울 4자리 — 0000 은 피한다 (눌러 놓고 안 바꾼 것처럼 보인다)."""
+    while True:
+        code = f"{secrets.randbelow(10000):04d}"
+        if code != "0000":
+            return code
+
+
+def parse_beacon(data, sender_ip):
+    """중앙의 방송이면 `http://ip:port`, 아니면 None."""
+    try:
+        info = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(info, dict) or info.get("app") != DISCOVERY_APP_ID:
+        return None
+    try:
+        port = int(info.get("port") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not (0 < port < 65536):
+        return None
+    return f"http://{sender_ip}:{port}"
+
+
+def central_job_status(status):
+    """중앙의 작업 상태 → 이 프로그램의 `/print-jobs` 상태 (queued / printing / done / error)."""
+    if status == "completed":
+        return "done"
+    if status == "failed":
+        return "error"
+    if status in ("processing", "printing", "check"):
+        return "printing"
+    return "queued"
+
+
+def encode_multipart(fields, file_field, filename, data, content_type="image/png"):
+    """multipart/form-data 본문 (stdlib 만으로). (content_type 헤더 값, 본문 bytes) 반환."""
+    boundary = "----coredot" + uuid.uuid4().hex
+    out = io.BytesIO()
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        out.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n".encode("utf-8"))
+        out.write(str(value).encode("utf-8"))
+        out.write(b"\r\n")
+    safe_name = (filename or "card.png").replace('"', "")
+    out.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
+              f"filename=\"{safe_name}\"\r\nContent-Type: {content_type}\r\n\r\n".encode("utf-8"))
+    out.write(data)
+    out.write(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return f"multipart/form-data; boundary={boundary}", out.getvalue()
+
+
+def listen_for_central(timeout, stop=None, port=DISCOVERY_PORT):
+    """timeout 초 동안 중앙의 UDP 방송을 기다려 주소를 돌려준다. 못 들으면 None."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("", port))
+    except OSError as e:
+        logger.warning("[중앙제어] 중앙 찾기 포트 %d 를 열 수 없습니다 (%s)", port, e)
+        sock.close()
+        return None
+    sock.settimeout(0.5)
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline and not (stop and stop.is_set()):
+            try:
+                data, (ip, _port) = sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                return None
+            found = parse_beacon(data, ip)
+            if found:
+                return found
+        return None
+    finally:
+        sock.close()
+
+
+# ── 중앙과 이야기하기 ─────────────────────────
+
+class CentralClient:
+    """중앙 프린터앱을 부르는 손잡이. 토큰(X-Agent-Token)이 있으면 토큰, 없으면 API 키."""
+
+    def __init__(self, target, api_key="", token="", timeout=30.0):
+        self.target = normalize_url(target)
+        self.api_key = api_key or ""
+        self.token = token or ""
+        self.timeout = timeout
+
+    def _request(self, method, path, body=None, content_type="application/json", timeout=None):
+        req = urllib.request.Request(self.target + path, data=body, method=method)
+        if body is not None:
+            req.add_header("Content-Type", content_type)
+        if self.token:
+            req.add_header("X-Agent-Token", self.token)
+        elif self.api_key:
+            req.add_header("X-API-Key", self.api_key)
+        return urllib.request.urlopen(req, timeout=timeout or self.timeout)
+
+    def post_json(self, path, payload, timeout=None):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        with self._request("POST", path, body, timeout=timeout) as r:
+            raw = r.read()
+        return json.loads(raw) if raw else {}
+
+    def get_json(self, path, timeout=None):
+        with self._request("GET", path, timeout=timeout) as r:
+            if r.status == 204:
+                return None
+            raw = r.read()
+        return json.loads(raw) if raw else None
+
+    def download(self, path, timeout=None):
+        with self._request("GET", path, timeout=timeout) as r:
+            return r.read()
+
+    def post_multipart(self, path, fields, file_field, filename, data, content_type="image/png", timeout=None):
+        header, body = encode_multipart(fields, file_field, filename, data, content_type)
+        with self._request("POST", path, body, content_type=header, timeout=timeout) as r:
+            raw = r.read()
+        return json.loads(raw) if raw else {}
+
+
+def _http_detail(exc):
+    """HTTPError 의 본문에서 중앙이 적어 준 사유(detail)를 꺼낸다."""
+    try:
+        body = json.loads(exc.read().decode("utf-8", errors="replace"))
+        detail = body.get("detail") if isinstance(body, dict) else None
+        if isinstance(detail, str):
+            return detail
+        if detail:
+            return json.dumps(detail, ensure_ascii=False)
+    except Exception:
+        pass
+    return f"HTTP {exc.code}"
+
+
+# ── 이 PC 의 프린터 (윈도우) ───────────────────
+
+_PRINTER_STATUS_FLAGS = (
+    (0x00000080, "offline", "프린터가 오프라인입니다 (전원·케이블 확인)"),
+    (0x00000008, "error", "용지 걸림"),
+    (0x00000010, "error", "용지(카드)가 없습니다"),
+    (0x00400000, "error", "덮개가 열려 있습니다"),
+    (0x00000002, "error", "프린터 오류"),
+    (0x00000001, "paused", "프린터가 일시 중지 상태입니다"),
+    (0x00000200, "busy", "인쇄 중"),
+)
+
+
+class LocalPrinters:
+    """윈도우 프린터 쪽 — 보고(목록·상태·대기열·용지)와 인쇄. 인쇄는 이 프로그램의 큐(`jobs`)를 탄다.
+
+    submit / get_job 은 `app.api.jobs` 의 것을 받는다 (순환 import 를 피하려고 주입).
+    """
+
+    def __init__(self, submit, get_job, config_get):
+        self.submit = submit
+        self.get_job = get_job
+        self.config_get = config_get
+        self._papers_cache = {}   # 프린터 → (시각, 용지 목록)
+
+    # -- 보고 --------------------------------------------------------------
+    def report(self):
+        from . import devmode, printing, usbport
+
+        presence = usbport.usb_port_presence()
+        out = []
+        for entry in printing.get_available_printers():
+            name = entry["name"]
+            out.append({
+                "name": name,
+                "status": self._status(name, presence),
+                "jobs": self._jobs(name),
+                "paper": self._current_paper(name, devmode),
+                "papers": self.papers(name),
+            })
+        return out
+
+    def _status(self, name, presence):
+        import win32print
+
+        from . import usbport
+
+        result = {"state": "unknown", "detail": "", "queued": 0}
+        try:
+            handle = win32print.OpenPrinter(name)
+            try:
+                info = win32print.GetPrinter(handle, 2)
+            finally:
+                win32print.ClosePrinter(handle)
+        except Exception as e:
+            result.update(state="offline", detail=f"프린터를 열 수 없습니다 ({e})")
+            return result
+        result["queued"] = int(info.get("cJobs", 0) or 0)
+        if usbport.is_disconnected(info.get("pPortName"), presence):
+            result.update(state="disconnected", detail="연결 안 됨 (이 PC 에 꽂혀 있지 않습니다)")
+            return result
+        if int(info.get("Attributes", 0) or 0) & 0x00000400:   # WORK_OFFLINE
+            result.update(state="offline", detail="프린터가 오프라인입니다 (전원·케이블 확인)")
+            return result
+        status = int(info.get("Status", 0) or 0)
+        result["state"] = "ready"
+        for bit, state, detail in _PRINTER_STATUS_FLAGS:
+            if status & bit:
+                result.update(state=state, detail=detail)
+                break
+        return result
+
+    @staticmethod
+    def _jobs(name):
+        """윈도우 대기열의 작업들 `{doc, status}` — 중앙이 "그 카드가 나왔는가"를 판단하는 근거. 해석하지 않고 날것."""
+        import win32print
+
+        try:
+            handle = win32print.OpenPrinter(name)
+            try:
+                jobs = win32print.EnumJobs(handle, 0, 999, 1) or []
+            finally:
+                win32print.ClosePrinter(handle)
+        except Exception:
+            return []
+        return [{"doc": str(j.get("pDocument", "")), "status": int(j.get("Status", 0) or 0)} for j in jobs]
+
+    @staticmethod
+    def _current_paper(name, devmode):
+        info = devmode.paper_info(name)
+        if not info:
+            return {}
+        return {"name": info.get("name", ""), "width_mm": info["width_mm"], "height_mm": info["height_mm"]}
+
+    def papers(self, name):
+        """드라이버가 아는 용지들 `[{name, id, width_mm, height_mm}]` (60초 캐시). 못 읽으면 빈 목록."""
+        hit = self._papers_cache.get(name)
+        if hit and time.monotonic() - hit[0] < 60:
+            return hit[1]
+        papers = []
+        try:
+            import win32print
+
+            handle = win32print.OpenPrinter(name)
+            try:
+                port = str(win32print.GetPrinter(handle, 2).get("pPortName") or "")
+            finally:
+                win32print.ClosePrinter(handle)
+            names = win32print.DeviceCapabilities(name, port, 16) or []    # DC_PAPERNAMES
+            ids = win32print.DeviceCapabilities(name, port, 2) or []       # DC_PAPERS
+            sizes = win32print.DeviceCapabilities(name, port, 3) or []     # DC_PAPERSIZE
+            for i, paper_name in enumerate(names):
+                size = sizes[i] if i < len(sizes) else {}
+                papers.append({
+                    "name": str(paper_name).strip(),
+                    "id": int(ids[i]) if i < len(ids) else 0,
+                    "width_mm": round(float(size.get("x", 0)) / 10, 1),
+                    "height_mm": round(float(size.get("y", 0)) / 10, 1),
+                })
+        except Exception as e:
+            logger.debug("용지 목록 조회 실패 (%s): %s", name, e)
+            papers = []
+        self._papers_cache[name] = (time.monotonic(), papers)
+        return papers
+
+    # -- 인쇄 --------------------------------------------------------------
+    def devmode_for(self, printer, paper):
+        """이 인쇄에 쓸 드라이버 설정. 프린터 줄에 속성이 있으면 그것, 없으면 윈도우 기본 설정.
+        중앙이 용지를 지정했으면 그 용지로 바꾼다 (이 인쇄에만)."""
+        from . import aliases, devmode
+
+        row = aliases.first_row_for(printer, aliases.load_rows(self.config_get))
+        blob = devmode.decode(row["devmode"]) if row and row.get("devmode") else None
+        if not paper:
+            return blob
+        match = next((p for p in self.papers(printer) if p["name"] == paper), None)
+        if match is None:
+            raise ValueError(f"프린터 {printer!r} 드라이버에 {paper!r} 용지가 없습니다 — 중앙 대시보드에서 다시 고르세요")
+        base = devmode.validated(printer, blob) if blob else None
+        if base is None:
+            base = devmode.default_devmode(printer)
+        return devmode.with_paper(base, match["id"], paper)
+
+    def print_file(self, path, printer, title, paper="", offset=None, wait=PRINT_WAIT_SECONDS):
+        """이 PC 의 인쇄 큐로 넣고 윈도우에 넘어갈 때까지 기다린다. 결과 문자열은 중앙 장부의 모양."""
+        blob = self.devmode_for(printer, paper)
+        job_id = self.submit(path, printer, filename=title, devmode_blob=blob, offset=offset)
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            job = self.get_job(job_id)
+            if job is None:
+                raise RuntimeError("인쇄 작업이 사라졌습니다")
+            if job["status"] == "done":
+                return f"gdi -> {printer}|doc={title}|printer={printer}"
+            if job["status"] == "error":
+                raise RuntimeError(job.get("error") or "인쇄 실패")
+            time.sleep(0.2)
+        raise RuntimeError(f"{wait:.0f}초 안에 윈도우로 넘기지 못했습니다 (앞 작업이 막혀 있습니다)")
+
+    @staticmethod
+    def test_page(printer, alias=""):
+        """프린터 이름을 크게 찍은 식별용 한 장 — 같은 기종 여러 대를 구분하려고. 임시 파일 경로."""
+        from datetime import datetime
+
+        from PIL import Image, ImageDraw, ImageFont
+
+        dpi = 300
+        w, h = int(86 / 25.4 * dpi), int(54 / 25.4 * dpi)
+        img = Image.new("RGB", (w, h), "white")
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([12, 12, w - 12, h - 12], outline="#888888", width=3)
+
+        def font(size):
+            for candidate in ("C:/Windows/Fonts/malgun.ttf", "C:/Windows/Fonts/arial.ttf"):
+                if os.path.exists(candidate):
+                    return ImageFont.truetype(candidate, size)
+            return ImageFont.load_default()
+
+        def fit(text, start):
+            size = start
+            while size > 28:
+                f = font(size)
+                if draw.textlength(text, font=f) <= w - 140:
+                    return f
+                size -= 4
+            return font(28)
+
+        y = 70
+        f = fit(printer, 76)
+        draw.text((70, y), printer, fill="black", font=f)
+        y += f.size + 24
+        if alias:
+            f = fit(alias, 64)
+            draw.text((70, y), alias, fill="#3730a3", font=f)
+        stamp = datetime.now().strftime("시험 인쇄 · %m-%d %H:%M")
+        draw.text((70, h - 70 - 34), stamp, fill="#888888", font=font(34))
+        fd, path = tempfile.mkstemp(prefix="printer-test-", suffix=".png")
+        os.close(fd)
+        img.save(path, dpi=(dpi, dpi))
+        return path
+
+
+# ── 중앙제어 본체 ──────────────────────────────
+
+class CentralLink:
+    """중앙과의 연결 하나 — GUI 가 켜고 끈다. 상태는 `state`, 화면에 보일 번호는 `code`.
+
+    printers: LocalPrinters (또는 시험용 가짜 — report / print_file / test_page 만 있으면 된다).
+    on_event(kind, value): GUI 콜백 — "state"(상태 이름) / "code"(번호 또는 "") / "url"(찾은 주소).
+    client_factory: 시험용 — CentralClient 대신 쓸 것.
+    """
+
+    def __init__(self, config, printers, on_event=None, client_factory=CentralClient):
+        self.config = config
+        self.printers = printers
+        self.on_event = on_event or (lambda kind, value: None)
+        self.client_factory = client_factory
+        self.host = host_name_of(config.get(KEY_HOST, "") or "") if config.get(KEY_HOST, "") else default_host()
+        self.client = None
+        self.state = "off"
+        self.code = ""
+        self._stop = threading.Event()
+        self._unauthorized = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+        self.handled = 0           # 처리한 명령 수 (화면·시험용)
+
+    # -- 상태 ---------------------------------------------------------------
+    @property
+    def enabled(self):
+        return bool(self.config.get(KEY_ENABLED, False))
+
+    @property
+    def connected(self):
+        return self.state == "connected"
+
+    @property
+    def target(self):
+        return self.client.target if self.client else ""
+
+    def _set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.on_event("state", state)
+
+    def _set_code(self, code):
+        self.code = code
+        self.on_event("code", code)
+
+    def _say(self, message, level=logging.INFO):
+        logger.log(level, "[중앙제어] %s", message)
+
+    # -- 켜고 끄기 ------------------------------------------------------------
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="central-link")
+        self._thread.start()
+
+    def stop(self, timeout=2.0):
+        was_connected = self.connected
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout)
+        if was_connected and self.client:
+            # "나 간다" — 중앙이 12초 기다리지 않고 바로 '끊김'으로 바꾼다. 못 보내도 그만이다
+            try:
+                self.client.post_json(f"/agents/{self.host}/bye", {}, timeout=3)
+            except Exception:
+                pass
+        self._set_code("")
+        self._set_state("off")
+
+    def forget_token(self):
+        """연결 해제 — 토큰을 버린다. 켜져 있으면 곧 새 번호를 띄운다."""
+        self.config.set(KEY_TOKEN, "")
+        if self.client:
+            self.client.token = ""
+        self._unauthorized.set()
+
+    # -- 실행 ---------------------------------------------------------------
+    def _run(self):
+        self._say(f"켜짐 — 이 PC: {self.host}")
+        try:
+            while not self._stop.is_set():
+                url = self._find_url()
+                if not url:
+                    continue
+                self.client = self.client_factory(url, api_key=self.config.get(KEY_API_KEY, "") or "",
+                                                  token=self.config.get(KEY_TOKEN, "") or "")
+                if not self.client.token and not self.client.api_key:
+                    if not self._pair():
+                        continue
+                self._serve()
+        finally:
+            self._set_code("")
+            self._set_state("off")
+            self._say("꺼짐")
+
+    def _find_url(self):
+        """config 의 주소, 없으면 방송을 듣는다. stop 이 서면 빈 문자열."""
+        url = normalize_url(self.config.get(KEY_URL, ""))
+        if url:
+            return url
+        self._set_state("finding")
+        self._say(f"중앙 주소가 비어 있어 같은 네트워크에서 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초)")
+        found = listen_for_central(DISCOVERY_WAIT_SECONDS, self._stop)
+        if found:
+            self._say(f"중앙을 찾았습니다 — {found}")
+            self.on_event("url", found)
+        elif not self._stop.is_set():
+            self._say("중앙의 방송이 들리지 않습니다 — 중앙이 켜져 있는지 보거나 주소를 직접 적어 주세요", logging.WARNING)
+            self._stop.wait(RETRY_SECONDS)
+        return found or ""
+
+    def _pair(self):
+        """연결 번호 절차 — 토큰을 받을 때까지. 받으면 저장하고 True, stop 이 서면 False."""
+        self._set_state("pairing")
+        code = new_pair_code()
+        renewed_at = time.monotonic()
+        reachable = None
+        while not self._stop.is_set():
+            if time.monotonic() - renewed_at > PAIR_RENEW_SECONDS:
+                code = new_pair_code()
+                renewed_at = time.monotonic()
+                reachable = None
+            try:
+                self.client.post_json("/agents/pair/offer", {
+                    "host": self.host, "code": code, "ip": self._local_ip(), "version": AGENT_VERSION}, timeout=10)
+            except Exception as e:
+                if reachable is not False:
+                    self._say(f"중앙({self.client.target})에 닿지 않습니다 — {e} (닿으면 연결 번호를 띄웁니다)", logging.WARNING)
+                    self._set_code("")
+                    reachable = False
+                self._stop.wait(PAIR_POLL_SECONDS)
+                continue
+            if reachable is not True:
+                self._say(f"연결 번호 {code[:2]} {code[2:]} — 중앙 대시보드의 '키오스크 PC'에서 {self.host} 를 고르고 이 번호를 치세요")
+                self._set_code(code)
+                reachable = True
+            try:
+                info = self.client.get_json(f"/agents/pair/status?host={self.host}&code={code}", timeout=10)
+            except Exception:
+                info = None
+            token = info.get("token") if isinstance(info, dict) and info.get("paired") else None
+            if token:
+                self.client.token = token
+                self.config.set(KEY_TOKEN, token)
+                self._set_code("")
+                self._say(f"연결 번호로 등록됨 — 이 PC: {self.host}")
+                return True
+            self._stop.wait(PAIR_POLL_SECONDS)
+        self._set_code("")
+        return False
+
+    def _serve(self):
+        """신호와 명령 — 끊기면 계속 다시 시도, 401 이면 토큰을 버리고 돌아간다."""
+        self._unauthorized.clear()
+        self._set_state("disconnected")
+        self._connected = None
+        threads = [
+            threading.Thread(target=self._heartbeat_loop, daemon=True, name="central-heartbeat"),
+            threading.Thread(target=self._command_loop, daemon=True, name="central-commands"),
+        ]
+        for t in threads:
+            t.start()
+        while not self._stop.is_set() and not self._unauthorized.is_set():
+            time.sleep(0.2)
+        for t in threads:
+            t.join(timeout=POLL_TIMEOUT + 15)
+        if self._unauthorized.is_set() and not self._stop.is_set():
+            self._say("연결이 해제되었습니다 — 토큰을 버리고 새 연결 번호를 냅니다", logging.WARNING)
+            self.config.set(KEY_TOKEN, "")
+            self.client.token = ""
+            if self.client.api_key:
+                self._say("API 키가 중앙과 다릅니다 — 설정을 확인하세요", logging.WARNING)
+                self._stop.wait(RETRY_SECONDS)
+
+    def _note(self, ok, why=""):
+        if ok != getattr(self, "_connected", None):
+            if ok:
+                self._say(f"연결됨 — {self.client.target} · 이 PC: {self.host}")
+            else:
+                self._say(f"연결 끊김 — {why} (계속 다시 시도)", logging.WARNING)
+            self._connected = ok
+            self._set_state("connected" if ok else "disconnected")
+
+    def _local_ip(self):
+        """중앙을 향해 나가는 쪽의 내 주소 (참고 표시용). 60초 캐시 — 이름 풀이가 느린 망에서 신호마다 기다리지 않게."""
+        cached = getattr(self, "_ip_cache", None)
+        if cached and cached[0] == self.client.target and time.monotonic() - cached[1] < 60:
+            return cached[2]
+        ip = ""
+        try:
+            target = self.client.target.split("://", 1)[-1].split("/", 1)[0]
+            name, _, port = target.partition(":")
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect((name, int(port or 80)))
+                ip = s.getsockname()[0]
+            finally:
+                s.close()
+        except Exception:
+            ip = ""
+        self._ip_cache = (self.client.target, time.monotonic(), ip)
+        return ip
+
+    def heartbeat_once(self):
+        try:
+            printers = self.printers.report()
+        except Exception as e:
+            logger.warning("[중앙제어] 프린터 상태를 읽지 못했습니다: %s", e)
+            printers = []
+        payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers}
+        try:
+            self.client.post_json("/agents/heartbeat", payload, timeout=10)
+            self._note(True)
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                self._unauthorized.set()
+            self._note(False, f"HTTP {e.code}" + (" — 연결이 해제되었거나 키가 다릅니다" if e.code == 401 else ""))
+        except Exception as e:
+            self._note(False, f"{type(e).__name__}: {e}")
+        return False
+
+    def _heartbeat_loop(self):
+        while not self._stop.is_set() and not self._unauthorized.is_set():
+            self.heartbeat_once()
+            self._stop.wait(HEARTBEAT_SECONDS)
+
+    def _command_loop(self):
+        while not self._stop.is_set() and not self._unauthorized.is_set():
+            try:
+                command = self.client.get_json(f"/agents/{self.host}/poll", timeout=POLL_TIMEOUT + 10)
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    self._unauthorized.set()
+                command = None
+            except Exception:
+                command = None
+            if command is None:
+                if getattr(self, "_connected", None) is False:
+                    self._stop.wait(RETRY_SECONDS)
+                continue
+            self.handle(command)
+
+    # -- 명령 ---------------------------------------------------------------
+    def handle(self, command):
+        cmd_id = str(command.get("id") or "")
+        kind = command.get("type")
+        try:
+            if kind == "print":
+                result = self._do_print(command)
+            elif kind == "test-print":
+                result = self._do_test_print(command)
+            else:
+                raise ValueError(f"모르는 명령: {kind!r}")
+            ok, error = True, ""
+            self._say(f"지시 {kind} 완료 — {result}")
+        except Exception as e:
+            ok, result, error = False, "", f"{type(e).__name__}: {e}"[:500]
+            self._say(f"지시 {kind} 실패 — {error}", logging.WARNING)
+        self.handled += 1
+        self._report(cmd_id, ok, result, error)
+
+    def _report(self, cmd_id, ok, result, error):
+        for attempt in range(3):
+            try:
+                self.client.post_json(f"/agents/{self.host}/result",
+                                      {"id": cmd_id, "ok": ok, "result": result, "error": error}, timeout=10)
+                return
+            except Exception as e:
+                logger.warning("[중앙제어] 결과를 중앙에 알리지 못했습니다 (%d/3) — %s", attempt + 1, e)
+                time.sleep(1.0)
+
+    def _do_print(self, command):
+        print_no = int(command["print_no"])
+        printer = str(command["printer"])
+        title = str(command.get("title") or f"card-{print_no:04d}")
+        self._say(f"지시 — #{print_no:04d} 을(를) {printer} 로")
+        data = self.client.download(f"/jobs/{print_no}/image")
+        fd, path = tempfile.mkstemp(prefix=f"card_{print_no:04d}_", suffix=".png")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            return self.printers.print_file(path, printer, title, paper=str(command.get("paper") or ""),
+                                            offset=_offset_of(command))
+        finally:
+            _remove_quietly(path)   # 큐가 자기 사본을 쓰지 않으므로 성공 뒤에만 사라진다 — 실패해도 그냥 둔다
+
+    def _do_test_print(self, command):
+        printer = str(command["printer"])
+        path = self.printers.test_page(printer, str(command.get("alias") or ""))
+        try:
+            return self.printers.print_file(path, printer, "printer-test", paper=str(command.get("paper") or ""),
+                                            offset=_offset_of(command))
+        finally:
+            _remove_quietly(path)
+
+    # -- 사이트 → 중앙 전달 ---------------------------------------------------
+    def forward_print(self, data, filename, kind="", name="", ref="", source="", content_type="image/png"):
+        """키오스크 사이트가 보낸 카드를 중앙 큐로 넘긴다. 중앙의 작업(JSON) 을 돌려준다.
+
+        중앙에 닿지 않으면 CentralUnavailable (호출자는 이 PC 에서 바로 인쇄), 중앙이 거절하면 CentralRefused.
+        """
+        if not self.connected or not self.client:
+            raise CentralUnavailable("중앙에 연결돼 있지 않습니다")
+        fields = {
+            "kind": kind or "",
+            "name": name or "",
+            "ref": ref or "",
+            "source": source or f"kiosk-{self.host}",
+            "host": self.host,
+        }
+        try:
+            job = self.client.post_multipart("/print-image", fields, "file", filename, data, content_type, timeout=60)
+        except urllib.error.HTTPError as e:
+            detail = _http_detail(e)
+            if e.code == 401:
+                self._unauthorized.set()
+            if e.code in (400, 401, 403, 409, 413, 422):
+                raise CentralRefused(e.code, detail)
+            raise CentralUnavailable(detail)
+        except Exception as e:
+            raise CentralUnavailable(f"{type(e).__name__}: {e}")
+        self._say(f"카드를 중앙으로 — #{int(job.get('print_no') or 0):04d} ({job.get('kind') or '종류 미정'})")
+        return job
+
+    def job_status(self, print_no):
+        """중앙 작업의 상태 — 이 프로그램의 `/print-jobs` 모양으로. 중앙에 닿지 않으면 None."""
+        if not self.client:
+            return None
+        try:
+            job = self.client.get_json(f"/jobs/{int(print_no)}", timeout=10)
+        except Exception:
+            return None
+        if not isinstance(job, dict):
+            return None
+        return {
+            "id": f"central-{int(print_no)}",
+            "status": central_job_status(job.get("status")),
+            "file": job.get("fields", {}).get("artwork", "") if isinstance(job.get("fields"), dict) else "",
+            "printer": job.get("print_job") or job.get("printer") or "중앙",
+            "error": job.get("error"),
+            "print_no": int(print_no),
+            "central_status": job.get("status"),
+        }
+
+
+def _offset_of(command):
+    raw = command.get("offset")
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            return int(raw[0]), int(raw[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# ── 공유 인스턴스 (GUI 가 만들고 API 가 쓴다) ────────
+
+_link = None
+_link_lock = threading.Lock()
+
+
+def get_link():
+    return _link
+
+
+def set_link(link):
+    global _link
+    with _link_lock:
+        _link = link
+
+
+def kind_for_request(requested_printer, rows):
+    """사이트가 보낸 `printer` 값(별칭)을 중앙의 종류로 — 별칭을 중앙의 종류 이름과 같게 두면 맞는다.
+
+    별칭이 아니면(프린터 이름·빈 값) 빈 문자열: 중앙은 자기 기본 종류로 받는다.
+    """
+    from . import aliases
+
+    row = aliases.find_alias(requested_printer, rows)
+    return row["alias"] if row else ""
+
+
+__all__ = [
+    "CentralLink", "CentralClient", "CentralUnavailable", "CentralRefused", "LocalPrinters",
+    "get_link", "set_link", "kind_for_request", "central_job_status", "encode_multipart",
+    "parse_beacon", "new_pair_code", "host_name_of", "normalize_url", "STATUS_TEXT",
+    "KEY_ENABLED", "KEY_URL", "KEY_TOKEN", "KEY_API_KEY", "KEY_HOST",
+]

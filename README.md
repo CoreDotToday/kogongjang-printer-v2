@@ -53,6 +53,11 @@ python build_release.py
 - **`--zig`는 쓰지 않습니다.** zig 링커가 `.pdb`를 만들어 onefile 빌드가 FATAL로 실패합니다
   (공개 repo `docs/nuitka-customtkinter-guide.md`)
 - 새 패키지를 추가하면 보통 `build_release.py`의 `--include-package` 목록에도 넣어야 합니다
+- **저장소 경로에 한글이 있으면 빌드가 깨집니다** (`바탕 화면\…` 등). Nuitka 의 DLL 검사(Dependency Walker)가
+  8.3 짧은 이름을 latin1 로 읽다 `AssertionError … mfc140u.dll` 로 멈춥니다. 정션(junction)으로는 안 됩니다 —
+  파이썬이 가상환경의 실제 경로를 풀어 버립니다. 영문 폴더로 복사해서 빌드하세요 (`build_venv` 포함, `.git`·`dist`·`release` 제외):
+  `robocopy "<저장소>" C:\cdbuild-src /MIR /XD .git dist release __pycache__ /XF config.json` → `cd C:\cdbuild-src` → 위 명령 →
+  `C:\cdbuild-src\release\*.exe` 를 가져옵니다
 
 ---
 
@@ -66,7 +71,11 @@ app/
   diag.py              기동 진단 — startup.log 단계 기록, 로그 폴더 폴백, stderr Tee, onefile 스플래시 내리기
   config.py            config.json 싱글턴 (스레드 안전, 원자적 저장, 검증된 port 프로퍼티)
   jobs.py              PrintJobQueue — 단일 워커 스레드 순차 인쇄, 상태 추적, 임시 파일 정리, 대기열 상한, drain
-  printing.py          [win32] 프린터 열거·상태 비트 해석·여백 없는 인쇄 (DC 음수 오프셋)
+  printing.py          [win32] 프린터 열거·연결 여부·여백 없는 인쇄 (DC 음수 오프셋)
+  aliases.py           프린터 줄(별칭·프린터·속성) 정리·요청 해석·검증 — 순수 로직
+  devmode.py           [win32] 프린터 드라이버 인쇄 설정(DEVMODE) 꺼내기·검증·적용·용지 조회 (ctypes). 헤더 해석은 순수 로직
+  touch.py             터치 화면 보조 — 입력 칸 터치 시 Windows 터치 키보드 표시(ITipInvocation), 길게 누르기(오른쪽 클릭) 편집 메뉴
+  usbport.py           USB 프린터 포트의 실제 연결 여부 (cfgmgr32 PnP 조회 — 스풀러는 뽑힌 프린터도 '정상'으로 보고함)
   autostart.py         [win32] HKCU Run 레지스트리 등록/해제, exe 경로 변경 시 자동 갱신
   kiosk.py             Chrome 키오스크 실행/종료 (전용 프로필 디렉토리, PowerShell로 잔여 프로세스 정리)
   template.py          템플릿 JSON 로드·검증·저장·자산 탐색 (PIL 비의존 — WSL 테스트 가능)
@@ -75,6 +84,7 @@ app/
   server.py            uvicorn 백그라운드 래퍼 (started 감지, join 기반 stop, /health 로그 필터, server.log)
   gui.py               customtkinter 런처 — [기본]/[템플릿] 탭, 프린터 상태 백그라운드 조회, 템플릿 레이아웃 편집기
   netutil.py           내부 IP 조회 (UDP 라우팅 → 호스트명 폴백)
+  central.py           중앙제어 — 중앙 프린터앱의 인쇄 대행 (연결 번호 페어링, UDP 자동 찾기, 신호·명령 긴 폴링, 사이트 카드 전달). stdlib, win32 는 LocalPrinters 안에서만
   changelog.py         릴리스 노트 데이터 (GUI 릴리스 노트 창이 읽음)
 assets/                번들 자산 — templates/*.json, backgrounds/*.png, fonts/*.ttf (exe에 포함)
 tests/                 unittest (순수 로직만)
@@ -117,7 +127,28 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
                                                    └─ 성공/실패와 무관하게 임시 파일 삭제
 ```
 
-- 프린터 우선순위: 요청 `printer` > GUI 선택 > Windows 기본
+- 프린터 우선순위: 요청 `printer` > GUI 첫 줄(기본 프린터) > Windows 기본
+- **프린터 줄** (GUI 프린터 설정, `printer_rows`): 줄마다 연결 상태 표시등·별칭·프린터·속성을 가진다.
+  첫 줄이 기본 프린터(끝에 `+`), `+`로 추가한 줄은 끝에 `−` (최대 6줄, 줄 수만큼 창 높이가 늘어남).
+  제목 옆 `새로고침`은 모든 줄의 프린터 목록·연결 상태·용지 표시를 갱신한다
+- 요청 `printer`에는 실제 프린터 이름 대신 **별칭**을 보낼 수 있다 — 한 PC에 종류가 다른 프린터가 여러 대일 때
+  사이트는 `printer=라벨용`만 보내고 실제 프린터는 PC마다 줄에서 연결한다.
+  별칭은 비워도 된다 — 그 줄은 Windows 프린터 이름으로 불린다 (같은 기종 여러 대는 Windows가 `… (복사 1)`처럼
+  이름을 나눠 주므로 별칭 없이도 구분된다). 줄 이름(별칭 또는 프린터 이름)만 서로 다르면 되므로,
+  같은 프린터를 두 줄 이상 쓸 때만 별칭이 필요하다
+- **속성** 버튼으로 줄마다 **드라이버 인쇄 설정**(용지 크기·종류·방향·품질·여백 없음 등)을 지정한다 —
+  드라이버 설정 창에서 고른 결과(DEVMODE)를 통째로 저장했다가 인쇄할 때마다 함께 넘긴다.
+  Windows의 '인쇄 기본 설정'은 바꾸지 않으므로 다른 프로그램의 인쇄에는 영향이 없다.
+  같은 프린터로 줄을 여러 개 만들어 용지를 다르게 쓸 수 있다. 별칭으로 온 요청은 그 줄의 속성을,
+  프린터 이름으로 온 요청은 그 프린터의 별칭 없는 줄(없으면 맨 위 줄)의 속성을, 프린터 미지정 요청은 첫 줄의 속성을 쓴다.
+  속성이 없는 줄은 Windows 기본 설정.
+  저장된 속성이 지금 드라이버와 맞지 않으면(드라이버 교체, 다른 PC에서 복사한 config.json) 경고를 남기고
+  Windows 기본 설정으로 인쇄한다. 프린터에 등록하는 설정(용지 정의 등록, 장치 옵션)은 여전히 Windows의 프린터 속성에서 해야 한다
+- 줄 맨 앞 표시등이 그 프린터의 **연결 여부**를 보여 준다 (초록 연결됨 / 빨강 미연결, 마우스를 올리면 글자로도 표시).
+  프린터 선택 목록에도 프린터마다 `이름 · 연결됨/미연결`이 붙는다. 프린터 목록 조회(30초 주기·새로고침) 때 함께 갱신되고,
+  바뀌면 서버 로그에 `프린터 연결 상태 변경: …`을 남긴다.
+  연결 여부만 본다 — 용지 없음·잉크 부족 같은 세부 상태는 드라이버가 Windows에 올려줄 때만 알 수 있어 믿을 수 없다
+  (USB 프린터는 `usbport`의 PnP 조회로 판단, 가상·네트워크 프린터는 판단할 수 없어 연결된 것으로 표시)
 - 사전 검증(프린터 존재, 이미지 유효성, 크기)에 실패하면 큐에 넣기 전 4xx
 - 여백 없는 인쇄: 물리 여백만큼 음수 오프셋으로 그려 용지 전체에 **늘려서** 출력. 종횡비 보정은 의도적으로 하지 않음 (설계 합의)
 
@@ -131,9 +162,43 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   저장 시 `template.save_template`로 `data/templates/<id>.json`에 원자적 기록 → API에 즉시 반영
 - 스키마 상세: 공개 repo `docs/superpowers/specs/2026-07-19-template-printing-design.md`
 
+### 중앙제어 (`app/central.py`, v2.10.0)
+
+행사장에 키오스크 PC 가 여러 대이고 프린터가 그 PC 들에 흩어져 있을 때, **중앙 PC 한 곳(card_print 중앙 프린터앱)에서
+모든 프린터를 보고 카드를 배분**하는 구성. 켜면 이 프로그램이 그 중앙의 **인쇄 대행**이 된다 — 키오스크 PC 에 따로
+켤 것이 없다.
+
+```
+키오스크 사이트 ── POST /print-image ──▶ 이 프로그램 ── 중앙 큐로 전달 (kind·name·ref·host) ──▶ 중앙 PC (큐·대시보드)
+                                            ▲                                                   │
+                                            │  GET /agents/{host}/poll  (긴 폴링)                │ "이 번호를 이 프린터로"
+                                            └── GET /jobs/{no}/image → jobs.submit → 윈도우 프린터 ◀┘
+                                            └── POST /agents/heartbeat (3초: 프린터·상태·대기열·용지)
+```
+
+- 연결은 **모두 이 PC → 중앙**. 키오스크 PC 의 방화벽을 열 일도, 중앙에 이 PC 의 주소를 적을 일도 없다
+- **연결 번호**: 토큰이 없으면 4자리 번호가 화면(중앙제어 탭·상태 줄)에 뜨고 중앙에 알려진다. 운영자가 중앙 대시보드의
+  '키오스크 PC' 에서 이 PC 를 고르고 번호를 치면 이 PC 만의 토큰이 `config.json` `central_token` 에 저장된다.
+  중앙이 연결을 해제하면(401) 토큰을 버리고 다시 번호를 띄운다. `central_api_key` 를 적으면 번호 없이 키로 붙는다
+- **중앙 자동 찾기**: `central_url` 이 비어 있으면 중앙의 UDP 방송(38000)을 15초 듣는다. 찾은 주소는 화면에 보이기만 하고
+  저장은 운영자가 한다 (주소가 바뀌는 행사장에서 매번 찾게)
+- **전달**: 중앙에 연결된 동안 `/print-image` 는 이 PC 에서 뽑지 않고 중앙 큐로 넘긴다 (`central: true`, `print_no`).
+  `kind` 가 없으면 요청의 `printer` 값이 **별칭**일 때 그 별칭을 종류로 보낸다 — 별칭을 중앙의 종류 이름(포토카드·스티커·A4)과
+  같게 두면 된다. 중앙에 닿지 않으면 로그를 남기고 **이 PC 에서 바로 인쇄**한다 (손님 앞에서 멈추지 않게).
+  중앙이 거절하면(모르는 종류 등 4xx) 그대로 오류 — 설정 문제는 숨기지 않는다
+- **지시 처리**: `print` 는 중앙에서 그림을 받아 이 프로그램의 큐(`jobs`)로 뽑는다 — 중앙이 지정한 용지(`devmode.with_paper`)와
+  위치 보정(`offset`)은 그 인쇄에만. 윈도우 대기열의 문서명은 중앙이 준 `card-0007` 그대로여야 중앙이 "나왔다"를 판단한다.
+  `test-print` 는 프린터 이름을 찍은 식별용 한 장
+- 로그(`[중앙제어]`): 켜짐 · 중앙을 찾는 중/찾았습니다 · 연결 번호 · 연결 번호로 등록됨 · 연결됨 · 연결 끊김 · 지시 … 완료/실패 ·
+  카드를 중앙으로 · 연결이 해제되었습니다 · 꺼짐. 서버를 켜기 전에도 보인다 (`server.attach_app_logging`)
+- 끄면(체크 해제·종료) 중앙 대시보드에서 이 PC 가 몇 초 뒤 '끊김'이 되고 카드는 다른 PC 의 프린터로 간다
+
 ### 키오스크
 
 - Chrome을 `--kiosk` + 전용 `--user-data-dir=%LOCALAPPDATA%\CoreDotKiosk\ChromeData`로 실행
+- GUI "시작 옵션" 칸(`kiosk_args`)에 적은 Chrome 옵션을 덧붙임 — 다음에 키오스크를 열 때 적용.
+  기본 1칸, `+`로 최대 5칸까지 추가·`−`로 제거 (칸 수만큼 창 높이가 늘어남, 화면에 안 들어가면 추가를 막음). 칸마다 저장된 옵션 선택·저장·삭제.
+  프로필 경로·확대율처럼 앱이 관리하는 옵션은 덮어쓸 수 없음 (종료 시 프로필 경로로 창을 찾기 때문)
 - Chrome은 같은 프로필로 두 번째 실행되면 기존 인스턴스에 넘기고 즉시 종료하므로, 실행 전 기존 인스턴스를
   먼저 닫고, 종료 시에는 핸들과 무관하게 PowerShell(`Get-CimInstance Win32_Process`)로 프로필 경로를 가진
   chrome.exe를 모두 정리
@@ -147,9 +212,9 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
 | GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.8.0"}` | |
-| GET | `/printers` | `{"printers":[{name,is_default}],"default","count"}` | |
-| POST | `/print-image` | multipart `file`(필수) `printer`(선택) → `{status:"queued",file,printer,job_id}` | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 |
-| GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}` | 404 |
+| GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
+| POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref`(선택, 중앙제어용) → `{status:"queued",file,printer,job_id}`; 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true` | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
+| GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}`. `central-<번호>` 는 중앙 작업(`print_no`, `central_status` 추가) | 404 · 502 (중앙에 닿지 않음) |
 | GET | `/templates` | `{"templates":[{id,name,size,dpi,orientation,params:[{param,type,required}]}],"count"}` | |
 | POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·URL·data URI ≤20MB) | 400/404/413/503 |
 | GET | `/preview-template` | 쿼리 `template`, `dpi`(72~300, 기본 150), 파라미터 → PNG | 400/404 |
@@ -165,13 +230,21 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | 키 | 타입 | 기본 | 설명 |
 |---|---|---|---|
 | `port` | int | 8000 | 1024~65535 밖이면 기본값으로 대체 |
-| `printer` | str | - | GUI에서 선택한 프린터 (API 기본값) |
+| `printer` | str | - | 기본 프린터 — GUI 프린터 설정의 첫 줄 (API 기본값) |
+| `printer_rows` | list | [] | 프린터 줄 `[{alias, printer, devmode(base64), paper}]`. 첫 항목이 기본 프린터(`printer`와 같아야 하며, 어긋나면 `printer`를 따르고 그 줄의 속성은 버림). 요청마다 읽음. `devmode`는 이 PC의 드라이버에 묶여 있어 다른 PC로 옮기면 무시됨 (줄당 수십 KB) |
 | `auto_start` | bool | false | Windows 로그인 시 자동 실행 + 서버 자동 시작 |
 | `allow_external` | bool | true | 0.0.0.0 바인드 (끄면 127.0.0.1) |
 | `allow_remote_control` | bool | false | 다른 기기의 `/shutdown`·`/close-kiosk` 허용. 요청마다 읽음 |
 | `kiosk_url`, `saved_urls` | str, list | - | 키오스크 URL과 저장 목록 |
 | `kiosk_auto_open` | bool | false | 서버 시작 시 Chrome 자동 열기 |
 | `kiosk_zoom` | int | 100 | 50~300, `--force-device-scale-factor` |
+| `kiosk_args` | list[str] | [] | Chrome 추가 시작 옵션 — GUI 입력 칸마다 하나 (한 칸에 공백으로 여러 개 가능, 공백 포함 값은 큰따옴표). 고정 옵션 뒤·URL 앞에 덧붙임. `--`로 시작하지 않는 값과 `--user-data-dir`·`--force-device-scale-factor`는 무시 |
+| `saved_kiosk_args` | list[str] | [] | GUI '저장된 옵션' 목록 (`saved_urls`와 같은 역할) |
+| `central_enabled` | bool | false | 중앙제어 — 켜면 시작과 함께 중앙에 붙는다 (서버 시작과 무관) |
+| `central_url` | str | "" | 중앙 프린터앱 주소 (`http://192.168.0.10:8000`). 비우면 UDP 방송으로 찾음 |
+| `central_token` | str | "" | 연결 번호로 받은 이 PC 의 토큰 — 프로그램이 저장·삭제한다 (다른 PC 로 복사하면 거절됨) |
+| `central_api_key` | str | "" | (선택) 중앙의 API 키 — 적으면 연결 번호 없이 키로 붙는다 |
+| `central_host` | str | 컴퓨터 이름 | 중앙에 보이는 이 PC 이름 (영문·숫자·-·_, 32자) |
 
 저장은 임시 파일 + `os.replace`로 원자적입니다 (키오스크 PC의 전원 차단 대비).
 
@@ -210,10 +283,15 @@ exe 옆 폴더에 쓸 수 없으면(Program Files·네트워크 드라이브) `%
 | 파일 | 대상 |
 |---|---|
 | `test_config.py` | 기본값·영속화·손상 파일·포트 검증·원자 저장 |
-| `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain |
+| `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain·작업별 드라이버 설정 전달 |
 | `test_template.py` | 스키마 검증·기본값·data/ 우선·경로 조작 방지·저장 라운드트립 |
-| `test_kiosk.py` | subprocess mock — 재실행 시 이전 핸들 종료, 죽은 핸들에도 프로필 정리 |
+| `test_kiosk.py` | subprocess mock — 재실행 시 이전 핸들 종료, 죽은 핸들에도 프로필 정리. Windows에서는 무효 표준 입력 핸들(콘솔 없는 exe)로 실제 PowerShell 정리 호출 |
+| `test_aliases.py` | 프린터 줄 정리(형식 오류 무시, 첫 줄 유지)·요청 해석(별칭은 그 줄, 프린터 이름은 별칭 없는 줄 우선, 대소문자 무시)·검증(별칭 선택, 줄 이름 중복·실제 이름과 충돌) |
+| `test_devmode.py` | 설정 덩어리 헤더 해석·일관성·드라이버 일치 검사·base64. Windows에서는 Microsoft Print to PDF로 꺼내기→방향 변경→적용 왕복 |
+| `test_touch.py` | 마우스 메시지가 터치에서 왔는지 판정(터치·펜·마우스 구분), 비Windows에서 무동작 |
+| `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류) |
 | `test_netutil.py` | 내부 IP 폴백 |
+| `test_central.py` | 중앙제어 — 가짜 중앙·가짜 프린터로 연결 번호 → 토큰 저장 → 신호, 저장된 토큰은 번호 생략, 해제(401)되면 다시 번호, 인쇄·시험 인쇄 지시와 결과 보고, 끊김 뒤 재연결, 사이트 카드 전달(연결 안 됨/거절 구분), 용지만 바꾼 DEVMODE |
 | `test_entry.py` | argv0 정규화, error.log 회전, 중복 실행 감지 |
 | `test_changelog.py` | 릴리스 노트 파서·형태 |
 
@@ -257,4 +335,8 @@ win32·PIL 경로(`printing`, `autostart`, `compose`, `api`, `gui`)는 자동 �
 | 실행 즉시 "이미 실행 중" | 같은 포트의 다른 인스턴스. 작업 관리자에서 `프린터서버.exe` 확인 |
 | 더블클릭해도 아무것도 안 뜸 | `startup.log`가 없으면 Python 시작 전 실패(백신·AppLocker·압축 해제). cmd에서 exe를 실행하면 부트스트랩 오류가 콘솔에 보임. `%LOCALAPPDATA%\CoreDotPrinter\<버전>` 폴더를 지우면 다시 풀어 씀 |
 | `/close-kiosk`가 `no_process`인데 창이 남음 | v2.8.0 이전 동작. PowerShell 정리로 해결됨 |
+| `키오스크 프로세스 정리 실패: [WinError 6] 핸들이 잘못되었습니다` | v2.9.0 버그. 콘솔 없는 exe에서 `subprocess.run`에 `stdin`을 생략해 무효 핸들을 복제하다 실패. 출력만 캡처하는 호출에는 `stdin=subprocess.DEVNULL`을 함께 지정할 것 |
+| 터치로 입력 칸을 눌러도 화면 키보드가 안 뜸 / 길게 눌러도 반응 없음 | v2.9.0 이전 동작. Tk는 터치를 마우스 클릭으로만 받아 Windows가 입력 칸으로 인식하지 못한다. `touch` 모듈이 터치일 때 직접 터치 키보드를 띄우고(입력 칸 밖을 터치하면 내림), 오른쪽 클릭에 편집 메뉴를 단다 |
+| 드롭다운을 다시 눌러도 계속 열림 | v2.9.0 이전 동작. Windows는 메뉴 바깥 클릭으로 메뉴를 닫은 뒤 그 클릭을 아래 위젯에 그대로 넘겨 다시 열렸다. 닫힌 직후의 열기 요청을 무시한다 (`make_dropdowns_toggle`) |
+| 뽑아 둔 USB 프린터가 '준비됨'으로 표시됨 | v2.9.0 이전 동작. 스풀러 상태를 믿지 않고 `usbport`의 PnP 조회로 연결 여부만 표시하도록 변경 (초록/빨강) |
 | 다른 기기에서 `/shutdown` 403 | 기본 동작. GUI "원격 제어 허용" 체크 |

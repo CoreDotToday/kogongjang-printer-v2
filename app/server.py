@@ -65,6 +65,33 @@ class QueueLogHandler(logging.Handler):
             pass
 
 
+def app_log_handlers(log_callback):
+    """GUI 로그 창 핸들러(있으면) + server.log 핸들러."""
+    handlers = []
+    if log_callback:
+        handler = QueueLogHandler(log_callback)
+        handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
+        handlers.append(handler)
+    file_handler = get_file_handler()
+    if file_handler:
+        handlers.append(file_handler)
+    return handlers
+
+
+def attach_app_logging(log_callback):
+    """`app.*` 로거를 GUI 로그 창·server.log 로 보낸다 — 서버를 켜기 전부터 (중앙제어는 서버 없이도 돈다).
+
+    propagate는 유지 — root(stderr → error.log) 경로 보존. 여러 번 불러도 핸들러는 한 벌이다.
+    """
+    handlers = app_log_handlers(log_callback)
+    if not handlers:
+        return
+    app_logger = logging.getLogger("app")
+    app_logger.handlers = list(handlers)
+    app_logger.setLevel(logging.INFO)
+    app_logger.propagate = True
+
+
 class UvicornServer:
     """백그라운드 스레드에서 실행되는 uvicorn 서버."""
     def __init__(self, host="0.0.0.0", port=DEFAULT_PORT, log_callback=None):
@@ -93,14 +120,7 @@ class UvicornServer:
         access_logger = logging.getLogger("uvicorn.access")
         if _health_filter not in access_logger.filters:
             access_logger.addFilter(_health_filter)
-        handlers = []
-        if self.log_callback:
-            handler = QueueLogHandler(self.log_callback)
-            handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
-            handlers.append(handler)
-        file_handler = get_file_handler()
-        if file_handler:
-            handlers.append(file_handler)
+        handlers = app_log_handlers(self.log_callback)
         if not handlers:
             return
         for name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
@@ -108,11 +128,7 @@ class UvicornServer:
             log.handlers = list(handlers)
             log.propagate = False
         # app 패키지 로거(jobs/printing의 인쇄 실패 경고 등)도 GUI 로그·server.log로 전달.
-        # propagate는 유지 — root(stderr → error.log) 경로 보존.
-        app_logger = logging.getLogger("app")
-        app_logger.handlers = list(handlers)
-        app_logger.setLevel(logging.INFO)
-        app_logger.propagate = True
+        attach_app_logging(self.log_callback)
 
     def _run(self):
         config = uvicorn.Config(

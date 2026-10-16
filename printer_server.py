@@ -91,6 +91,10 @@ if __name__ == "__main__":
     try:
         import logging
         logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+        # error.log 에는 WARNING 이상만 — app.* 로거가 INFO 로 전파(propagate)해도 여기서 걸러진다.
+        # 로거 레벨은 전파에 적용되지 않고 핸들러 레벨만 보므로, 중앙제어 INFO 가 error.log 를 채웠다
+        for handler in logging.getLogger().handlers:
+            handler.setLevel(logging.WARNING)
 
         from tkinter import messagebox
         from app import VERSION

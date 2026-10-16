@@ -24,6 +24,7 @@
 이 모듈은 stdlib 만 쓴다. 윈도우 프린터를 만지는 부분은 `LocalPrinters` 에 모여 있고 그 안에서만
 win32 를 늦게 import 하므로, 나머지(연결·페어링·명령 처리·전달)는 가짜 프린터로 어디서든 테스트된다.
 """
+import collections
 import io
 import json
 import logging
@@ -51,7 +52,16 @@ PAIR_RENEW_SECONDS = 240.0     # 중앙의 번호 수명(300초)보다 먼저 �
 DISCOVERY_PORT = 38000
 DISCOVERY_APP_ID = "card-print-central"
 DISCOVERY_WAIT_SECONDS = 15.0
-PRINT_WAIT_SECONDS = 180.0     # 이 PC 의 인쇄 큐가 윈도우에 넘길 때까지 기다리는 상한
+# 중앙의 지시를 이 PC 의 인쇄 큐에 넣은 뒤, 큐가 그 장을 **잡기**까지 기다리는 상한(초). 앞 작업(사이트가
+# 직접 보낸 카드·템플릿 인쇄)에 막혀 못 잡으면 큐에서 빼고 실패로 알린다 — 중앙은 다른 프린터로 보낸다.
+# 빼지 않고 실패만 알리면 나중에 큐가 그 장을 찍어 같은 카드가 두 장 나온다.
+QUEUE_WAIT_SECONDS = 25.0
+# 큐가 잡은 뒤 윈도우에 넘기기까지의 상한(초). 넘으면 실패로 돌리지 않고 넘긴 것으로 답한다 —
+# 이미 그리기 시작한 장이라 거둘 수 없고, 실패라고 하면 중앙이 다른 프린터로 다시 보내 두 장이 된다
+PRINT_WAIT_SECONDS = 300.0
+FINISHED_KEEP = 50             # 신호에 싣는 "끝낸 명령" 수
+RESULT_RETRY_SECONDS = 60.0    # 결과를 중앙에 알리는 것을 이만큼 계속 시도
+FIELD_MAX = 64                 # 중앙의 source/name/ref 길이 상한
 STATUS_TEXT = {
     "off": "꺼짐",
     "finding": "중앙을 찾는 중",
@@ -263,11 +273,13 @@ class LocalPrinters:
     submit / get_job 은 `app.api.jobs` 의 것을 받는다 (순환 import 를 피하려고 주입).
     """
 
-    def __init__(self, submit, get_job, config_get):
+    def __init__(self, submit, get_job, config_get, cancel=None):
         self.submit = submit
         self.get_job = get_job
         self.config_get = config_get
+        self.cancel = cancel or (lambda job_id: False)
         self._papers_cache = {}   # 프린터 → (시각, 용지 목록)
+        self._paper_cache = {}    # 프린터 → (시각, 지금 기본 용지) — 3초마다 드라이버를 깨우지 않게
 
     # -- 보고 --------------------------------------------------------------
     def report(self):
@@ -331,12 +343,16 @@ class LocalPrinters:
             return []
         return [{"doc": str(j.get("pDocument", "")), "status": int(j.get("Status", 0) or 0)} for j in jobs]
 
-    @staticmethod
-    def _current_paper(name, devmode):
+    def _current_paper(self, name, devmode):
+        """드라이버의 지금 기본 용지 (60초 캐시). paper_info 는 드라이버를 깨워 프린터마다 수백 ms —
+        3초마다 신호를 보내는데 꺼진 네트워크 프린터에서 수 초씩 멈추면 중앙이 이 PC 를 '끊김'으로 본다."""
+        hit = self._paper_cache.get(name)
+        if hit and time.monotonic() - hit[0] < 60:
+            return hit[1]
         info = devmode.paper_info(name)
-        if not info:
-            return {}
-        return {"name": info.get("name", ""), "width_mm": info["width_mm"], "height_mm": info["height_mm"]}
+        paper = {"name": info.get("name", ""), "width_mm": info["width_mm"], "height_mm": info["height_mm"]} if info else {}
+        self._paper_cache[name] = (time.monotonic(), paper)
+        return paper
 
     def papers(self, name):
         """드라이버가 아는 용지들 `[{name, id, width_mm, height_mm}]` (60초 캐시). 못 읽으면 빈 목록."""
@@ -372,10 +388,16 @@ class LocalPrinters:
     # -- 인쇄 --------------------------------------------------------------
     def devmode_for(self, printer, paper):
         """이 인쇄에 쓸 드라이버 설정. 프린터 줄에 속성이 있으면 그것, 없으면 윈도우 기본 설정.
-        중앙이 용지를 지정했으면 그 용지로 바꾼다 (이 인쇄에만)."""
+        중앙이 용지를 지정했으면 그 용지로 바꾼다 (이 인쇄에만).
+
+        같은 프린터로 줄을 여러 개 둔 경우(용지만 다르게) 중앙이 고른 용지와 같은 용지를 가진 줄의 속성을
+        쓴다 — 맨 위 줄만 보면 둘째 줄의 속성(품질·여백 등)은 중앙 지시 인쇄에서 영영 안 쓰였다.
+        """
         from . import aliases, devmode
 
-        row = aliases.first_row_for(printer, aliases.load_rows(self.config_get))
+        rows = [r for r in aliases.load_rows(self.config_get) if r["printer"] == printer]
+        row = next((r for r in rows if paper and r.get("devmode") and (r.get("paper") or {}).get("name") == paper),
+                   rows[0] if rows else None)
         blob = devmode.decode(row["devmode"]) if row and row.get("devmode") else None
         if not paper:
             return blob
@@ -383,25 +405,44 @@ class LocalPrinters:
         if match is None:
             raise ValueError(f"프린터 {printer!r} 드라이버에 {paper!r} 용지가 없습니다 — 중앙 대시보드에서 다시 고르세요")
         base = devmode.validated(printer, blob) if blob else None
+        if blob and base is None:
+            logger.warning("[중앙제어] %s 줄의 속성을 지금 드라이버에서 쓸 수 없어 기본 설정에 용지만 바꿉니다", printer)
         if base is None:
             base = devmode.default_devmode(printer)
         return devmode.with_paper(base, match["id"], paper)
 
-    def print_file(self, path, printer, title, paper="", offset=None, wait=PRINT_WAIT_SECONDS):
-        """이 PC 의 인쇄 큐로 넣고 윈도우에 넘어갈 때까지 기다린다. 결과 문자열은 중앙 장부의 모양."""
-        blob = self.devmode_for(printer, paper)
-        job_id = self.submit(path, printer, filename=title, devmode_blob=blob, offset=offset)
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
+    def print_file(self, path, printer, title, paper="", offset=None,
+                   queue_wait=QUEUE_WAIT_SECONDS, wait=PRINT_WAIT_SECONDS):
+        """이 PC 의 인쇄 큐로 넣고 윈도우에 넘어갈 때까지 기다린다. 결과 문자열은 중앙 장부의 모양.
+
+        파일은 큐에 들어가는 순간 큐의 것이다(인쇄 뒤 큐가 지운다). 큐에 넣기 전에 실패하면 여기서 지운다.
+        큐가 앞 작업에 막혀 queue_wait 안에 그 장을 잡지 못하면 큐에서 빼고 실패로 알린다 — 빼지 않고
+        실패만 알리면 중앙이 다른 프린터로 보낸 뒤 이 큐가 나중에 찍어 같은 카드가 두 장 나온다.
+        """
+        try:
+            blob = self.devmode_for(printer, paper)
+            job_id = self.submit(path, printer, filename=title, devmode_blob=blob, offset=offset)
+        except Exception:
+            _remove_quietly(path)
+            raise
+        ledger = f"gdi -> {printer}|doc={title}|printer={printer}"
+        started = time.monotonic()
+        while True:
             job = self.get_job(job_id)
             if job is None:
                 raise RuntimeError("인쇄 작업이 사라졌습니다")
             if job["status"] == "done":
-                return f"gdi -> {printer}|doc={title}|printer={printer}"
+                return ledger
             if job["status"] == "error":
                 raise RuntimeError(job.get("error") or "인쇄 실패")
+            waited = time.monotonic() - started
+            if job["status"] == "queued" and waited > queue_wait and self.cancel(job_id):
+                raise RuntimeError(f"{queue_wait:.0f}초 동안 이 PC 의 인쇄 큐가 앞 작업에 막혀 있어 뺐습니다 — 다른 프린터로")
+            if waited > wait:
+                # 이미 그리고 있는 장 — 거둘 수 없다. 넘긴 것으로 두고 중앙이 대기열 보고로 판단하게 한다
+                logger.warning("[중앙제어] %s 가 %.0f초째 인쇄 중 — 넘긴 것으로 답합니다", title, waited)
+                return ledger
             time.sleep(0.2)
-        raise RuntimeError(f"{wait:.0f}초 안에 윈도우로 넘기지 못했습니다 (앞 작업이 막혀 있습니다)")
 
     @staticmethod
     def test_page(printer, alias=""):
@@ -469,6 +510,14 @@ class CentralLink:
         self._unauthorized = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
+        # 켤 때마다 1씩 — 옛 스레드는 자기 세대가 아니면 스스로 끝난다. 예전엔 끈 뒤 20초 안에 다시 켜면
+        # 옛 스레드(긴 폴링 대기)가 살아 있어 start() 가 조용히 돌아가고 영영 안 켜졌다
+        self._gen = 0
+        self._connected = None
+        self._ip_cache = None
+        self._warned = set()       # 한 번만 말할 경고들 (같은 경고가 3초마다 쌓이지 않게)
+        # 끝낸 명령 id — 신호에 "이 보고를 만들기 전에 끝낸 것"으로 실어 중앙이 대기열 보고를 믿을지 가린다
+        self.finished = collections.deque(maxlen=FINISHED_KEEP)
         self.handled = 0           # 처리한 명령 수 (화면·시험용)
 
     # -- 상태 ---------------------------------------------------------------
@@ -490,31 +539,42 @@ class CentralLink:
             self.on_event("state", state)
 
     def _set_code(self, code):
-        self.code = code
-        self.on_event("code", code)
+        if code != self.code:
+            self.code = code
+            self.on_event("code", code)
+
+    def _warn_once(self, key, message):
+        if key not in self._warned:
+            self._warned.add(key)
+            self._say(message, logging.WARNING)
+
+    def _current(self, gen):
+        return gen == self._gen and not self._stop.is_set()
 
     def _say(self, message, level=logging.INFO):
         logger.log(level, "[중앙제어] %s", message)
 
     # -- 켜고 끄기 ------------------------------------------------------------
     def start(self):
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name="central-link")
-        self._thread.start()
+        """켠다. 끄는 중인 옛 스레드가 남아 있어도 새 세대로 바로 시작한다 (옛 것은 스스로 끝난다)."""
+        with self._lock:
+            if self._thread and self._thread.is_alive() and not self._stop.is_set():
+                return  # 이미 돌고 있다
+            self._gen += 1
+            gen = self._gen
+            self._stop.clear()
+            self._unauthorized.clear()
+            self._warned.clear()
+            self._thread = threading.Thread(target=self._run, args=(gen,), daemon=True, name=f"central-link-{gen}")
+            self._thread.start()
 
-    def stop(self, timeout=2.0):
-        was_connected = self.connected
-        self._stop.set()
+    def stop(self, timeout=1.0):
+        """끈다. 화면을 붙잡지 않는다 — "나 간다"는 링크 스레드가 끝나며 보낸다."""
+        with self._lock:
+            self._stop.set()
+            self._gen += 1   # 옛 세대 무효 — 늦게 끝나는 스레드가 상태를 덮지 않게
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout)
-        if was_connected and self.client:
-            # "나 간다" — 중앙이 12초 기다리지 않고 바로 '끊김'으로 바꾼다. 못 보내도 그만이다
-            try:
-                self.client.post_json(f"/agents/{self.host}/bye", {}, timeout=3)
-            except Exception:
-                pass
         self._set_code("")
         self._set_state("off")
 
@@ -526,47 +586,59 @@ class CentralLink:
         self._unauthorized.set()
 
     # -- 실행 ---------------------------------------------------------------
-    def _run(self):
+    def _run(self, gen=None):
+        gen = self._gen if gen is None else gen
         self._say(f"켜짐 — 이 PC: {self.host}")
         try:
-            while not self._stop.is_set():
-                url = self._find_url()
+            while self._current(gen):
+                url = self._find_url(gen)
                 if not url:
                     continue
                 self.client = self.client_factory(url, api_key=self.config.get(KEY_API_KEY, "") or "",
                                                   token=self.config.get(KEY_TOKEN, "") or "")
                 if not self.client.token and not self.client.api_key:
-                    if not self._pair():
+                    if not self._pair(gen):
                         continue
-                self._serve()
+                self._serve(gen)
         finally:
-            self._set_code("")
-            self._set_state("off")
+            if gen == self._gen:   # 새 세대가 이미 돌고 있으면 그쪽 상태를 덮지 않는다
+                self._set_code("")
+                self._set_state("off")
             self._say("꺼짐")
 
-    def _find_url(self):
+    def _find_url(self, gen=None):
         """config 의 주소, 없으면 방송을 듣는다. stop 이 서면 빈 문자열."""
+        gen = self._gen if gen is None else gen
         url = normalize_url(self.config.get(KEY_URL, ""))
         if url:
             return url
         self._set_state("finding")
-        self._say(f"중앙 주소가 비어 있어 같은 네트워크에서 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초)")
+        if "finding" not in self._warned:
+            self._warned.add("finding")
+            self._say(f"중앙 주소가 비어 있어 같은 네트워크에서 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초씩 계속)")
+        started = time.monotonic()
         found = listen_for_central(DISCOVERY_WAIT_SECONDS, self._stop)
         if found:
+            self._warned.discard("finding")
+            self._warned.discard("no-beacon")
             self._say(f"중앙을 찾았습니다 — {found}")
             self.on_event("url", found)
-        elif not self._stop.is_set():
-            self._say("중앙의 방송이 들리지 않습니다 — 중앙이 켜져 있는지 보거나 주소를 직접 적어 주세요", logging.WARNING)
-            self._stop.wait(RETRY_SECONDS)
+        elif self._current(gen):
+            self._warn_once("no-beacon", "중앙의 방송이 들리지 않습니다 — 중앙이 켜져 있는지 보거나 주소를 직접 적어 주세요 "
+                                         "(같은 PC 에 다른 인쇄 대행(kiosk.exe)이 돌고 있지 않은지도)")
+            # 포트를 못 열어 바로 돌아왔으면 오래 쉰다 — 3초마다 같은 실패를 되풀이하지 않게
+            quick = time.monotonic() - started < 1.0
+            self._stop.wait(DISCOVERY_WAIT_SECONDS if quick else RETRY_SECONDS)
         return found or ""
 
-    def _pair(self):
+    def _pair(self, gen=None):
         """연결 번호 절차 — 토큰을 받을 때까지. 받으면 저장하고 True, stop 이 서면 False."""
+        gen = self._gen if gen is None else gen
         self._set_state("pairing")
         code = new_pair_code()
         renewed_at = time.monotonic()
         reachable = None
-        while not self._stop.is_set():
+        while self._current(gen):
             if time.monotonic() - renewed_at > PAIR_RENEW_SECONDS:
                 code = new_pair_code()
                 renewed_at = time.monotonic()
@@ -600,31 +672,42 @@ class CentralLink:
         self._set_code("")
         return False
 
-    def _serve(self):
-        """신호와 명령 — 끊기면 계속 다시 시도, 401 이면 토큰을 버리고 돌아간다."""
+    def _serve(self, gen=None):
+        """신호와 명령 — 끊기면 계속 다시 시도, 401/403 이면 토큰을 버리고 돌아간다."""
+        gen = self._gen if gen is None else gen
         self._unauthorized.clear()
         self._set_state("disconnected")
         self._connected = None
-        threads = [
-            threading.Thread(target=self._heartbeat_loop, daemon=True, name="central-heartbeat"),
-            threading.Thread(target=self._command_loop, daemon=True, name="central-commands"),
-        ]
-        for t in threads:
-            t.start()
-        while not self._stop.is_set() and not self._unauthorized.is_set():
+        session = threading.Event()   # 이번 연결의 끝 — 명령 스레드는 긴 폴링이 돌아오는 대로 이걸 보고 끝난다
+        heartbeat = threading.Thread(target=self._heartbeat_loop, args=(gen, session), daemon=True,
+                                     name="central-heartbeat")
+        commands = threading.Thread(target=self._command_loop, args=(gen, session), daemon=True,
+                                    name="central-commands")
+        heartbeat.start()
+        commands.start()
+        while self._current(gen) and not self._unauthorized.is_set():
             time.sleep(0.2)
-        for t in threads:
-            t.join(timeout=POLL_TIMEOUT + 15)
-        if self._unauthorized.is_set() and not self._stop.is_set():
+        session.set()
+        # 신호 스레드만 기다린다(길어야 한 번의 요청). 명령 스레드의 긴 폴링(최대 35초)은 기다리지 않는다 —
+        # 예전엔 그걸 기다려서 끄고 다시 켜면 20초 넘게 안 켜졌다
+        heartbeat.join(timeout=12)
+        if self._stop.is_set() and self._connected and self.client:
+            # "나 간다" — 중앙이 TTL 을 기다리지 않고 바로 '끊김'으로. 신호 스레드가 끝난 뒤라 뒤늦은 신호가
+            # 다시 살려 놓을 일이 없다. 못 보내도 그만이다
+            try:
+                self.client.post_json(f"/agents/{self.host}/bye", {}, timeout=3)
+            except Exception:
+                pass
+        if self._unauthorized.is_set() and self._current(gen):
             self._say("연결이 해제되었습니다 — 토큰을 버리고 새 연결 번호를 냅니다", logging.WARNING)
             self.config.set(KEY_TOKEN, "")
             self.client.token = ""
             if self.client.api_key:
-                self._say("API 키가 중앙과 다릅니다 — 설정을 확인하세요", logging.WARNING)
-                self._stop.wait(RETRY_SECONDS)
+                self._warn_once("api-key", "API 키가 중앙과 다릅니다 — config.json 의 central_api_key 를 확인하세요")
+                self._stop.wait(30.0)   # 사람이 고칠 때까지 천천히
 
     def _note(self, ok, why=""):
-        if ok != getattr(self, "_connected", None):
+        if ok != self._connected:
             if ok:
                 self._say(f"연결됨 — {self.client.target} · 이 PC: {self.host}")
             else:
@@ -634,7 +717,7 @@ class CentralLink:
 
     def _local_ip(self):
         """중앙을 향해 나가는 쪽의 내 주소 (참고 표시용). 60초 캐시 — 이름 풀이가 느린 망에서 신호마다 기다리지 않게."""
-        cached = getattr(self, "_ip_cache", None)
+        cached = self._ip_cache
         if cached and cached[0] == self.client.target and time.monotonic() - cached[1] < 60:
             return cached[2]
         ip = ""
@@ -653,43 +736,57 @@ class CentralLink:
         return ip
 
     def heartbeat_once(self):
+        # 끝낸 명령을 **먼저** 적고 그다음 대기열을 읽는다 — 그래야 "after 에 있는 명령은 이 보고의
+        # 대기열보다 먼저 윈도우로 넘어갔다"가 참이 된다 (중앙은 이것으로 '나왔다'를 판단한다)
+        after = list(self.finished)
         try:
             printers = self.printers.report()
+            self._warned.discard("report")
         except Exception as e:
-            logger.warning("[중앙제어] 프린터 상태를 읽지 못했습니다: %s", e)
+            self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
             printers = []
-        payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers}
+        payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
+                   "after": after, "mode": "real"}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
             return True
         except urllib.error.HTTPError as e:
-            if e.code == 401:
+            if e.code in (401, 403):
+                # 401 = 연결 해제 / 403 = 이 토큰은 다른 PC 이름의 것(설정 파일을 복사해 온 경우) — 다시 번호를 낸다
                 self._unauthorized.set()
-            self._note(False, f"HTTP {e.code}" + (" — 연결이 해제되었거나 키가 다릅니다" if e.code == 401 else ""))
+            self._note(False, f"HTTP {e.code}" + (" — 연결이 해제되었거나 키·토큰이 이 PC 의 것이 아닙니다"
+                                                  if e.code in (401, 403) else ""))
         except Exception as e:
             self._note(False, f"{type(e).__name__}: {e}")
         return False
 
-    def _heartbeat_loop(self):
-        while not self._stop.is_set() and not self._unauthorized.is_set():
+    def _heartbeat_loop(self, gen=None, session=None):
+        gen = self._gen if gen is None else gen
+        session = session or threading.Event()
+        while self._current(gen) and not self._unauthorized.is_set() and not session.is_set():
             self.heartbeat_once()
             self._stop.wait(HEARTBEAT_SECONDS)
 
-    def _command_loop(self):
-        while not self._stop.is_set() and not self._unauthorized.is_set():
+    def _command_loop(self, gen=None, session=None):
+        gen = self._gen if gen is None else gen
+        session = session or threading.Event()
+        while self._current(gen) and not self._unauthorized.is_set() and not session.is_set():
+            failed = False
             try:
                 command = self.client.get_json(f"/agents/{self.host}/poll", timeout=POLL_TIMEOUT + 10)
             except urllib.error.HTTPError as e:
-                if e.code == 401:
+                if e.code in (401, 403):
                     self._unauthorized.set()
-                command = None
+                command, failed = None, True
             except Exception:
-                command = None
+                command, failed = None, True
             if command is None:
-                if getattr(self, "_connected", None) is False:
+                # 실패했으면 쉬었다가 — 바로 다시 두드리면 연결 거부·403 에서 중앙을 태운다
+                if failed or self._connected is False:
                     self._stop.wait(RETRY_SECONDS)
                 continue
+            # 이미 가져온 명령은 끄는 중이라도 처리한다 — 중앙은 가져간 장을 '넘긴 것'으로 보므로 버리면 사라진다
             self.handle(command)
 
     # -- 명령 ---------------------------------------------------------------
@@ -709,41 +806,50 @@ class CentralLink:
             ok, result, error = False, "", f"{type(e).__name__}: {e}"[:500]
             self._say(f"지시 {kind} 실패 — {error}", logging.WARNING)
         self.handled += 1
+        if cmd_id:
+            self.finished.append(cmd_id)   # 다음 신호부터 "이것은 끝냈다"가 실린다
         self._report(cmd_id, ok, result, error)
 
     def _report(self, cmd_id, ok, result, error):
-        for attempt in range(3):
+        """결과를 알린다 — 와이파이가 잠깐 끊겨도 RESULT_RETRY_SECONDS 동안 계속 (끄는 중이면 몇 번만).
+
+        못 알려도 두 장은 안 된다: 중앙은 가져간 명령의 결과가 없으면 '넘긴 것'으로 두고 다음 신호로 판단한다.
+        """
+        deadline = time.monotonic() + RESULT_RETRY_SECONDS
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 self.client.post_json(f"/agents/{self.host}/result",
                                       {"id": cmd_id, "ok": ok, "result": result, "error": error}, timeout=10)
                 return
             except Exception as e:
-                logger.warning("[중앙제어] 결과를 중앙에 알리지 못했습니다 (%d/3) — %s", attempt + 1, e)
-                time.sleep(1.0)
+                if attempt == 1:
+                    logger.warning("[중앙제어] 결과를 중앙에 알리지 못했습니다 — %s (계속 다시 시도)", e)
+                give_up = time.monotonic() >= deadline or (self._stop.is_set() and attempt >= 3)
+                if give_up:
+                    logger.warning("[중앙제어] 결과를 끝내 알리지 못했습니다 — 중앙은 다음 신호로 판단합니다")
+                    return
+                time.sleep(min(2.0 * attempt, 10.0))
 
     def _do_print(self, command):
         print_no = int(command["print_no"])
         printer = str(command["printer"])
         title = str(command.get("title") or f"card-{print_no:04d}")
         self._say(f"지시 — #{print_no:04d} 을(를) {printer} 로")
-        data = self.client.download(f"/jobs/{print_no}/image")
+        data = self.client.download(f"/jobs/{print_no}/image", timeout=60)  # 스티커는 20MB 가 넘는다
         fd, path = tempfile.mkstemp(prefix=f"card_{print_no:04d}_", suffix=".png")
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        try:
-            return self.printers.print_file(path, printer, title, paper=str(command.get("paper") or ""),
-                                            offset=_offset_of(command))
-        finally:
-            _remove_quietly(path)   # 큐가 자기 사본을 쓰지 않으므로 성공 뒤에만 사라진다 — 실패해도 그냥 둔다
+        # 파일은 print_file 이 큐에 넘기면 큐의 것(인쇄 뒤 큐가 지운다), 넘기기 전에 실패하면 print_file 이 지운다
+        return self.printers.print_file(path, printer, title, paper=str(command.get("paper") or ""),
+                                        offset=_offset_of(command))
 
     def _do_test_print(self, command):
         printer = str(command["printer"])
         path = self.printers.test_page(printer, str(command.get("alias") or ""))
-        try:
-            return self.printers.print_file(path, printer, "printer-test", paper=str(command.get("paper") or ""),
-                                            offset=_offset_of(command))
-        finally:
-            _remove_quietly(path)
+        return self.printers.print_file(path, printer, "printer-test", paper=str(command.get("paper") or ""),
+                                        offset=_offset_of(command))
 
     # -- 사이트 → 중앙 전달 ---------------------------------------------------
     def forward_print(self, data, filename, kind="", name="", ref="", source="", content_type="image/png"):
@@ -753,21 +859,25 @@ class CentralLink:
         """
         if not self.connected or not self.client:
             raise CentralUnavailable("중앙에 연결돼 있지 않습니다")
+        # 중앙은 source/name/ref 를 64자로 받는다 — 넘으면 422 로 카드가 통째로 거절됐다
         fields = {
-            "kind": kind or "",
-            "name": name or "",
-            "ref": ref or "",
-            "source": source or f"kiosk-{self.host}",
+            "kind": (kind or "")[:32],
+            "name": (name or "")[:FIELD_MAX],
+            "ref": (ref or "")[:FIELD_MAX],
+            "source": (source or f"kiosk-{self.host}")[:FIELD_MAX],
             "host": self.host,
         }
         try:
             job = self.client.post_multipart("/print-image", fields, "file", filename, data, content_type, timeout=60)
         except urllib.error.HTTPError as e:
             detail = _http_detail(e)
-            if e.code == 401:
+            if e.code in (401, 403):
                 self._unauthorized.set()
-            if e.code in (400, 401, 403, 409, 413, 422):
+                raise CentralUnavailable(f"연결이 해제되었습니다 ({detail})")   # 이 PC 에서 바로 찍는다
+            if e.code in (400, 409, 413):
+                # 설정 문제(모르는 종류 등) — 숨기지 않고 사이트에 그대로
                 raise CentralRefused(e.code, detail)
+            # 422(형식)·5xx — 중앙 쪽 사정이다. 손님 앞에서 멈추지 말고 이 PC 에서 찍는다
             raise CentralUnavailable(detail)
         except Exception as e:
             raise CentralUnavailable(f"{type(e).__name__}: {e}")
@@ -784,11 +894,13 @@ class CentralLink:
             return None
         if not isinstance(job, dict):
             return None
+        # print_job 은 "PC/프린터|card-0007" — 사이트가 보여 줄 수 있게 프린터 이름만
+        printer = (job.get("print_job") or "").partition("|")[0] or job.get("printer") or "중앙"
         return {
             "id": f"central-{int(print_no)}",
             "status": central_job_status(job.get("status")),
             "file": job.get("fields", {}).get("artwork", "") if isinstance(job.get("fields"), dict) else "",
-            "printer": job.get("print_job") or job.get("printer") or "중앙",
+            "printer": printer,
             "error": job.get("error"),
             "print_no": int(print_no),
             "central_status": job.get("status"),

@@ -162,7 +162,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   저장 시 `template.save_template`로 `data/templates/<id>.json`에 원자적 기록 → API에 즉시 반영
 - 스키마 상세: 공개 repo `docs/superpowers/specs/2026-07-19-template-printing-design.md`
 
-### 중앙제어 (`app/central.py`, v2.10.0)
+### 중앙제어 (`app/central.py`, v2.10)
 
 행사장에 키오스크 PC 가 여러 대이고 프린터가 그 PC 들에 흩어져 있을 때, **중앙 PC 한 곳(card_print 중앙 프린터앱)에서
 모든 프린터를 보고 카드를 배분**하는 구성. 켜면 이 프로그램이 그 중앙의 **인쇄 대행**이 된다 — 키오스크 PC 에 따로
@@ -191,7 +191,14 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   `test-print` 는 프린터 이름을 찍은 식별용 한 장
 - 로그(`[중앙제어]`): 켜짐 · 중앙을 찾는 중/찾았습니다 · 연결 번호 · 연결 번호로 등록됨 · 연결됨 · 연결 끊김 · 지시 … 완료/실패 ·
   카드를 중앙으로 · 연결이 해제되었습니다 · 꺼짐. 서버를 켜기 전에도 보인다 (`server.attach_app_logging`)
-- 끄면(체크 해제·종료) 중앙 대시보드에서 이 PC 가 몇 초 뒤 '끊김'이 되고 카드는 다른 PC 의 프린터로 간다
+- 끄면(체크 해제·종료) 링크 스레드가 "나 간다"(`/agents/{host}/bye`)를 보내 중앙 대시보드에서 바로 '끊김'이 되고
+  카드는 다른 PC 의 프린터로 간다. 끄고 바로 켜도 된다 — 켤 때마다 세대(`_gen`)를 올려 옛 스레드는 스스로 끝난다
+- **두 장 방지**: 중앙의 지시를 이 PC 의 큐(`jobs`)가 `QUEUE_WAIT_SECONDS`(25초) 안에 못 잡으면(앞 작업에 막힘)
+  `jobs.cancel()` 로 빼고 실패로 알린다 — 빼지 않으면 중앙이 다른 프린터로 보낸 뒤 이 큐가 나중에 찍는다.
+  이미 그리기 시작한 장은 거둘 수 없으니 실패라 하지 않는다. 신호에는 "이 보고를 만들기 **전에** 끝낸 명령"(`after`)을
+  실어 중앙이 그 보고의 대기열로만 '나왔다'를 판단하게 한다
+- **한 PC 에는 대행 하나**: 같은 PC 에 card_print 의 `kiosk.exe`(중계기+대행)를 같이 켜지 않는다 — 같은 PC 이름으로
+  신호가 번갈아 덮이고, 자동 찾기 포트(UDP 38000)도 하나만 받는다
 
 ### 키오스크
 
@@ -211,7 +218,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.8.0"}` | |
+| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.1"}` | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref`(선택, 중앙제어용) → `{status:"queued",file,printer,job_id}`; 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true` | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 | GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}`. `central-<번호>` 는 중앙 작업(`print_no`, `central_status` 추가) | 404 · 502 (중앙에 닿지 않음) |

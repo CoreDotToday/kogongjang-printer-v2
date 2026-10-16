@@ -227,8 +227,8 @@ class PrinterAPILauncher:
         # 중앙제어 — 설정이 켜져 있으면 바로 붙는다 (서버 시작과 무관)
         self.central_link = central.CentralLink(
             self.config,
-            central.LocalPrinters(jobs.submit, jobs.get_job, self.config.get),
-            on_event=lambda kind, value: self.root.after(0, lambda: self._apply_central_event(kind, value)),
+            central.LocalPrinters(jobs.submit, jobs.get_job, self.config.get, cancel=jobs.cancel),
+            on_event=self._post_central_event,
         )
         central.set_link(self.central_link)
         self.central_host_var.set(self.central_link.host)
@@ -681,6 +681,15 @@ class PrinterAPILauncher:
         self.central_link.forget_token()
         self._append_log("중앙 연결을 지웠습니다 — 켜져 있으면 곧 새 연결 번호가 뜹니다.\n")
 
+    def _post_central_event(self, kind, value):
+        """링크 스레드 → GUI 스레드. 창이 닫힌 뒤 늦게 끝난 스레드가 부르면 조용히 버린다."""
+        if getattr(self, "_closing", False):
+            return
+        try:
+            self.root.after(0, lambda: self._apply_central_event(kind, value))
+        except (RuntimeError, tk.TclError):
+            pass
+
     def _apply_central_event(self, kind, value):
         """CentralLink 의 상태 변화를 화면에 (GUI 스레드에서)."""
         if kind == "state":
@@ -1031,7 +1040,8 @@ class PrinterAPILauncher:
             "서버 시작 실패",
             f"포트 {port}에서 서버를 시작하지 못했습니다.\n\n"
             f"다른 프로그램이 해당 포트를 사용 중일 수 있습니다.\n"
-            f"포트를 변경한 후 다시 시도해주세요."
+            f"같은 PC 에 중앙 프로그램(central.exe)이나 키오스크 중계기(kiosk.exe)가 돌면 그쪽이 8000 을 씁니다 —\n"
+            f"이 프로그램의 포트를 8001 로 바꾸세요. (중앙제어는 서버를 켜지 않아도 돕니다)"
         )
 
     def stop_server(self):
@@ -2246,7 +2256,9 @@ class PrinterAPILauncher:
                 return
             self.stop_server()
         if self.central_link:
-            self.central_link.stop(timeout=1.0)   # 중앙 대시보드에서 이 PC 가 '끊김'으로 바뀐다
+            # 링크 스레드가 "나 간다"를 보낼 시간을 조금 준다 — 중앙 대시보드에서 이 PC 가 바로 '끊김'으로
+            self.central_link.stop(timeout=3.0)
+        self._closing = True
         cancelled = jobs.drain()   # 아직 시작 안 한 인쇄의 임시 파일 정리 (워커는 데몬이라 그냥 죽음)
         if cancelled:
             logger.warning("종료로 취소된 대기 인쇄 작업: %d건", cancelled)

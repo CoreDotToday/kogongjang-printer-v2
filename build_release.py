@@ -174,8 +174,14 @@ def build_exe():
         print(f"\n실행 파일 위치: {exe_path}")
         print(f"파일 크기: {size_mb:.2f} MB")
 
-        # Release 폴더 생성
+        # Release 폴더 생성 — 옛 파일은 지운다. 시험 삼아 띄운 exe 가 옆에 config.json(중앙제어 토큰 포함)·
+        # 로그를 남기므로, 그대로 두면 release 폴더째 다른 PC 로 옮길 때 이 PC 의 토큰이 따라간다
         release_dir = os.path.join(script_dir, "release")
+        if os.path.isdir(release_dir):
+            for name in os.listdir(release_dir):
+                target = os.path.join(release_dir, name)
+                if os.path.isfile(target):
+                    os.remove(target)
         os.makedirs(release_dir, exist_ok=True)
 
         release_exe = os.path.join(release_dir, "프린터서버.exe")
@@ -199,16 +205,18 @@ def build_exe():
             f.write("- 단일 exe 파일로 실행\n")
             f.write("- 어떤 Windows PC에서든 실행 가능\n\n")
             f.write("실행 방법:\n")
-            f.write("1. '프린터서버.exe'를 더블클릭하여 실행\n")
+            f.write("1. '프린터서버.exe'를 더블클릭하여 실행 (설정·로그는 exe 옆에 생깁니다)\n")
             f.write("2. GUI에서 프린터 선택\n")
-            f.write("3. '시작' 버튼 클릭\n\n")
-            f.write("서버 정보:\n")
-            f.write("- 포트: 8000\n")
-            f.write("- 주소: http://localhost:8000\n\n")
-            f.write("API 엔드포인트:\n")
-            f.write("- GET  /printers     : 프린터 목록 조회\n")
-            f.write("- POST /print-image  : 이미지 인쇄 (printer 파라미터 선택)\n")
-            f.write("- GET  /health       : 서버 상태 확인\n")
+            f.write("3. '시작' 버튼 클릭 (기본 포트 8000)\n\n")
+            f.write("중앙제어 (여러 PC 의 프린터를 중앙 한 곳에서):\n")
+            f.write("- '중앙제어' 탭 -> '중앙제어 사용' 체크. 주소를 비우면 같은 네트워크의 중앙을 스스로 찾습니다\n")
+            f.write("- 화면에 뜬 4자리 번호를 중앙 대시보드의 '키오스크 PC' 에서 치면 연결됩니다 (한 번만)\n")
+            f.write("- 같은 PC 에 중앙(central.exe)이 있으면 이 프로그램의 포트를 8001 로\n\n")
+            f.write("API 엔드포인트 (자세한 것은 /docs):\n")
+            f.write("- GET  /printers        : 프린터 목록·용도별 줄\n")
+            f.write("- POST /print-image     : 이미지 인쇄 (printer=별칭, 중앙제어면 kind/name/ref 와 함께 중앙으로)\n")
+            f.write("- GET  /print-jobs/{id} : 인쇄 작업 상태 (central-<번호> 는 중앙의 작업)\n")
+            f.write("- GET  /health          : 서버 상태 확인\n")
         print("[OK] README.txt 생성됨")
 
         print("\n" + "=" * 60)

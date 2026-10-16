@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """중앙제어(app.central) — 가짜 중앙·가짜 프린터로 연결·페어링·명령·전달 흐름을 검증 (win32 불필요)."""
 import json
+import os
 import struct
 import threading
 import time
@@ -65,8 +66,12 @@ class FakeCentral(CentralClient):
         self.commands = []
         self.forwarded = []
         self.valid_tokens = {"tok-1"}
+        self.unprocessable = False   # True 면 /print-image 가 422
+        self.forbidden = False       # True 면 토큰이 다른 PC 이름의 것 (403)
 
     def _auth(self):
+        if self.token and self.forbidden:
+            raise http_error(403, "이 토큰은 다른 PC 의 것입니다")
         if self.token and self.token not in self.valid_tokens:
             raise http_error(401, "이 PC 의 연결이 해제되었습니다")
 
@@ -117,6 +122,8 @@ class FakeCentral(CentralClient):
         self.forwarded.append((fields, filename, data, content_type))
         if fields.get("kind") == "unknown":
             raise http_error(400, "kind 는 등록된 종류 중 하나여야 합니다")
+        if self.unprocessable:
+            raise http_error(422, "형식이 맞지 않습니다")
         return {"print_no": 42, "kind": fields.get("kind") or "photocard", "status": "queued"}
 
 
@@ -196,6 +203,7 @@ class CentralLinkTest(unittest.TestCase):
 
         def factory(target, api_key="", token=""):
             self.fake = FakeCentral(target, api_key, token)
+            self.fake.forbidden = getattr(self, "forbidden", False)
             return self.fake
 
         self.factory = factory
@@ -310,7 +318,76 @@ class CentralLinkTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         status = link.job_status(7)
         self.assertEqual((status["id"], status["status"], status["print_no"]), ("central-7", "done", 7))
+        self.assertEqual(status["printer"], "gdi -> P")   # print_job 의 '|' 앞만
         link.stop()
+
+    # ---- 2026-10-16 점검 --------------------------------------------------
+    def test_turning_it_off_and_on_quickly_works(self):
+        """끄고 바로 켜면 옛 스레드가 살아 있어 start() 가 조용히 돌아가고 영영 안 켜졌다."""
+        cfg, link = self.make(central_token="tok-1")
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.stop(timeout=0.01)          # 옛 스레드가 아직 끝나지 않은 채로
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected", timeout=5))
+        link.stop()
+        self.assertEqual(link.state, "off")
+
+    def test_heartbeat_carries_finished_commands_before_the_report(self):
+        """중앙은 '이 보고를 만들기 전에 끝낸 명령'이 실린 보고만 믿고 '나왔다'를 판단한다."""
+        cfg, link = self.make(central_token="tok-1")
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        self.fake.commands.append({"id": "abcdefgh", "type": "print", "print_no": 7, "printer": "가짜-1",
+                                   "title": "card-0007"})
+        self.assertTrue(wait_until(lambda: any("abcdefgh" in (h.get("after") or []) for h in self.fake.heartbeats)))
+        self.assertEqual(self.fake.heartbeats[-1]["mode"], "real")
+        link.stop()
+
+    def test_long_fields_are_trimmed_and_422_falls_back(self):
+        """중앙은 source/name/ref 를 64자로 받는다 — 넘으면 422 로 카드가 통째로 거절됐다."""
+        cfg, link = self.make(central_token="tok-1")
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.forward_print(b"png", "a.png", source="EPSON L8050 Series (복사 1)-" + "X" * 60, name="가" * 80)
+        fields = self.fake.forwarded[-1][0]
+        self.assertLessEqual(len(fields["source"]), 64)
+        self.assertLessEqual(len(fields["name"]), 64)
+        self.fake.unprocessable = True
+        with self.assertRaises(CentralUnavailable):   # 이 PC 에서 바로 찍는 쪽으로
+            link.forward_print(b"png", "a.png")
+        link.stop()
+
+    def test_a_token_from_another_pc_triggers_pairing(self):
+        """다른 PC 의 config.json 을 복사해 오면 토큰의 PC 이름이 달라 403 — 다시 번호를 낸다."""
+        cfg, link = self.make(central_token="tok-1")
+        self.forbidden = True
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "pairing" and link.code, timeout=5))
+        link.stop()
+
+
+class LocalQueueTest(unittest.TestCase):
+    """중앙의 지시를 이 PC 의 큐가 못 잡으면 빼고 실패로 — 빼지 않으면 나중에 찍혀 두 장이 된다."""
+
+    def test_a_stuck_queue_gives_the_card_back(self):
+        import tempfile
+
+        from app.jobs import PrintJobQueue
+
+        q = PrintJobQueue(print_func=lambda *a, **k: None)   # 워커를 켜지 않는다 = 큐가 막힌 상태
+        printers = central.LocalPrinters(q.submit, q.get_job, lambda k, d=None: d, cancel=q.cancel)
+        printers.devmode_for = lambda printer, paper: None
+        fd, path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        with self.assertRaises(RuntimeError):
+            printers.print_file(path, "P1", "card-0001", queue_wait=0.2)
+        # 큐에서 빠졌다 — 워커가 나중에 그 자리에 와도 찍지 않고 파일만 지운다
+        printed = []
+        q._print_func = lambda *a, **k: printed.append(a)
+        q._process(*q._queue.get_nowait())
+        self.assertEqual(printed, [])
+        self.assertFalse(os.path.exists(path))
 
 
 if __name__ == "__main__":

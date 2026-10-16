@@ -32,6 +32,7 @@ class PrintJobQueue:
         self._max_queued = max_queued
         self._queue = queue.Queue()
         self._jobs = OrderedDict()   # job_id -> dict
+        self._cancelled = set()      # 시작 전에 취소된 job_id — 완료 목록 정리로 기록이 지워져도 찍지 않게
         self._lock = threading.Lock()
         self._thread = None
 
@@ -72,6 +73,23 @@ class PrintJobQueue:
         with self._lock:
             job = self._jobs.get(job_id)
             return dict(job) if job else None
+
+    def cancel(self, job_id, reason=CANCELLED_MESSAGE):
+        """아직 시작하지 않은 작업을 취소한다. 취소했으면 True — 이미 인쇄를 시작했으면 False.
+
+        중앙제어: 이 PC 의 큐가 앞 작업에 막혀 중앙의 지시를 제때 못 잡으면 빼고 실패로 알린다.
+        빼지 않고 실패만 알리면 중앙이 다른 프린터로 보낸 뒤 이 큐가 나중에 그 장을 찍어 두 장이 된다.
+        파일은 워커가 그 자리에 왔을 때 지운다.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job["status"] != QUEUED:
+                return False
+            job["status"] = ERROR
+            job["error"] = reason
+            self._cancelled.add(job_id)
+            self._trim_locked()
+            return True
 
     def drain(self):
         """아직 시작하지 않은 작업을 모두 취소하고 임시 파일을 삭제 (앱 종료 시). 취소 건수 반환."""
@@ -114,7 +132,15 @@ class PrintJobQueue:
 
         선택 인자(드라이버 설정·위치 보정)는 있을 때만 넘긴다 — print_func 가 모르는 인자를 받지 않게.
         """
-        self._set_status(job_id, PRINTING)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            cancelled = job_id in self._cancelled
+            self._cancelled.discard(job_id)
+            if not cancelled and job is not None:
+                job["status"] = PRINTING
+        if cancelled:
+            self._remove_file(path)   # 기다리는 사이 취소됐다 — 찍지 않는다
+            return
         try:
             extra = {}
             if devmode_blob:

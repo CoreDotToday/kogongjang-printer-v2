@@ -30,8 +30,13 @@ _file_handler = None   # 지연 생성 — 실패하면 False로 표시해 재�
 
 
 def server_log_path():
-    """exe(또는 스크립트) 옆 server.log 경로."""
-    return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), SERVER_LOG_NAME)
+    """server.log 경로 — startup.log·error.log 와 같은 폴더 (exe 옆, 못 쓰면 %LOCALAPPDATA%\\CoreDotPrinter)."""
+    try:
+        from . import diag
+
+        return os.path.join(diag.log_dir(), SERVER_LOG_NAME)
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), SERVER_LOG_NAME)
 
 
 def get_file_handler():

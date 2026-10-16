@@ -412,3 +412,13 @@ class MarkConfiguredTest(unittest.TestCase):
     def test_same_printer_in_two_rows_uses_the_first_alias(self):
         out = central.mark_configured([{"name": "IDP"}], [{"alias": "", "printer": "IDP"}, {"alias": "포토카드", "printer": "IDP"}])
         self.assertEqual((out[0]["configured"], out[0]["alias"]), (True, "포토카드"))
+
+    def test_the_paper_set_on_the_row_is_reported_instead_of_the_driver_default(self):
+        four_by_six = {"name": "10 x 15 cm", "width_mm": 101.6, "height_mm": 152.4, "width_px": 1200}
+        entries = [{"name": "EPSON", "paper": {"name": "A4", "width_mm": 210.0, "height_mm": 297.0}},
+                   {"name": "IDP", "paper": {"name": "CR80", "width_mm": 54.0, "height_mm": 86.0}}]
+        rows = [{"alias": "", "printer": "EPSON", "devmode": "blob", "paper": four_by_six},
+                {"alias": "", "printer": "IDP", "devmode": None, "paper": None}]
+        out = central.mark_configured(entries, rows)
+        self.assertEqual(out[0]["paper"], {"name": "10 x 15 cm", "width_mm": 101.6, "height_mm": 152.4})
+        self.assertEqual(out[1]["paper"]["name"], "CR80")   # 줄에 용지를 안 정했으면 드라이버 기본값 그대로

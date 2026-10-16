@@ -272,11 +272,18 @@ def mark_configured(entries, rows):
 
     중앙은 이 표시로 그 PC 의 프린터 중 쓰는 것만 앞에 보이고(OneNote·PDF 같은 것은 접어 둔다),
     별칭이 종류 이름(포토카드 · 스티커 …)과 같으면 그 종류로 저절로 지정한다 — 중앙에서 다시 고르지 않게.
+
+    프린터 줄에 **용지를 정해 두었으면 그 용지**를 알린다 (윈도우 기본 용지가 아니라 이 프로그램이 실제로 찍는 용지).
+    중앙은 그 크기로 종류를 고른다 (10×15cm → 포토카드) — 키오스크 사이트가 용지 크기로 프린터를 찾는 것과 같은 기준.
     """
     for item in entries:
         mine = [r for r in rows if r.get("printer") == item.get("name")]
         item["configured"] = bool(mine)
         item["alias"] = next((r["alias"] for r in mine if r.get("alias")), "")
+        paper = next((r["paper"] for r in mine if r.get("devmode") and isinstance(r.get("paper"), dict)
+                      and r["paper"].get("width_mm") and r["paper"].get("height_mm")), None)
+        if paper:
+            item["paper"] = {"name": paper.get("name", ""), "width_mm": paper["width_mm"], "height_mm": paper["height_mm"]}
     return entries
 
 

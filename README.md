@@ -45,7 +45,7 @@ pytest·외부 패키지 없이 stdlib `unittest`만 씁니다. WSL에는 PIL·F
 python build_release.py
 ```
 
-- 결과: `dist/프린터서버.exe` → `release/프린터서버.exe`, `release/CoreDotPrinter-<major.minor>.exe` 복사
+- 결과: `dist/프린터서버.exe` → `release/프린터서버.exe`, `release/CoreDotPrinter-<버전>.exe` 복사 (예: `CoreDotPrinter-2.10.3.exe`)
 - Nuitka `--mode=onefile`, `--enable-plugin=tk-inter`, 번들 자산 `assets/` 포함. 첫 빌드는 수 분 소요
 - 콘솔 모드 `attach`: 더블클릭이면 콘솔 없음, cmd에서 실행하면 그 창에 출력이 붙음
 - 압축 해제 폴더 고정 `%LOCALAPPDATA%\CoreDotPrinter\<버전>`: 한 번만 풀고 재사용 (두 번째 실행부터 즉시 기동)
@@ -319,7 +319,7 @@ win32·PIL 경로(`printing`, `autostart`, `compose`, `api`, `gui`)는 자동 �
 3. Windows에서 스모크 테스트 → `python build_release.py`
 4. 이 저장소와 공개 repo를 모두 커밋·푸시
 5. 공개 repo에서 `scripts/publish_release.sh --dry-run` 확인 후 `scripts/publish_release.sh`
-   (태그는 두 자리 `major.minor`, 자산은 `CoreDotPrinter-<태그>.exe` — 한글 자산명은 GitHub이 `default.exe`로 바꿈)
+   (태그는 판 번호 그대로 `2.10.3` — 2.10.3 부터, 그 전은 두 자리 `2.10` 이었음. 자산은 `CoreDotPrinter-<태그>.exe` — 한글 자산명은 GitHub이 `default.exe`로 바꿈)
 
 ---
 

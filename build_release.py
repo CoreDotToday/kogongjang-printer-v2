@@ -190,7 +190,7 @@ def build_exe():
 
         # GitHub 릴리스 자산용 ASCII 파일명 사본
         # (한글 자산명은 GitHub이 'default.exe'로 바꿔버리므로 ASCII 이름이 필요)
-        release_tag = ".".join(VERSION.split(".")[:2])   # 2.4.0 → 태그 관례 '2.4'
+        release_tag = VERSION   # 태그·자산 이름은 판 번호 그대로 (2.10.3 부터 — 앞 두 자리면 2.10.x 를 이어 올릴 수 없다)
         asset_exe = os.path.join(release_dir, f"CoreDotPrinter-{release_tag}.exe")
         shutil.copy2(exe_path, asset_exe)
         print(f"[OK] 릴리스 자산 사본 생성됨: {asset_exe}")

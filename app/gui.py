@@ -1129,7 +1129,9 @@ class PrinterAPILauncher:
         self.kiosk_auto_open_var.set(self.config.get("kiosk_auto_open", False))
         self.kiosk_zoom_var.set(str(self.config.get("kiosk_zoom", 100)))
         saved_args = self.config.get("saved_kiosk_args", [])
-        self._saved_kiosk_args = [a for a in saved_args if isinstance(a, str)] if isinstance(saved_args, list) else []
+        # 기본 옵션(--disable-direct-composition 등)은 목록에 늘 따로 붙는다 — 설정에는 사용자가 저장한 것만
+        self._saved_kiosk_args = ([a for a in saved_args if isinstance(a, str) and not kiosk.is_builtin_saved_arg(a)]
+                                  if isinstance(saved_args, list) else [])
         active_args = self.config.get("kiosk_args", [])
         if isinstance(active_args, str):
             active_args = [active_args]
@@ -1566,7 +1568,7 @@ class PrinterAPILauncher:
 
     def _update_kiosk_arg_menus(self):
         """모든 칸의 '저장된 옵션' 메뉴 값 갱신"""
-        values = self._saved_kiosk_args or [KIOSK_ARGS_MENU_EMPTY]
+        values = kiosk.saved_args_menu(self._saved_kiosk_args) or [KIOSK_ARGS_MENU_EMPTY]
         for row in self._kiosk_arg_rows:
             row["menu"].configure(values=values)
 
@@ -1667,7 +1669,7 @@ class PrinterAPILauncher:
             )
             return
 
-        if text not in self._saved_kiosk_args:
+        if text not in self._saved_kiosk_args and not kiosk.is_builtin_saved_arg(text):
             self._saved_kiosk_args.append(text)
             self.config.set("saved_kiosk_args", self._saved_kiosk_args)
         self._persist_kiosk_args()
@@ -1685,7 +1687,10 @@ class PrinterAPILauncher:
         self._set_kiosk_arg_text(row, "")
         self._persist_kiosk_args()
         self._update_kiosk_arg_menus()
-        self._append_log(f"키오스크 시작 옵션 삭제됨: {text} (다음에 열 때 적용)\n")
+        if kiosk.is_builtin_saved_arg(text):
+            self._append_log(f"키오스크 시작 옵션 칸을 비웠습니다: {text} — 기본 옵션이라 저장된 옵션 목록에는 남습니다\n")
+        else:
+            self._append_log(f"키오스크 시작 옵션 삭제됨: {text} (다음에 열 때 적용)\n")
 
     def _save_port(self):
         """서버 포트 저장 — 다음 서버 시작 시 적용"""

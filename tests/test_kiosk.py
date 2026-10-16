@@ -85,6 +85,18 @@ class KioskHandleTest(unittest.TestCase):
 class ExtraArgsTest(unittest.TestCase):
     """키오스크 시작 옵션(사용자 입력) 분리·검증."""
 
+    def test_green_screen_option_is_always_in_the_saved_list(self):
+        # 처음 설치(저장한 것 없음)에도 목록 맨 앞에 있고, 사용자가 저장한 것과 겹치지 않는다
+        self.assertEqual(kiosk.saved_args_menu([]), ["--disable-direct-composition"])
+        self.assertEqual(kiosk.saved_args_menu(None), ["--disable-direct-composition"])
+        self.assertEqual(
+            kiosk.saved_args_menu(["--disable-pinch", "--disable-direct-composition"]),
+            ["--disable-direct-composition", "--disable-pinch"])
+        self.assertTrue(kiosk.is_builtin_saved_arg("--disable-direct-composition"))
+        self.assertFalse(kiosk.is_builtin_saved_arg("--disable-pinch"))
+        # 크롬에 그대로 넘어가는 옵션이어야 한다 (거절 목록에 걸리지 않음)
+        self.assertEqual(kiosk.rejected_extra_args(kiosk.parse_extra_args("--disable-direct-composition")), [])
+
     def test_split_on_whitespace(self):
         self.assertEqual(
             kiosk.parse_extra_args("  --disable-pinch\t--kiosk-printing  "),

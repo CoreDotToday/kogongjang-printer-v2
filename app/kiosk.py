@@ -17,6 +17,9 @@ PROFILE_DIR_NAME = "CoreDotKiosk"      # %LOCALAPPDATA%\CoreDotKiosk\ChromeData 
 PROCESS_WAIT_SEC = 3.0
 # 앱이 직접 관리하는 옵션 — 사용자 시작 옵션으로 덮어쓰면 창 종료(프로필 기준 정리)·확대율 설정이 깨진다
 RESERVED_SWITCHES = ("--user-data-dir", "--force-device-scale-factor")
+# '저장된 옵션' 목록에 처음부터 들어 있는 옵션 — 저장하지 않아도, 처음 설치해도 늘 보이고 지워지지 않는다.
+# --disable-direct-composition: 그래픽 드라이버에 따라 크롬 키오스크 화면이 초록색(그린스크린)으로 뜨는 PC 가 있다
+BUILTIN_SAVED_ARGS = ("--disable-direct-composition",)
 
 _kiosk_process = None
 
@@ -45,6 +48,19 @@ def parse_extra_args(text):
     if current:
         args.append("".join(current))
     return args
+
+
+def saved_args_menu(saved):
+    """'저장된 옵션' 목록 — 기본 옵션이 늘 맨 앞, 그 뒤에 사용자가 저장한 것 (중복 없이)."""
+    out = list(BUILTIN_SAVED_ARGS)
+    for text in saved or []:
+        if isinstance(text, str) and text.strip() and text not in out:
+            out.append(text)
+    return out
+
+
+def is_builtin_saved_arg(text):
+    return text in BUILTIN_SAVED_ARGS
 
 
 def rejected_extra_args(args):

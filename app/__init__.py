@@ -4,7 +4,7 @@
 VERSION = "2.10.2"
 APP_NAME = "코어닷투데이 프린터 API 서버"
 APP_COPYRIGHT = "© 2026 CoreDot Today"
-HELP_URL = "https://github.com/CoreDotToday/coredot-printer/blob/main/help.md"
+HELP_URL = "https://github.com/CoreDotToday/coredot-printer-v2/blob/main/help.md"
 
 DEFAULT_PORT = 8000
 PORT_MIN = 1024

@@ -5,12 +5,12 @@ customtkinter GUI 런처와 FastAPI 서버를 Nuitka로 단일 `프린터서버.
 
 - **플랫폼:** Windows 10/11 전용 (`win32print`, `winreg` 사용 — Linux/WSL에서는 실행 불가, 순수 로직 테스트만 가능)
 - **언어:** 한국어 (UI·문서·파일명·주석)
-- **배포:** [공개 저장소 Releases](https://github.com/CoreDotToday/coredot-printer/releases)에 `CoreDotPrinter-<태그>.exe` 하나만 올림 (대상 PC에 Python 불필요)
+- **배포:** [공개 저장소 Releases](https://github.com/CoreDotToday/coredot-printer-v2/releases)에 `CoreDotPrinter-<태그>.exe` 하나만 올림 (대상 PC에 Python 불필요)
 - **현재 버전:** `app/__init__.py`의 `VERSION` (릴리스 노트는 `app/changelog.py`)
 
 > 이 저장소는 비공개입니다. 사용자 문서(help.md·CHANGELOG.md), 설계/계획 문서(`docs/superpowers/`),
 > 스모크 테스트 체크리스트, 맥·리눅스용 모의 서버(`dev/printer_mock.py`)는
-> 공개 저장소 [coredot-printer](https://github.com/CoreDotToday/coredot-printer)에 있고,
+> 공개 저장소 [coredot-printer-v2](https://github.com/CoreDotToday/coredot-printer-v2)에 있고,
 > 이 저장소는 그 공개 저장소의 `src/` 폴더에 체크아웃되어 쓰입니다 (공개 repo는 `src/`를 gitignore).
 
 ---

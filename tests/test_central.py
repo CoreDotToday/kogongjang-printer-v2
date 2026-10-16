@@ -392,3 +392,23 @@ class LocalQueueTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarkConfiguredTest(unittest.TestCase):
+    """중앙이 '이 PC 에서 쓰는 프린터'와 그 별칭(=종류)을 알 수 있게 — 중앙에서 다시 고르지 않도록."""
+
+    def test_configured_rows_and_aliases_ride_on_the_report(self):
+        entries = [{"name": "IDP SMART-32"}, {"name": "EPSON L8050"}, {"name": "OneNote (Desktop)"}]
+        rows = [
+            {"alias": "", "printer": "IDP SMART-32"},
+            {"alias": "스티커", "printer": "EPSON L8050"},
+        ]
+        out = central.mark_configured(entries, rows)
+        self.assertEqual(
+            [(e["name"], e["configured"], e["alias"]) for e in out],
+            [("IDP SMART-32", True, ""), ("EPSON L8050", True, "스티커"), ("OneNote (Desktop)", False, "")],
+        )
+
+    def test_same_printer_in_two_rows_uses_the_first_alias(self):
+        out = central.mark_configured([{"name": "IDP"}], [{"alias": "", "printer": "IDP"}, {"alias": "포토카드", "printer": "IDP"}])
+        self.assertEqual((out[0]["configured"], out[0]["alias"]), (True, "포토카드"))

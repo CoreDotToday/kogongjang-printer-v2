@@ -267,6 +267,19 @@ _PRINTER_STATUS_FLAGS = (
 )
 
 
+def mark_configured(entries, rows):
+    """보고할 프린터마다 '이 PC 에서 쓰려고 설정해 둔 것인지'와 그 별칭을 붙인다.
+
+    중앙은 이 표시로 그 PC 의 프린터 중 쓰는 것만 앞에 보이고(OneNote·PDF 같은 것은 접어 둔다),
+    별칭이 종류 이름(포토카드 · 스티커 …)과 같으면 그 종류로 저절로 지정한다 — 중앙에서 다시 고르지 않게.
+    """
+    for item in entries:
+        mine = [r for r in rows if r.get("printer") == item.get("name")]
+        item["configured"] = bool(mine)
+        item["alias"] = next((r["alias"] for r in mine if r.get("alias")), "")
+    return entries
+
+
 class LocalPrinters:
     """윈도우 프린터 쪽 — 보고(목록·상태·대기열·용지)와 인쇄. 인쇄는 이 프로그램의 큐(`jobs`)를 탄다.
 
@@ -283,7 +296,7 @@ class LocalPrinters:
 
     # -- 보고 --------------------------------------------------------------
     def report(self):
-        from . import devmode, printing, usbport
+        from . import aliases, devmode, printing, usbport
 
         presence = usbport.usb_port_presence()
         out = []
@@ -296,7 +309,7 @@ class LocalPrinters:
                 "paper": self._current_paper(name, devmode),
                 "papers": self.papers(name),
             })
-        return out
+        return mark_configured(out, aliases.load_rows(self.config_get))
 
     def _status(self, name, presence):
         import win32print

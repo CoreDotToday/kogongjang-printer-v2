@@ -2,30 +2,238 @@
   "about": "키오스크 요청이 어느 종류(중앙) · 어느 프린터 줄(코어닷프린트)로 가나 — 두 프로그램이 같은 표를 돌린다. 용지 크기가 먼저, 겹치면 이름, 엇갈리면 이름 + 경고, 둘 다로 못 정하면 거절(expect null). 코어닷프린트는 kinds 를 프린터 줄(id=줄, label=별칭, aliases=다른 이름, paper_mm=속성의 용지)로 읽는다.",
   "default": "photocard",
   "kinds": [
-    {"id": "photocard", "label": "포토카드", "paper_mm": [101.6, 152.4], "image_px": [1200, 1800], "aliases": ["card"]},
-    {"id": "sticker", "label": "스티커", "paper_mm": [210.0, 297.0], "image_px": [2480, 3508], "aliases": []},
-    {"id": "a4", "label": "A4", "paper_mm": [210.0, 297.0], "image_px": [2480, 3508], "aliases": ["plan"]},
-    {"id": "namecard", "label": "명함", "paper_mm": [54.0, 85.6], "image_px": [], "aliases": ["bizcard"]}
+    {
+      "id": "photocard",
+      "label": "포토카드",
+      "paper_mm": [
+        101.6,
+        152.4
+      ],
+      "image_px": [
+        1200,
+        1800
+      ],
+      "aliases": [
+        "card"
+      ]
+    },
+    {
+      "id": "sticker",
+      "label": "스티커",
+      "paper_mm": [
+        210.0,
+        297.0
+      ],
+      "image_px": [
+        2480,
+        3508
+      ],
+      "aliases": []
+    },
+    {
+      "id": "a4",
+      "label": "A4",
+      "paper_mm": [
+        210.0,
+        297.0
+      ],
+      "image_px": [
+        2480,
+        3508
+      ],
+      "aliases": [
+        "plan"
+      ]
+    },
+    {
+      "id": "namecard",
+      "label": "명함",
+      "paper_mm": [
+        54.0,
+        85.6
+      ],
+      "image_px": [],
+      "aliases": [
+        "bizcard"
+      ]
+    }
   ],
   "cases": [
-    {"say": "포토 사이트의 포토카드", "kind": "card", "width_mm": "102", "height_mm": "152", "image_px": [1205, 1795], "expect": "photocard", "warn": false},
-    {"say": "포토 사이트의 사업계획서 — A4 가 둘이라 이름으로", "kind": "plan", "width_mm": "210", "height_mm": "297", "image_px": [2480, 3508], "expect": "a4", "warn": false},
-    {"say": "스티커 이름 + A4", "kind": "sticker", "width_mm": "210", "height_mm": "297", "expect": "sticker", "warn": false},
-    {"say": "이름 없이 A4 — 스티커 · A4 를 못 가름", "kind": "", "width_mm": "210", "height_mm": "297", "expect": null, "warn": false},
-    {"say": "이름 없이 10×15", "kind": "", "width_mm": "102", "height_mm": "152", "expect": "photocard", "warn": false},
-    {"say": "모르는 이름이어도 크기가 하나면", "kind": "postcard", "width_mm": "101.6", "height_mm": "152.4", "expect": "photocard", "warn": false},
-    {"say": "가로로 보낸 명함", "kind": "", "width_mm": "85.6", "height_mm": "54", "expect": "namecard", "warn": false},
-    {"say": "스티커라 했는데 크기는 10×15 — 이름을 따르고 경고", "kind": "sticker", "width_mm": "102", "height_mm": "152", "expect": "sticker", "warn": true},
-    {"say": "plan 인데 크기는 10×15 — 이름을 따르고 경고", "kind": "plan", "width_mm": "102", "height_mm": "152", "expect": "a4", "warn": true},
-    {"say": "card 인데 맞는 종류가 없는 크기 — 이름을 따르고 경고", "kind": "card", "width_mm": "300", "height_mm": "400", "expect": "photocard", "warn": true},
-    {"say": "크기 없이 이름만", "kind": "card", "expect": "photocard", "warn": false},
-    {"say": "크기 없이 이름만 — 그림 비율이 다르면 경고", "kind": "card", "image_px": [2480, 3508], "expect": "photocard", "warn": true},
-    {"say": "화면 이름 · 띄어쓰기 · 대소문자", "kind": "포토 카드", "expect": "photocard", "warn": false},
-    {"say": "모르는 이름, 크기 없음 — 그림 비율로", "kind": "xyz", "image_px": [1200, 1800], "expect": "photocard", "warn": false},
-    {"say": "모르는 이름, 크기 없음, A4 그림 — 못 정함", "kind": "xyz", "image_px": [2480, 3508], "expect": null, "warn": false},
-    {"say": "아무것도 없이 카드 크기 그림(kid_story)", "kind": "", "image_px": [1400, 2220], "expect": "namecard", "warn": false},
-    {"say": "옛 키오스크의 general", "kind": "general", "expect": "photocard", "warn": false},
-    {"say": "아무것도 없음 — 기본 종류", "kind": "", "expect": "photocard", "warn": false},
-    {"say": "숫자가 아닌 크기는 없는 것으로", "kind": "plan", "width_mm": "A4", "height_mm": "", "expect": "a4", "warn": false}
+    {
+      "say": "포토 사이트의 포토카드",
+      "kind": "card",
+      "width_mm": "102",
+      "height_mm": "152",
+      "image_px": [
+        1205,
+        1795
+      ],
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "포토 사이트의 사업계획서 — A4 가 둘이라 이름으로",
+      "kind": "plan",
+      "width_mm": "210",
+      "height_mm": "297",
+      "image_px": [
+        2480,
+        3508
+      ],
+      "expect": "a4",
+      "warn": false
+    },
+    {
+      "say": "스티커 이름 + A4",
+      "kind": "sticker",
+      "width_mm": "210",
+      "height_mm": "297",
+      "expect": "sticker",
+      "warn": false
+    },
+    {
+      "say": "이름 없이 A4 — 스티커 · A4 를 못 가름",
+      "kind": "",
+      "width_mm": "210",
+      "height_mm": "297",
+      "expect": null,
+      "warn": false
+    },
+    {
+      "say": "이름 없이 10×15",
+      "kind": "",
+      "width_mm": "102",
+      "height_mm": "152",
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "모르는 이름이어도 크기가 하나면",
+      "kind": "postcard",
+      "width_mm": "101.6",
+      "height_mm": "152.4",
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "가로로 보낸 명함",
+      "kind": "",
+      "width_mm": "85.6",
+      "height_mm": "54",
+      "expect": "namecard",
+      "warn": false
+    },
+    {
+      "say": "스티커라 했는데 크기는 10×15 — 이름을 따르고 경고",
+      "kind": "sticker",
+      "width_mm": "102",
+      "height_mm": "152",
+      "expect": "sticker",
+      "warn": true
+    },
+    {
+      "say": "plan 인데 크기는 10×15 — 이름을 따르고 경고",
+      "kind": "plan",
+      "width_mm": "102",
+      "height_mm": "152",
+      "expect": "a4",
+      "warn": true
+    },
+    {
+      "say": "card 인데 맞는 종류가 없는 크기 — 이름을 따르고 경고",
+      "kind": "card",
+      "width_mm": "300",
+      "height_mm": "400",
+      "expect": "photocard",
+      "warn": true
+    },
+    {
+      "say": "크기 없이 이름만",
+      "kind": "card",
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "크기 없이 이름만 — 그림 비율이 다르면 경고",
+      "kind": "card",
+      "image_px": [
+        2480,
+        3508
+      ],
+      "expect": "photocard",
+      "warn": true
+    },
+    {
+      "say": "화면 이름 · 띄어쓰기 · 대소문자",
+      "kind": "포토 카드",
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "모르는 이름, 크기 없음 — 그림 비율로",
+      "kind": "xyz",
+      "image_px": [
+        1200,
+        1800
+      ],
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "모르는 이름, 크기 없음, A4 그림 — 못 정함",
+      "kind": "xyz",
+      "image_px": [
+        2480,
+        3508
+      ],
+      "expect": null,
+      "warn": false
+    },
+    {
+      "say": "아무것도 없이 카드 크기 그림(kid_story)",
+      "kind": "",
+      "image_px": [
+        1400,
+        2220
+      ],
+      "expect": "namecard",
+      "warn": false
+    },
+    {
+      "say": "옛 키오스크의 general",
+      "kind": "general",
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "아무것도 없음 — 기본 종류",
+      "kind": "",
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "숫자가 아닌 크기는 없는 것으로",
+      "kind": "plan",
+      "width_mm": "A4",
+      "height_mm": "",
+      "expect": "a4",
+      "warn": false
+    },
+    {
+      "say": "사진 프린터의 엽서 용지(100×148)도 4×6 으로 (±5mm)",
+      "kind": "",
+      "width_mm": "100",
+      "height_mm": "148",
+      "expect": "photocard",
+      "warn": false
+    },
+    {
+      "say": "Letter(216×279)는 A4 가 아니다 — plan 이면 이름대로 A4 + 경고",
+      "kind": "plan",
+      "width_mm": "215.9",
+      "height_mm": "279.4",
+      "expect": "a4",
+      "warn": true
+    }
   ]
 }

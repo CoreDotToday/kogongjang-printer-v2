@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, devmode, diag, infopage, kiosk, touch
+from . import aliases, autostart, central, devmode, diag, infopage, kiosk, sitecheck, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
@@ -175,6 +175,10 @@ class PrinterAPILauncher:
         self.kiosk_auto_open_var = tk.BooleanVar(value=False)
         self.kiosk_zoom_var = tk.StringVar(value="100")
         self._saved_urls = []
+        # 사이트 인쇄 목록 (/print-manifest.json) — 프린터 줄과 견줘 프린터 설정 머리에 알린다
+        self._site_outputs = None          # 읽은(또는 저장해 둔) 출력물 목록, 모르면 None
+        self._site_source = ""             # 그 목록을 읽은 주소
+        self._site_warned = ()             # 마지막으로 로그에 남긴 안 맞는 것들 (같은 말을 되풀이하지 않게)
         self._kiosk_arg_rows = []          # 시작 옵션 입력 칸 [{frame, entry, menu}]
         self._saved_kiosk_args = []        # '저장된 옵션' 목록
         self._printer_rows = []            # 프린터 줄 [{frame, lamp, entry, combo, summary, devmode, paper, status, saved}]
@@ -533,6 +537,12 @@ class PrinterAPILauncher:
             height=24,
             corner_radius=6
         ).pack(side='left', padx=(10, 0))
+        # 키오스크 사이트가 뽑는 것과 프린터 줄이 맞는지 — 누르면 자세히 (사이트가 목록을 줄 때만 보인다)
+        self.site_check_button = ctk.CTkButton(
+            printer_header, text="", command=self._show_site_check,
+            font=ctk.CTkFont(family="맑은 고딕", size=11, weight="bold"),
+            fg_color="transparent", hover_color="gray25", text_color="gray", width=10, height=24, corner_radius=6)
+        self.site_check_button.pack(side='left', padx=(10, 0))
 
         # 프린터 줄 — 첫 줄이 기본 프린터(끝에 +), +로 추가한 줄은 끝에 −
         self.printer_rows_container = ctk.CTkFrame(printer_frame, fg_color="transparent")
@@ -545,7 +555,7 @@ class PrinterAPILauncher:
                  "별칭 뒤에 쉼표로 사이트가 보내는 이름을 더 적으면(예: 포토카드, card) 같은 크기 줄을 그 이름으로 가릅니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11),
             text_color="gray",
-            wraplength=620,
+            wraplength=580,
             justify='left'
         ).pack(padx=10, pady=(0, 4), anchor='w')
 
@@ -1154,6 +1164,100 @@ class PrinterAPILauncher:
         if rows[0]["printer"]:
             self.selected_printer.set(rows[0]["printer"])
 
+        # 사이트 인쇄 목록 — 저장해 둔 것으로 먼저 보이고, 조금 뒤 사이트에서 다시 읽는다
+        self._check_site(fetch=False)
+        self.root.after(2000, lambda: self._check_site(fetch=True))
+
+    # ── 사이트 인쇄 목록과 프린터 줄 견주기 ──────────────
+
+    def _site_url(self):
+        return self.kiosk_url_var.get().strip() or str(self.config.get("kiosk_url", "") or "").strip()
+
+    def _check_site(self, fetch=True):
+        """키오스크 URL 의 /print-manifest.json 을 읽어(fetch) 프린터 줄과 견준다. 못 읽으면 저장해 둔 것으로.
+
+        알리기만 한다 — 설정은 바꾸지 않는다. 읽기는 뒤에서(최대 5초), 화면은 기다리지 않는다.
+        """
+        url = self._site_url()
+        source = sitecheck.manifest_url(url) or ""
+        cached = (self.config.get("site_manifests", {}) or {}).get(source) if source else None
+        if source != self._site_source:
+            self._site_outputs, self._site_warned = None, ()
+        self._site_source = source
+        if cached and isinstance(cached.get("outputs"), list):
+            try:
+                self._site_outputs = sitecheck.parse({"outputs": cached["outputs"]})
+            except ValueError:
+                self._site_outputs = None
+        self._refresh_site_check()
+        if not fetch or not source:
+            return
+
+        def worker():
+            try:
+                outputs, error = sitecheck.fetch(url), ""
+            except Exception as e:   # 404 · 연결 안 됨 · 형식 틀림 — 이 사이트는 목록을 주지 않는다
+                outputs, error = None, f"{type(e).__name__}: {e}"
+            self.root.after(0, lambda: self._apply_site_outputs(source, outputs, error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_site_outputs(self, source, outputs, error):
+        if source != self._site_source:
+            return   # 그사이 URL 이 바뀌었다
+        if outputs is None:
+            if self._site_outputs is None:
+                logger.info("[사이트 확인] %s 를 읽지 못했습니다 — 이 사이트는 인쇄 목록을 주지 않거나 닿지 않습니다 (%s)",
+                            source, error)
+            self._refresh_site_check()
+            return
+        manifests = dict(self.config.get("site_manifests", {}) or {})
+        manifests[source] = {"outputs": outputs, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        self.config.set("site_manifests", manifests)
+        changed = self._site_outputs != outputs
+        self._site_outputs = outputs
+        if changed:
+            self._append_log("[사이트 확인] 사이트가 뽑는 것: " + ", ".join(
+                f"{o['label']} {o['width_mm']:g}×{o['height_mm']:g}mm" for o in outputs) + "\n")
+        self._refresh_site_check()
+
+    def _site_findings(self):
+        if not self._site_outputs:
+            return []
+        return sitecheck.compare(self._site_outputs, aliases.load_rows(self.config.get))
+
+    def _refresh_site_check(self):
+        """프린터 설정 머리의 표시를 다시 그리고, 새로 안 맞게 된 것은 로그에 (경고 — 중앙 로그 탭에도 간다)."""
+        if not hasattr(self, "site_check_button"):
+            return   # 화면을 만들기 전
+        findings = self._site_findings()
+        if not findings:
+            self.site_check_button.configure(text="")
+            return
+        bad = [f for f in findings if not f.ok]
+        if bad:
+            self.site_check_button.configure(text=f"⚠ 사이트와 안 맞음 {len(bad)}", text_color="#FF9800")
+        else:
+            self.site_check_button.configure(text="✔ 사이트와 맞음", text_color="#4CAF50")
+        now = tuple(f.message for f in bad)
+        for message in now:
+            if message not in self._site_warned:
+                logger.warning("[사이트 확인] %s", message)
+        if self._site_warned and not now:
+            self._append_log("[사이트 확인] 이제 사이트가 뽑는 것이 모두 프린터 줄과 맞습니다\n")
+        self._site_warned = now
+
+    def _show_site_check(self):
+        findings = self._site_findings()
+        if not findings:
+            return
+        lines = [f"사이트: {self._site_source}", ""]
+        lines += [("✔ " if f.ok else "⚠ ") + f.message for f in findings]
+        lines += ["", "줄의 별칭 뒤에 사이트가 보내는 이름(예: 포토카드, card)을 붙이고, [속성]에서 용지를 정하면 맞춰집니다.",
+                  "", "사이트에서 목록을 다시 읽을까요?"]
+        if messagebox.askyesno("사이트 인쇄 목록", "\n".join(lines)):
+            self._check_site(fetch=True)
+
     def _apply_saved_printer(self):
         """프린터 관련 저장 설정을 적용 (프린터 목록 로드 완료 후 호출)."""
         saved_printer = self.config.get("printer", "")
@@ -1264,6 +1368,7 @@ class PrinterAPILauncher:
 
         self._update_kiosk_url_menu()
         self._append_log(f"키오스크 URL 저장됨: {url}\n")
+        self._check_site(fetch=True)
 
     def _delete_kiosk_url(self):
         """현재 선택된 URL을 저장 목록에서 삭제"""
@@ -1607,6 +1712,7 @@ class PrinterAPILauncher:
     def _write_printer_rows(self):
         """저장된 줄들을 설정에 기록 (첫 줄은 항상 포함 — 순서가 곧 의미다)."""
         self.config.set("printer_rows", [dict(r["saved"]) for r in self._printer_rows if r["saved"]])
+        self._refresh_site_check()   # 줄을 고치면 사이트와 맞는지도 다시
 
     # ── 키오스크 시작 옵션 칸 ──────────────────────
 
@@ -1788,6 +1894,7 @@ class PrinterAPILauncher:
         url = self.kiosk_url_var.get().strip()
         if not url:
             return
+        self._check_site(fetch=True)   # 사이트가 바뀌었을 수 있다 — 여는 김에 인쇄 목록도 다시
         extra_args = self._kiosk_arg_values()
         success, error = kiosk.open_kiosk(
             url, zoom=self.config.get("kiosk_zoom", 100), extra_args=extra_args)

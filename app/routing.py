@@ -18,7 +18,10 @@ from dataclasses import dataclass, field
 
 from . import aliases
 
-PAPER_TOLERANCE_MM = 3.0
+# 용지 크기를 같다고 볼 오차(mm, 짧은 쪽 · 긴 쪽 각각). 기종마다 '같은' 용지 크기가 조금씩 다르다 —
+# 4×6 은 101.6×152.4, 10×15cm 는 100×150, 엽서(사진 프린터의 4×6 대응 용지)는 100×148. ±5mm 면 이들이 한 크기로 묶이고,
+# A4(210×297) 와 Letter(216×279) 는 여전히 갈린다. 중앙과 코어닷프린트가 같은 값을 쓴다 (kind_rules.json)
+PAPER_TOLERANCE_MM = 5.0
 RATIO_TOLERANCE = 0.02
 #: 옛 키오스크가 보내던 종류 — 아무것도 안 보낸 것으로 본다
 LEGACY_NAMES = {"general", "vip"}

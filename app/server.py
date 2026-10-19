@@ -92,7 +92,9 @@ def attach_app_logging(log_callback):
     if not handlers:
         return
     app_logger = logging.getLogger("app")
-    app_logger.handlers = list(handlers)
+    # 중앙 로그 탭으로 보낼 경고 우체통(central.OUTBOX)은 남긴다 — 화면 핸들러만 바꾼다
+    keep = [h for h in app_logger.handlers if getattr(h, "keep_on_reset", False)]
+    app_logger.handlers = list(handlers) + keep
     app_logger.setLevel(logging.INFO)
     app_logger.propagate = True
 

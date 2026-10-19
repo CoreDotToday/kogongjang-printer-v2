@@ -182,7 +182,12 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   중앙이 연결을 해제하면(401) 토큰을 버리고 다시 번호를 띄운다. `central_api_key` 를 적으면 번호 없이 키로 붙는다
 - **중앙 자동 찾기**: `central_url` 이 비어 있으면 중앙의 UDP 방송(38000)을 15초 듣는다. 찾은 주소는 화면에 보이기만 하고
   저장은 운영자가 한다 (주소가 바뀌는 행사장에서 매번 찾게)
+- **누가 정하나**: 중앙제어를 끄면 이 프로그램이 전부(프린터 고르기·인쇄·상태·중복 거르기), 켜면 중앙이 정한다.
+  중앙이 꺼졌거나 못 뽑는 장(5xx — 그 종류 프린터 없음 등)은 끈 것처럼 이 PC 에서 뽑는다. 답을 못 받고 직접 뽑은 장은
+  다시 붙으면 `POST /print-image/withdraw` 로 알려 중앙 대기열에서 뺀다 (두 장 방지). 이 프로그램의 경고는 신호의 `logs` 로
+  중앙 로그 탭에 간다 (`central.OUTBOX`, `[중앙제어]` 줄은 빼고)
 - **전달**: 중앙에 연결된 동안 `/print-image` 는 이 PC 에서 뽑지 않고 중앙 큐로 넘긴다 (`central: true`, `print_no`).
+  사이트의 꼬리표(용지 크기·`job_key`·`code`·`kiosk`)도 그대로 간다. 기다리는 상한은 `FORWARD_TIMEOUT`(12초) — 사이트의 20초보다 짧게.
   `kind` 가 없으면 요청의 `printer` 값이 **별칭**일 때 그 별칭을 종류로 보낸다 — 별칭을 중앙의 종류 이름(포토카드·스티커·A4)과
   같게 두면 된다. 중앙에 닿지 않으면 로그를 남기고 **이 PC 에서 바로 인쇄**한다 (손님 앞에서 멈추지 않게).
   중앙이 거절하면(모르는 종류 등 4xx) 그대로 오류 — 설정 문제는 숨기지 않는다
@@ -218,9 +223,9 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.4"}` | |
+| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.5"}` | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
-| POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref`(선택, 중앙제어용) → `{status:"queued",file,printer,job_id}`; 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true` | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
+| POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true` | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 | GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}`. `central-<번호>` 는 중앙 작업(`print_no`, `central_status` 추가) | 404 · 502 (중앙에 닿지 않음) |
 | GET | `/templates` | `{"templates":[{id,name,size,dpi,orientation,params:[{param,type,required}]}],"count"}` | |
 | POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·URL·data URI ≤20MB) | 400/404/413/503 |

@@ -8,10 +8,16 @@
 줄마다 드라이버 속성(용지·방향 등)을 따로 가진다 — 프린터 종류마다 다르게, 같은 프린터라도 줄을 나눠
 용지를 다르게 쓸 수 있다 (덩어리 처리는 devmode 모듈).
 
+별칭 칸에는 쉼표로 **다른 이름**을 더 적을 수 있다 ('포토카드, card'). 첫 이름이 줄 이름이고, 뒤의 이름들은
+키오스크 사이트가 보내는 종류 이름(kind)과 맞춰 보는 데 쓴다 (routing). 다른 이름은 여러 줄이 나눠 가져도 된다
+('포토카드1, card' · '포토카드2, card' — 같은 용지라 번갈아 쓴다). 줄 이름(첫 이름)만 서로 달라야 한다.
+
 외부 의존성이 없는 순수 로직이라 어디서든 테스트할 수 있다.
 """
+import re
 
-MAX_ALIAS_LENGTH = 40
+MAX_ALIAS_LENGTH = 60
+_NAME_SEPARATORS = re.compile(r"[,，、]")
 
 
 def _text(value):
@@ -60,13 +66,28 @@ def load_rows(get):
     return rows
 
 
+def names_of(row_or_alias):
+    """별칭 칸의 이름들 — 첫 이름이 줄 이름, 뒤는 다른 이름. 줄(dict)이나 별칭 글자를 받는다."""
+    text = row_or_alias.get("alias", "") if isinstance(row_or_alias, dict) else row_or_alias
+    return [n.strip() for n in _NAME_SEPARATORS.split(_text(text)) if n.strip()]
+
+
+def primary_alias(row):
+    """줄의 별칭(첫 이름). 다른 이름을 붙이기 전과 같은 값이다."""
+    names = names_of(row)
+    return names[0] if names else ""
+
+
 def find_alias(name, rows):
-    """별칭으로 줄 찾기 (대소문자 무시). 없으면 None."""
+    """별칭으로 줄 찾기 (대소문자 무시) — 줄 이름(첫 이름)이 먼저, 그다음 다른 이름. 없으면 None."""
     folded = _text(name).casefold()
     if not folded:
         return None
     for row in rows:
-        if row["alias"] and row["alias"].casefold() == folded:
+        if primary_alias(row).casefold() == folded:
+            return row
+    for row in rows:
+        if folded in (n.casefold() for n in names_of(row)[1:]):
             return row
     return None
 
@@ -87,7 +108,7 @@ def row_name(row):
     별칭이 있으면 별칭, 없으면 Windows 프린터 이름 그대로다 ('EPSON L8050 Series (복사 1)' 등).
     별칭을 적지 않아도 프린터 이름으로 줄을 지정할 수 있다.
     """
-    return row["alias"] or row["printer"]
+    return primary_alias(row) or row["printer"]
 
 
 def row_for_printer(printer, rows):
@@ -95,7 +116,7 @@ def row_for_printer(printer, rows):
     if not printer:
         return None
     for row in rows:
-        if row["printer"] == printer and not row["alias"]:
+        if row["printer"] == printer and not primary_alias(row):
             return row
     return first_row_for(printer, rows)
 
@@ -112,7 +133,7 @@ def resolve(requested, rows):
         return None, None, None
     row = find_alias(name, rows)
     if row:
-        return row["printer"], row, row["alias"]
+        return row["printer"], row, primary_alias(row)
     return name, row_for_printer(name, rows), None
 
 
@@ -143,8 +164,10 @@ def validate(pairs, installed_printers=()):
             return f"'{alias}'에 연결할 프린터를 선택해주세요." if alias else "프린터를 선택해주세요."
         if len(alias) > MAX_ALIAS_LENGTH:
             return f"별칭은 {MAX_ALIAS_LENGTH}자 이내로 입력해주세요: {alias}"
-        if alias and alias.casefold() in installed:
-            return f"별칭이 실제 프린터 이름과 같습니다: {alias}\n다른 이름을 써주세요."
+        for one in names_of(alias):
+            if one.casefold() in installed:
+                return f"별칭이 실제 프린터 이름과 같습니다: {one}\n다른 이름을 써주세요."
+        alias = names_of(alias)[0] if names_of(alias) else ""
         name = (alias or printer).casefold()
         if name in seen:
             if alias:

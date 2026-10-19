@@ -25,6 +25,7 @@
 win32 를 늦게 import 하므로, 나머지(연결·페어링·명령 처리·전달)는 가짜 프린터로 어디서든 테스트된다.
 """
 import collections
+import datetime
 import io
 import json
 import logging
@@ -39,7 +40,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import VERSION
+from . import VERSION, aliases
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,12 @@ PRINT_WAIT_SECONDS = 300.0
 FINISHED_KEEP = 50             # 신호에 싣는 "끝낸 명령" 수
 RESULT_RETRY_SECONDS = 60.0    # 결과를 중앙에 알리는 것을 이만큼 계속 시도
 FIELD_MAX = 64                 # 중앙의 source/name/ref 길이 상한
+# 카드를 중앙에 넘길 때 기다리는 상한(초, 연결·보내기·답 각각). 사이트는 20초 기다리고 같은 열쇠로 한 번 더
+# 보낸다 — 예전 60초는 그보다 길어, 사이트가 다시 보내는 사이 이 PC 도 직접 뽑아 한 장이 여러 장이 될 수 있었다
+FORWARD_TIMEOUT = 12.0
+WITHDRAW_KEEP = 200            # 중앙에 '내가 직접 뽑았다' 고 알릴 열쇠를 이만큼까지 들고 있는다
+LOG_KEEP = 200                 # 중앙 로그 탭으로 보낼 경고를 이만큼까지 (넘치면 오래된 것부터)
+LOG_PER_BEAT = 50              # 신호 한 번에 싣는 경고 수 (중앙의 상한)
 STATUS_TEXT = {
     "off": "꺼짐",
     "finding": "중앙을 찾는 중",
@@ -79,7 +86,15 @@ KEY_HOST = "central_host"
 
 
 class CentralUnavailable(Exception):
-    """중앙에 닿지 않았다 — 호출자는 이 PC 에서 바로 인쇄하는 쪽으로 돌아간다."""
+    """중앙에 닿지 않았다 — 호출자는 이 PC 에서 바로 인쇄하는 쪽으로 돌아간다.
+
+    maybe_received: 보내는 도중이나 답을 기다리다 끊겼다 — 중앙이 사실은 받아 두었을 수 있다.
+    그러면 직접 뽑은 뒤 중앙에 '그 장은 내가 뽑았다' 고 알려 빼게 한다 (두 장이 나가지 않게).
+    """
+
+    def __init__(self, message="", maybe_received=False):
+        super().__init__(message)
+        self.maybe_received = maybe_received
 
 
 class CentralRefused(Exception):
@@ -279,7 +294,7 @@ def mark_configured(entries, rows):
     for item in entries:
         mine = [r for r in rows if r.get("printer") == item.get("name")]
         item["configured"] = bool(mine)
-        item["alias"] = next((r["alias"] for r in mine if r.get("alias")), "")
+        item["alias"] = next((aliases.primary_alias(r) for r in mine if aliases.primary_alias(r)), "")
         paper = next((r["paper"] for r in mine if r.get("devmode") and isinstance(r.get("paper"), dict)
                       and r["paper"].get("width_mm") and r["paper"].get("height_mm")), None)
         if paper:
@@ -539,6 +554,8 @@ class CentralLink:
         # 끝낸 명령 id — 신호에 "이 보고를 만들기 전에 끝낸 것"으로 실어 중앙이 대기열 보고를 믿을지 가린다
         self.finished = collections.deque(maxlen=FINISHED_KEEP)
         self.handled = 0           # 처리한 명령 수 (화면·시험용)
+        # 중앙에 보냈다가 답을 못 받고 이 PC 에서 직접 뽑은 장의 열쇠 — 다시 붙으면 중앙에서 빼게 한다
+        self.withdraw = collections.deque(maxlen=WITHDRAW_KEEP)
 
     # -- 상태 ---------------------------------------------------------------
     @property
@@ -765,21 +782,51 @@ class CentralLink:
         except Exception as e:
             self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
             printers = []
+        logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
-                   "after": after, "mode": "real"}
+                   "after": after, "mode": "real", "logs": logs}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
+            self._send_withdrawals()
             return True
         except urllib.error.HTTPError as e:
+            OUTBOX.put_back(logs)
             if e.code in (401, 403):
                 # 401 = 연결 해제 / 403 = 이 토큰은 다른 PC 이름의 것(설정 파일을 복사해 온 경우) — 다시 번호를 낸다
                 self._unauthorized.set()
             self._note(False, f"HTTP {e.code}" + (" — 연결이 해제되었거나 키·토큰이 이 PC 의 것이 아닙니다"
                                                   if e.code in (401, 403) else ""))
         except Exception as e:
+            OUTBOX.put_back(logs)
             self._note(False, f"{type(e).__name__}: {e}")
         return False
+
+    def note_direct_print(self, job_key):
+        """중앙에 보냈다가 답을 못 받아 이 PC 에서 직접 뽑았다 — 다시 붙으면 중앙에 알려 그 장을 빼게 한다."""
+        if job_key:
+            self.withdraw.append(job_key)
+
+    def _send_withdrawals(self):
+        while self.withdraw:
+            key = self.withdraw[0]
+            try:
+                result = self.client.post_json("/print-image/withdraw", {"job_key": key, "host": self.host}, timeout=5)
+            except urllib.error.HTTPError as e:
+                if e.code in (404, 405):   # 2.2.4 보다 옛 중앙 — 뺄 길이 없다
+                    self._warn_once("withdraw", "중앙이 옛 판이라 직접 뽑은 장을 중앙에서 빼지 못합니다 — 두 장 나갔는지 확인하세요")
+                    self.withdraw.clear()
+                return
+            except Exception:
+                return   # 다음 신호 때 다시
+            self.withdraw.popleft()
+            no = (result or {}).get("print_no")
+            what = (result or {}).get("result")
+            if what == "withdrawn":
+                self._say(f"#{int(no):04d} 은 이 PC 가 직접 뽑아 중앙 대기열에서 뺐습니다")
+            elif what == "late":
+                self._say(f"#{int(no):04d} 은 이 PC 가 직접 뽑았는데 중앙도 이미 프린터로 넘겼습니다 — 두 장 나갔을 수 있습니다",
+                          logging.WARNING)
 
     def _heartbeat_loop(self, gen=None, session=None):
         gen = self._gen if gen is None else gen
@@ -872,9 +919,12 @@ class CentralLink:
                                         offset=_offset_of(command))
 
     # -- 사이트 → 중앙 전달 ---------------------------------------------------
-    def forward_print(self, data, filename, kind="", name="", ref="", source="", content_type="image/png"):
+    def forward_print(self, data, filename, kind="", name="", ref="", source="", content_type="image/png",
+                      tag=None):
         """키오스크 사이트가 보낸 카드를 중앙 큐로 넘긴다. 중앙의 작업(JSON) 을 돌려준다.
 
+        tag: 사이트가 붙인 꼬리표 그대로 (width_mm · height_mm · paper · job_key · code · kiosk) — 중앙이 용지 크기로
+        종류를 고르고, 같은 열쇠를 한 번만 받는다.
         중앙에 닿지 않으면 CentralUnavailable (호출자는 이 PC 에서 바로 인쇄), 중앙이 거절하면 CentralRefused.
         """
         if not self.connected or not self.client:
@@ -887,8 +937,14 @@ class CentralLink:
             "source": (source or f"kiosk-{self.host}")[:FIELD_MAX],
             "host": self.host,
         }
+        limits = {"width_mm": 16, "height_mm": 16, "paper": 32, "job_key": 128, "code": FIELD_MAX, "kiosk": FIELD_MAX}
+        for key, limit in limits.items():
+            value = str((tag or {}).get(key) or "").strip()
+            if value:
+                fields[key] = value[:limit]
         try:
-            job = self.client.post_multipart("/print-image", fields, "file", filename, data, content_type, timeout=60)
+            job = self.client.post_multipart("/print-image", fields, "file", filename, data, content_type,
+                                             timeout=FORWARD_TIMEOUT)
         except urllib.error.HTTPError as e:
             detail = _http_detail(e)
             if e.code in (401, 403):
@@ -897,10 +953,15 @@ class CentralLink:
             if e.code in (400, 409, 413):
                 # 설정 문제(모르는 종류 등) — 숨기지 않고 사이트에 그대로
                 raise CentralRefused(e.code, detail)
-            # 422(형식)·5xx — 중앙 쪽 사정이다. 손님 앞에서 멈추지 말고 이 PC 에서 찍는다
+            # 422(형식)·5xx — 중앙 쪽 사정이다. 손님 앞에서 멈추지 말고 이 PC 에서 찍는다.
+            # 503 + no-printer 는 '중앙에 그 종류 프린터가 없다' — 중앙이 받지 않았다
             raise CentralUnavailable(detail)
+        except urllib.error.URLError as e:
+            # 연결 자체가 안 됨(거절·주소 없음) — 중앙은 이 장을 못 받았다. 시간 초과는 받았을 수도 있다
+            reason = getattr(e, "reason", None)
+            raise CentralUnavailable(f"{type(e).__name__}: {e}", maybe_received=isinstance(reason, socket.timeout))
         except Exception as e:
-            raise CentralUnavailable(f"{type(e).__name__}: {e}")
+            raise CentralUnavailable(f"{type(e).__name__}: {e}", maybe_received=True)
         self._say(f"카드를 중앙으로 — #{int(job.get('print_no') or 0):04d} ({job.get('kind') or '종류 미정'})")
         return job
 
@@ -944,6 +1005,52 @@ def _remove_quietly(path):
         pass
 
 
+# ── 중앙 로그 탭으로 보낼 경고 ─────────────────
+
+class LogOutbox(logging.Handler):
+    """이 프로그램의 경고(WARNING 이상)를 모아 두었다가 중앙 신호에 실어 보낸다 — 중앙 로그 탭에 이 PC 이름으로.
+
+    용지 · 이름이 엇갈림, 중앙에 닿지 않아 직접 뽑음, 줄을 못 정해 거절 같은 일을 그 PC 앞에 가지 않아도 보게.
+    중앙과의 연결 자체에 대한 말([중앙제어] …)은 싣지 않는다 — 중앙이 이미 안다.
+    중앙에 연결돼 있지 않으면 쌓이기만 하고(상한 LOG_KEEP), 다시 붙으면 그때 간다.
+    """
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self._lines = collections.deque(maxlen=LOG_KEEP)
+        self._lock_lines = threading.Lock()
+
+    def emit(self, record):
+        try:
+            message = record.getMessage()
+            if message.startswith("[중앙제어]"):
+                return
+            level = "error" if record.levelno >= logging.ERROR else "warning"
+            # 중앙의 다른 줄과 같은 꼴 (시간대 포함 ISO) — 중앙이 그대로 시각으로 쓴다
+            ts = datetime.datetime.fromtimestamp(record.created).astimezone().isoformat(timespec="seconds")
+            with self._lock_lines:
+                self._lines.append({"ts": ts, "level": level, "message": message[:500]})
+        except Exception:
+            pass
+
+    def take(self, limit):
+        with self._lock_lines:
+            out = []
+            while self._lines and len(out) < limit:
+                out.append(self._lines.popleft())
+            return out
+
+    def put_back(self, lines):
+        with self._lock_lines:
+            for line in reversed(lines or []):
+                self._lines.appendleft(line)
+
+
+OUTBOX = LogOutbox()
+OUTBOX.keep_on_reset = True   # server.attach_app_logging 이 화면 핸들러를 갈아 끼워도 남게
+logging.getLogger("app").addHandler(OUTBOX)
+
+
 # ── 공유 인스턴스 (GUI 가 만들고 API 가 쓴다) ────────
 
 _link = None
@@ -968,7 +1075,7 @@ def kind_for_request(requested_printer, rows):
     from . import aliases
 
     row = aliases.find_alias(requested_printer, rows)
-    return row["alias"] if row else ""
+    return aliases.primary_alias(row) if row else ""
 
 
 __all__ = [

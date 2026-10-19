@@ -541,7 +541,8 @@ class PrinterAPILauncher:
 
         ctk.CTkLabel(
             printer_frame,
-            text="※ 첫 줄 = 기본 프린터 (요청에 printer가 없을 때 사용). 별칭을 비우면 Windows 프린터 이름으로 지정합니다.",
+            text="※ 첫 줄 = 기본 프린터. 사이트가 용지 크기를 보내면 [속성]에서 그 용지로 정해 둔 줄로 갑니다. "
+                 "별칭 뒤에 쉼표로 사이트가 보내는 이름을 더 적으면(예: 포토카드, card) 같은 크기 줄을 그 이름으로 가릅니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11),
             text_color="gray",
             wraplength=620,
@@ -646,7 +647,8 @@ class PrinterAPILauncher:
                       fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
         ctk.CTkLabel(
             row3,
-            text="별칭을 중앙의 종류 이름(포토카드 / 스티커 / A4)과 같게 두면 사이트가 보낸 printer 값이 그 종류로 갑니다.",
+            text="켜면 사이트의 인쇄를 중앙이 정합니다. 중앙이 꺼졌거나 못 뽑는 장은 이 PC 에서 바로 뽑습니다. "
+                 "별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4)과 같게 두면 그 종류로 저절로 지정됩니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
         ).pack(side='left', padx=(12, 0))
 

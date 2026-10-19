@@ -13,10 +13,11 @@ from fastapi.responses import Response
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, kiosk, printing
+from . import VERSION, aliases, central, compose, devmode, kiosk, printing, routing
 from . import template as tpl
 from .config import get_config
 from .jobs import PrintJobQueue, QueueFull
+from .once import Once, StillWorking
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,53 @@ def _resolve_target_printer(requested):
 
 
 jobs = PrintJobQueue(print_func=printing.print_without_margins)
+_once = Once()                     # 같은 열쇠(job_key)의 인쇄는 한 번만
+_turns = routing.RoundRobin()      # 같은 용지 줄 여럿은 번갈아
+
+
+def _route_card(printer, kind, width_mm, height_mm, image_size):
+    """키오스크 카드를 이 PC 의 어느 프린터로 — (프린터 이름, 드라이버 설정 bytes 또는 None, 무엇으로 골랐나).
+
+    1. 사이트가 printer(줄 이름 · 프린터 이름)를 보냈고 이 PC 에 있으면 그 줄 (예전과 같다)
+    2. 아니면 routing 규칙 — 용지 크기가 먼저, 겹치면 이름(kind), 엇갈리면 이름 + 경고
+    3. 못 정했어도 사이트가 크기를 안 보냈거나 용지를 정한 줄이 하나도 없으면 예전처럼 기본 프린터(첫 줄).
+       거절(400)은 크기를 보냈는데 그 크기로 줄을 못 정할 때뿐이다 — 엉뚱한 용지에 찍지 않으려고
+    """
+    rows = aliases.load_rows(get_config().get)
+    requested = (printer or "").strip()
+    requested_error = None
+    if requested:
+        target, row, alias = aliases.resolve(requested, rows)
+        if target and printing.printer_exists(target):
+            row = row or aliases.first_row_for(target, rows)
+            if row and routing.row_paper(row) and routing._pair(width_mm, height_mm) \
+                    and not routing._fits(row, width_mm, height_mm):
+                logger.warning("사이트가 고른 줄 '%s' 의 용지와 보낸 용지 %s×%smm 가 다릅니다 — 고른 줄대로 보냅니다",
+                               aliases.row_name(row), width_mm, height_mm)
+            return target, devmode.decode(row["devmode"]) if row else None, "printer"
+        requested_error = (f"프린터를 찾을 수 없습니다: {target} (별칭 '{alias}')" if alias
+                           else f"프린터를 찾을 수 없습니다: {requested}")
+    choice = routing.choose_rows(rows, kind, width_mm, height_mm, image_size)
+    if choice.rows and choice.how != "default":
+        row = _turns.pick(choice.rows)
+        if choice.warning:
+            logger.warning(choice.warning)
+        if not printing.printer_exists(row["printer"]):
+            raise HTTPException(status_code=400,
+                                detail=f"프린터를 찾을 수 없습니다: {row['printer']} (줄 '{aliases.row_name(row)}')")
+        return row["printer"], devmode.decode(row["devmode"]) if row["devmode"] else None, choice.how
+    sized = routing._pair(width_mm, height_mm) is not None
+    if choice.rows or not sized or not routing.has_any_paper(rows):
+        if requested_error:
+            raise HTTPException(status_code=400, detail=requested_error)
+        if choice.error and (kind or sized):
+            logger.warning("%s — 예전처럼 기본 프린터로 보냅니다", choice.error)
+        target, devmode_blob, error = _resolve_target_printer(None)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
+        return target, devmode_blob, "default"
+    logger.warning("인쇄를 받지 않았습니다 — %s", choice.error)
+    raise HTTPException(status_code=400, detail=choice.error)
 
 api = FastAPI(title="프린터 API 서버")
 
@@ -138,7 +186,7 @@ def _describe_default_printer():
     custom = bool(row and row["devmode"])
     return {
         "name": name,
-        "alias": row["alias"] if row else "",
+        "alias": aliases.primary_alias(row) if row else "",
         "connected": printing.is_printer_connected(name),
         "custom_settings": custom,
         "paper": (row["paper"] if custom else None) or devmode.paper_info(name),
@@ -162,7 +210,7 @@ def list_printers():
     }
 
 
-def _forward_to_central(tmp_path, filename, printer, kind, name, ref):
+def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
     """중앙제어가 켜져 연결돼 있으면 카드를 중앙 큐로 넘긴다. 넘겼으면 응답 dict, 아니면 None (이 PC 에서 인쇄).
 
     중앙에 닿지 않으면 로그만 남기고 None — 손님 앞에서 카드가 안 나오는 것보다 이 PC 에서라도 나오는 게 낫다.
@@ -179,12 +227,15 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref):
     content_type = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
     try:
         job = link.forward_print(data, filename or "card.png", kind=kind, name=name, ref=ref,
-                                 source=f"{printer or 'kiosk'}-{link.host}", content_type=content_type)
+                                 source=f"{printer or 'kiosk'}-{link.host}", content_type=content_type, tag=tag)
     except central.CentralRefused as e:
         raise HTTPException(status_code=e.status if e.status in (400, 409, 413) else 502,
                             detail=f"중앙이 거절했습니다: {e.detail}")
     except central.CentralUnavailable as e:
         logger.warning("[중앙제어] 중앙에 넘기지 못해 이 PC 에서 인쇄합니다 — %s", e)
+        if e.maybe_received and (tag or {}).get("job_key"):
+            # 중앙이 사실은 받아 두었을 수 있다 — 다시 붙으면 '그 장은 이 PC 가 뽑았다' 고 알려 빼게 한다
+            link.note_direct_print(tag["job_key"])
         return None
     print_no = int(job.get("print_no") or 0)
     return {
@@ -205,21 +256,39 @@ def print_image(
     kind: Optional[str] = Form(None),
     name: Optional[str] = Form(None),
     ref: Optional[str] = Form(None),
+    width_mm: Optional[str] = Form(None),
+    height_mm: Optional[str] = Form(None),
+    paper: Optional[str] = Form(None),
+    job_key: Optional[str] = Form(None),
+    code: Optional[str] = Form(None),
+    kiosk: Optional[str] = Form(None),
 ):
     """이미지를 지정된 프린터로 인쇄 (여백 없이).
 
-    우선순위: 요청 파라미터(프린터 이름 또는 용도별 별칭) > GUI 선택 > Windows 시스템 기본.
-    프린터 존재·이미지 유효성을 사전 검증하고, 실패는 즉시 4xx로 반환한다.
+    프린터 고르기: 요청의 printer(줄 이름·프린터 이름) > 사이트가 보낸 **용지 크기**(width_mm·height_mm)와 같은 용지로
+    정해 둔 줄 (겹치면 kind 이름으로) > GUI 첫 줄 > Windows 기본 — `_route_card`.
+    `job_key` 가 같은 요청은 한 번만 받는다 (두 번째는 첫 요청의 답, `duplicate: true`).
 
     **중앙제어**가 켜져 연결돼 있으면 이 PC 에서 뽑지 않고 중앙 큐로 넘긴다 (응답에 `central: true`,
-    `print_no`). 그때 `kind`(없으면 `printer` 별칭)·`name`·`ref` 가 중앙으로 함께 간다.
+    `print_no`). 그때 kind·name·ref 와 사이트의 꼬리표(용지 크기·job_key·code·kiosk)가 중앙으로 함께 간다 — 중앙이 정한다.
+    중앙에 닿지 않거나 중앙이 못 뽑는다고 하면(5xx — 그 종류 프린터 없음 등) 중앙을 끈 것처럼 이 PC 에서 뽑는다.
     """
-    target_printer, devmode_blob, printer_error = _resolve_target_printer(printer)
-    link = central.get_link()
-    via_central = link is not None and link.enabled and link.connected
-    if printer_error and not via_central:
-        raise HTTPException(status_code=400, detail=printer_error)
+    tag = {"width_mm": width_mm, "height_mm": height_mm, "paper": paper, "job_key": job_key, "code": code,
+           "kiosk": kiosk}
+    tag = {k: v.strip() for k, v in tag.items() if isinstance(v, str) and v.strip()}
+    try:
+        result, again = _once.run(tag.get("job_key", ""),
+                                  lambda: _take_print(file, printer, kind, name, ref, tag))
+    except StillWorking:
+        raise HTTPException(status_code=409, detail="같은 인쇄(job_key)를 아직 처리하는 중입니다 — 다시 보내지 마세요")
+    if again:
+        logger.info("같은 인쇄를 다시 받음 (job_key %s) — 새로 뽑지 않고 처음 답(%s)을 돌려줍니다",
+                    tag.get("job_key"), result.get("job_id"))
+        return {**result, "duplicate": True}
+    return result
 
+
+def _take_print(file, printer, kind, name, ref, tag):
     suffix = os.path.splitext(file.filename or "")[1] or ".png"
     tmp_path = None
     try:
@@ -229,17 +298,17 @@ def print_image(
 
         try:
             with Image.open(tmp_path) as img:
+                image_size = img.size
                 img.verify()
         except Exception:
             raise HTTPException(status_code=400, detail="유효한 이미지 파일이 아닙니다.")
 
-        forwarded = _forward_to_central(tmp_path, file.filename or "", printer, kind, name, ref)
+        forwarded = _forward_to_central(tmp_path, file.filename or "", printer, kind, name, ref, tag)
         if forwarded is not None:
             os.remove(tmp_path)
             return forwarded
-        if printer_error:
-            raise HTTPException(status_code=400, detail=printer_error)
-
+        target_printer, devmode_blob, how = _route_card(printer, kind, tag.get("width_mm"), tag.get("height_mm"),
+                                                        image_size)
         job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob)
     except QueueFull as e:
         if tmp_path:
@@ -262,6 +331,7 @@ def print_image(
         "file": file.filename,
         "printer": target_printer,
         "job_id": job_id,
+        "chosen_by": how,
     }
 
 
@@ -286,7 +356,10 @@ def get_print_job(job_id: str):
 @api.get("/health")
 async def health_check():
     """서버 상태 확인 — app 식별자·버전 포함 (중복 실행 감지, 키오스크 앱의 버전 확인용)"""
-    return {"status": "ok", "app": "coredot-printer", "version": VERSION}
+    link = central.get_link()
+    return {"status": "ok", "app": "coredot-printer", "version": VERSION,
+            # 사이트가 '지금 누가 정하나' 를 알게 — 중앙이 켜져 연결돼 있으면 중앙, 아니면 이 프로그램
+            "central": {"enabled": bool(link and link.enabled), "connected": bool(link and link.connected)}}
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")

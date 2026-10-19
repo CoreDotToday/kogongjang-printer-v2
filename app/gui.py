@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, devmode, diag, kiosk, touch
+from . import aliases, autostart, central, devmode, diag, infopage, kiosk, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
@@ -1333,12 +1333,12 @@ class PrinterAPILauncher:
         Tooltip(row["lamp"], lambda r=row: self._row_status_tip(r))
 
         row["entry"] = ctk.CTkEntry(
-            frame, placeholder_text="별칭 (선택)", font=font, width=106)
+            frame, placeholder_text="별칭 (선택)", font=font, width=96)
         row["entry"].pack(side='left', padx=(0, 4))
 
         # 프린터를 바꾸면 속성은 버린다 — 드라이버 설정은 프린터마다 형식이 달라 옮겨 쓸 수 없다
         row["combo"] = ctk.CTkComboBox(
-            frame, values=self._printer_choices(), state='readonly', font=font, width=210,
+            frame, values=self._printer_choices(), state='readonly', font=font, width=198,
             command=lambda _value, r=row: self._on_row_printer_changed(r))
         row["combo"].set("")
         row["combo"].pack(side='left', padx=(0, 4))
@@ -1348,11 +1348,16 @@ class PrinterAPILauncher:
         # 용지 크기·종류·방향 등 (드라이버 설정 창). 이 프로그램의 인쇄에만 적용된다
         ctk.CTkButton(
             frame, text="속성", command=lambda r=row: self._edit_row_properties(r),
-            font=font, fg_color="#2196F3", hover_color="#42A5F5", width=56, corner_radius=6
+            font=font, fg_color="#2196F3", hover_color="#42A5F5", width=48, corner_radius=6
+        ).pack(side='left', padx=2)
+        # 이 줄의 프린터 · 별칭 · 용지를 찍은 한 장 — 같은 기종 여러 대 중 어느 것인지 종이로 확인한다
+        ctk.CTkButton(
+            frame, text="시험", command=lambda r=row: self._test_print_row(r),
+            font=font, fg_color="gray35", hover_color="gray45", width=40, corner_radius=6
         ).pack(side='left', padx=2)
         ctk.CTkButton(
             frame, text="저장", command=lambda r=row: self._save_printer_row(r),
-            font=font, fg_color="#4CAF50", hover_color="#66BB6A", width=56, corner_radius=6
+            font=font, fg_color="#4CAF50", hover_color="#66BB6A", width=48, corner_radius=6
         ).pack(side='left', padx=2)
         ctk.CTkButton(
             frame, text="+" if first else "−",
@@ -1491,6 +1496,62 @@ class PrinterAPILauncher:
         _action, row["devmode"], row["paper"] = result
         self._refresh_row_summary(row)
         self._save_printer_row(row)
+
+    def _test_print_row(self, row):
+        """이 줄의 정보(줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC)를 찍은 한 장을 그 줄의 속성으로 인쇄한다.
+
+        같은 기종이 여러 대면 화면만으로는 어느 것이 어느 용지인지 모른다 — 나온 종이를 보고 별칭과 [속성]을 맞춘다.
+        화면에 보이는 값 그대로 찍는다 (아직 저장하지 않았으면 종이에 그렇게 적힌다).
+        """
+        printer = row["combo"].get().strip()
+        if not printer:
+            messagebox.showwarning("경고", "먼저 프린터를 선택해주세요.")
+            return
+        alias = row["entry"].get().strip()
+        index = self._printer_rows.index(row)
+        custom = bool(row["devmode"])
+        paper = row["paper"] if custom else self._default_paper(printer)
+        current = [{"alias": r["entry"].get().strip(), "printer": r["combo"].get().strip(),
+                    "devmode": r["devmode"], "paper": r["paper"]} for r in self._printer_rows]
+        saved = row.get("saved") or {}
+        unsaved = (saved.get("alias", "") != alias or saved.get("printer", "") != printer
+                   or bool(saved.get("devmode")) != custom)
+        link = self.central_link
+        central_text = ("켬 · " + central.STATUS_TEXT.get(link.state, link.state)) if link and link.enabled else "꺼짐"
+        info = {
+            "printer": printer, "alias": alias, "index": index, "paper": paper, "custom": custom,
+            "same_size": infopage.same_size_rows(current, index), "port": self._printer_port(printer),
+            "host": link.host if link else central.default_host(), "central": central_text,
+            "version": VERSION, "time": time.strftime("%Y-%m-%d %H:%M"), "unsaved": unsaved,
+        }
+        try:
+            image = infopage.render(info)
+            fd, path = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            image.save(path, "PNG", dpi=(infopage.DPI, infopage.DPI))
+            job_id = jobs.submit(path, printer, filename="printer-test", devmode_blob=row["devmode"])
+        except Exception as e:
+            logger.warning("시험 인쇄 실패 (%s): %s", printer, e)
+            messagebox.showerror("오류", f"시험 인쇄를 보내지 못했습니다.\n{e}")
+            return
+        name = aliases.names_of(alias)[0] if aliases.names_of(alias) else printer
+        self._append_log(f"시험 인쇄: {name} → {printer} "
+                         f"({self._paper_size_text(paper) or '용지 모름'}{', 속성' if custom else ', 윈도우 기본'}) "
+                         f"(job {job_id[:8]})\n")
+
+    @staticmethod
+    def _printer_port(printer):
+        """윈도우 프린터의 포트 (USB001 · IP 주소 …). 못 읽으면 빈 글자."""
+        try:
+            import win32print
+
+            handle = win32print.OpenPrinter(printer)
+            try:
+                return str(win32print.GetPrinter(handle, 2).get("pPortName") or "")
+            finally:
+                win32print.ClosePrinter(handle)
+        except Exception:
+            return ""
 
     def _row_conflict(self, row, alias, printer):
         """이 줄을 (별칭, 프린터)로 두면 저장된 다른 줄과 부딪히는지. 문제가 있으면 안내 메시지, 없으면 None.

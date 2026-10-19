@@ -74,6 +74,9 @@ STATUS_TEXT = {
     "finding": "중앙을 찾는 중",
     "joining": "연결 키로 붙는 중",
     "key": "연결 키 확인 필요",
+    "blocked": "중앙에서 연결 해제됨 — 중앙의 [다시 허용] 필요",
+    "locked": "잠김 — 틀린 키가 많음 (잠시 뒤 다시)",
+    "unreachable": "중앙에 닿지 않음",
     "pairing": "연결 번호 대기",
     "connected": "연결됨",
     "disconnected": "연결 끊김",
@@ -637,6 +640,7 @@ class CentralLink:
         self._warned = set()       # 한 번만 말할 경고들 (같은 경고가 3초마다 쌓이지 않게)
         # 끝낸 명령 id — 신호에 "이 보고를 만들기 전에 끝낸 것"으로 실어 중앙이 대기열 보고를 믿을지 가린다
         self.finished = collections.deque(maxlen=FINISHED_KEEP)
+        self.failed = collections.deque(maxlen=FINISHED_KEEP)   # finished 가운데 실패한 것 — 같은 신호에 싣는다
         self.handled = 0           # 처리한 명령 수 (화면·시험용)
         # 중앙에 보냈다가 답을 못 받고 이 PC 에서 직접 뽑은 장의 열쇠 — 다시 붙으면 중앙에서 빼게 한다
         self.withdraw = collections.deque(maxlen=WITHDRAW_KEEP)
@@ -786,6 +790,7 @@ class CentralLink:
                     # 주소에 닿지 않는다 — 저장된 주소면 행사장을 옮겼을 수 있다. 오래 안 되면 방송으로 키의 중앙을 찾는다
                     if not self._unreachable_since:
                         self._unreachable_since = time.monotonic()
+                    self._set_state("unreachable")
                     self._warn_once("unreachable", f"중앙({url})에 닿지 않습니다 — 계속 시도합니다")
                     if time.monotonic() - self._unreachable_since > REDISCOVER_SECONDS:
                         self._say(f"중앙 주소에 {int(REDISCOVER_SECONDS)}초 넘게 닿지 않아 같은 네트워크에서 키의 중앙을 찾습니다")
@@ -820,8 +825,9 @@ class CentralLink:
         """(그 주소의 중앙 ID, 닿았는지). ID 는 연결 키의 앞 4자리 — 옛 중앙은 빈칸(404 지만 닿기는 했다)."""
         try:
             info = client.get_json("/central/info", timeout=5) or {}
-        except urllib.error.HTTPError:
-            return "", True
+        except urllib.error.HTTPError as e:
+            # 404 만 '옛 판 중앙' — 5xx(막 켜지는 중 등)를 옛 판으로 보면 키가 있어도 연결 번호로 빠졌다
+            return "", e.code == 404
         except Exception:
             return "", False
         return (str(info.get("id") or "") if isinstance(info, dict) else ""), True
@@ -882,11 +888,33 @@ class CentralLink:
                     "key": key, "host": self.host, "device_id": self.device_id, "version": AGENT_VERSION}, timeout=10)
             except urllib.error.HTTPError as e:
                 detail = _http_detail(e)
-                self._set_state("key")
+                reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
+                if e.code == 403 and reason == "blocked":
+                    # 중앙에서 연결 해제한 PC — 운영자가 [다시 허용] 하면 붙는다. 막힌 시도는 잠금에 세지 않으니 천천히 계속 묻는다
+                    self._set_state("blocked")
+                    self._warn_once("join-blocked", f"중앙에서 이 PC 의 연결을 해제했습니다 — {detail}")
+                    self._stop.wait(JOIN_WRONG_WAIT)
+                    continue
+                if e.code == 403:
+                    # 키가 틀렸다 — 같은 키로 다시 물어도 맞을 일이 없고, 되풀이하면 이 PC 가(여럿이면 모두가) 잠긴다.
+                    # 새 키를 넣고 [저장] 하면 연결을 다시 시작하므로 여기서는 기다리기만 한다
+                    self._set_state("key")
+                    self._say(f"연결 키가 맞지 않습니다 — {detail}. 중앙 PC 대시보드 설정 탭의 키를 넣고 [저장] 하세요",
+                              logging.WARNING)
+                    while self._current(gen):
+                        self._stop.wait(1.0)
+                    return False
+                if e.code == 429:
+                    self._set_state("locked")
+                    self._warn_once("join-429", f"연결 키로 붙지 못했습니다 — {detail}")
+                    self._stop.wait(JOIN_WRONG_WAIT * 2)
+                    continue
+                self._set_state("unreachable")   # 5xx — 중앙 쪽 사정
                 self._warn_once(f"join-{e.code}", f"연결 키로 붙지 못했습니다 — {detail}")
-                self._stop.wait(JOIN_WRONG_WAIT * (2 if e.code == 429 else 1))
+                self._stop.wait(RETRY_SECONDS)
                 continue
             except Exception as e:
+                self._set_state("unreachable")
                 self._warn_once("join-net", f"중앙({self.client.target})에 닿지 않습니다 — {e}")
                 self._stop.wait(RETRY_SECONDS)
                 continue
@@ -894,7 +922,7 @@ class CentralLink:
             if not token:
                 self._stop.wait(RETRY_SECONDS)
                 continue
-            self._warned.difference_update({"join-403", "join-429", "join-net"})
+            self._warned.difference_update({w for w in self._warned if w.startswith("join-")})
             self._adopt_host((answer or {}).get("host"))
             self.client.token = token
             self._remember(token, self.host)
@@ -922,10 +950,12 @@ class CentralLink:
                 if reachable is not False:
                     self._say(f"중앙({self.client.target})에 닿지 않습니다 — {e} (닿으면 연결 번호를 띄웁니다)", logging.WARNING)
                     self._set_code("")
+                    self._set_state("unreachable")
                     reachable = False
                 self._stop.wait(PAIR_POLL_SECONDS)
                 continue
             if reachable is not True:
+                self._set_state("pairing")
                 self._say(f"연결 번호 {code[:2]} {code[2:]} — 중앙 대시보드의 '키오스크 PC'에서 {self.host} 를 고르고 이 번호를 치세요")
                 self._set_code(code)
                 reachable = True
@@ -1024,6 +1054,7 @@ class CentralLink:
         # 끝낸 명령을 **먼저** 적고 그다음 대기열을 읽는다 — 그래야 "after 에 있는 명령은 이 보고의
         # 대기열보다 먼저 윈도우로 넘어갔다"가 참이 된다 (중앙은 이것으로 '나왔다'를 판단한다)
         after = list(self.finished)
+        failed = list(self.failed)   # after 다음에 읽는다 — after 에 든 실패는 반드시 여기에도 있다
         printers = []
         if not self.forward_only:   # 넘기기만 하는 PC 는 프린터를 알리지 않는다 — 중앙이 이 PC 의 프린터를 쓰지 않게
             try:
@@ -1033,7 +1064,7 @@ class CentralLink:
                 self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
-                   "after": after, "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
+                   "after": after, "failed": failed, "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
@@ -1146,6 +1177,10 @@ class CentralLink:
             self._say(f"지시 {kind} 실패 — {error}", logging.WARNING)
         self.handled += 1
         if cmd_id:
+            if not ok:
+                # finished 보다 **먼저** — 신호가 그 사이에 만들어져도 '끝냈다'만 실리고 '실패'가 빠지는 일이 없게.
+                # 중앙은 결과를 기다리다 '넘긴 것'으로 둔 장을 이것으로 '실패'로 안다 (대기열에 없다 ≠ 나왔다)
+                self.failed.append(cmd_id)
             self.finished.append(cmd_id)   # 다음 신호부터 "이것은 끝냈다"가 실린다
         self._report(cmd_id, ok, result, error)
 
@@ -1226,8 +1261,10 @@ class CentralLink:
                 # 설정 문제(모르는 종류 등) — 숨기지 않고 사이트에 그대로
                 raise CentralRefused(e.code, detail)
             # 422(형식)·5xx — 중앙 쪽 사정이다. 손님 앞에서 멈추지 말고 이 PC 에서 찍는다.
-            # 503 + no-printer 는 '중앙에 그 종류 프린터가 없다' — 중앙이 받지 않았다
-            raise CentralUnavailable(detail)
+            # 503 + no-printer 는 '중앙에 그 종류 프린터가 없다' — 중앙이 받지 않았다 (열쇠도 풀어 둔다).
+            # 그 밖의 5xx 는 받아 둔 뒤에 났을 수 있다 — 직접 뽑고 '내가 뽑았다' 를 알려 빼게 한다 (못 받았으면 'unknown' 으로 끝)
+            reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
+            raise CentralUnavailable(detail, maybe_received=e.code >= 500 and reason != "no-printer")
         except urllib.error.URLError as e:
             # 연결 자체가 안 됨(거절·주소 없음) — 중앙은 이 장을 못 받았다. 시간 초과는 받았을 수도 있다
             reason = getattr(e, "reason", None)

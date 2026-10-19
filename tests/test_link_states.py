@@ -1,0 +1,164 @@
+# -*- coding: utf-8 -*-
+"""중앙제어 화면 상태와 거절 이유 (2.10.5) — 키오스크 PC 앞의 사람이 무엇을 해야 하는지 보이게.
+
+- 틀린 키는 같은 키로 다시 묻지 않는다 (되풀이하면 이 PC 가, 여럿이면 모두가 잠긴다) — [저장] 을 기다린다
+- 중앙에서 연결 해제된 PC 는 '키 확인' 이 아니라 '연결 해제됨' — [다시 허용] 하면 저절로 붙는다
+- 중앙에 닿지 않으면 '꺼짐' · '번호 대기' 가 아니라 '닿지 않음'
+- 실패로 끝난 지시는 신호의 failed 에 — 중앙이 결과를 기다리다 '넘긴 것'으로 둔 장을 '나왔다'로 읽지 않게
+- 중앙의 5xx 는 받았을 수도 있다 — 직접 뽑고 빼 달라고 알린다
+"""
+import io
+import json
+import time
+import unittest
+import urllib.error
+from unittest import mock
+
+from app import central
+from app.central import CentralLink, KEY_HOST, KEY_JOIN, KEY_TOKEN
+from tests.test_central import FakeConfig, FakePrinters, wait_until
+from tests.test_join_key_link import KEY, KeyCentral
+
+
+def refused(code, detail="nope", reason=""):
+    headers = {"X-Central-Reason": reason} if reason else {}
+    return urllib.error.HTTPError("http://c", code, "err", headers, io.BytesIO(json.dumps({"detail": detail}).encode()))
+
+
+class StateCentral(KeyCentral):
+    """join 의 답을 바꿔 가며 — reason 이 있으면 그 이유로 거절."""
+
+    answer = None          # None 이면 KeyCentral 그대로, 아니면 (code, reason)
+    info_error = None      # /central/info 의 HTTP 오류 코드
+    down = False           # True 면 아무 데도 닿지 않는다
+
+    def get_json(self, path, timeout=None):
+        if StateCentral.down:
+            raise OSError("unreachable")
+        if path == "/central/info" and StateCentral.info_error:
+            raise refused(StateCentral.info_error)
+        return super().get_json(path, timeout)
+
+    def post_json(self, path, payload, timeout=None):
+        if StateCentral.down:
+            raise OSError("unreachable")
+        if path == "/agents/join" and StateCentral.answer:
+            self.joins.append(payload)
+            code, reason = StateCentral.answer
+            raise refused(code, "거절", reason)
+        return super().post_json(path, payload, timeout)
+
+
+class StatesTest(unittest.TestCase):
+    def setUp(self):
+        central.HEARTBEAT_SECONDS = 0.05
+        central.RETRY_SECONDS = 0.02
+        central.POLL_TIMEOUT = 0.05
+        central.JOIN_WRONG_WAIT = 0.05
+        StateCentral.answer = None
+        StateCentral.info_error = None
+        StateCentral.down = False
+        self.fakes = []
+
+        def factory(target, api_key="", token=""):
+            fake = StateCentral(target, api_key, token)
+            self.fakes.append(fake)
+            return fake
+        self.factory = factory
+
+    def tearDown(self):
+        StateCentral.answer = None
+        StateCentral.info_error = None
+        StateCentral.down = False
+        central.set_link(None)
+
+    def make(self, **extra):
+        cfg = FakeConfig(**{central.KEY_ENABLED: True, central.KEY_URL: "http://127.0.0.1:8000", KEY_HOST: "KIOSK1",
+                            **extra})
+        return cfg, CentralLink(cfg, FakePrinters(), client_factory=self.factory)
+
+    def joins(self):
+        return sum(len(f.joins) for f in self.fakes)
+
+    def test_a_wrong_key_is_asked_once_and_then_waits_for_a_new_key(self):
+        cfg, link = self.make(**{KEY_JOIN: "K7Q2-AAAA"})
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "key"))
+        time.sleep(0.4)                       # 30초마다 다시 묻던 것 — 여기서는 0.05초마다였을 것
+        self.assertEqual(self.joins(), 1)
+        cfg.set(KEY_JOIN, KEY)                # 새 키를 넣고 [저장] → 연결을 다시 시작
+        link.stop()
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.stop()
+
+    def test_a_blocked_pc_says_so_and_comes_back_when_allowed(self):
+        StateCentral.answer = (403, "blocked")
+        cfg, link = self.make(**{KEY_JOIN: KEY})
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "blocked"))
+        self.assertTrue(wait_until(lambda: self.joins() >= 3))     # 천천히 계속 묻는다 (잠금에 세지 않는다)
+        StateCentral.answer = None                                 # 중앙에서 [다시 허용]
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        self.assertEqual(cfg.get(KEY_TOKEN), "tok-key")
+        link.stop()
+
+    def test_a_lockout_is_shown_as_such(self):
+        StateCentral.answer = (429, "locked")
+        cfg, link = self.make(**{KEY_JOIN: KEY})
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "locked"))
+        link.stop()
+
+    def test_an_unreachable_central_is_shown_with_a_key_and_without(self):
+        StateCentral.down = True
+        for extra in ({KEY_JOIN: KEY}, {}):
+            cfg, link = self.make(**extra)
+            link.start()
+            try:
+                self.assertTrue(wait_until(lambda: link.state == "unreachable"), extra)
+            finally:
+                link.stop()
+
+    def test_a_central_still_starting_is_not_taken_for_an_old_one(self):
+        """/central/info 가 5xx — 옛 판(404)으로 보면 키가 있어도 연결 번호로 빠졌다."""
+        StateCentral.info_error = 500
+        cfg, link = self.make(**{KEY_JOIN: KEY})
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "unreachable"))
+        self.assertEqual(sum(len(f.offers) for f in self.fakes), 0)
+        StateCentral.info_error = None
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.stop()
+
+
+class FailedCommandsTest(unittest.TestCase):
+    def test_a_failed_command_rides_in_the_same_report_as_after(self):
+        link = CentralLink(mock.Mock(get=lambda k, d=None: d), mock.Mock(report=lambda: []))
+        link.client = mock.Mock(target="http://c")
+        link._local_ip = lambda: ""
+        link.printers = mock.Mock(report=lambda: [])
+        link.handle({"id": "good0001", "type": "dance"})          # 모르는 명령 = 실패
+        link._report = lambda *a: None
+        sent = []
+        link.client.post_json.side_effect = lambda path, payload, timeout=None: sent.append(payload) or {}
+        link.heartbeat_once()
+        beat = sent[0]
+        self.assertIn("good0001", beat["after"])
+        self.assertEqual(beat["failed"], ["good0001"])
+
+    def test_a_5xx_may_have_been_received_but_no_printer_was_not(self):
+        link = CentralLink(mock.Mock(get=lambda k, d=None: d), mock.Mock())
+        link.state, link.client = "connected", mock.Mock()
+        link.client.post_multipart.side_effect = refused(500, "boom")
+        with self.assertRaises(central.CentralUnavailable) as caught:
+            link.forward_print(b"png", "a.png")
+        self.assertTrue(caught.exception.maybe_received)
+        link.client.post_multipart.side_effect = refused(503, "no printer", "no-printer")
+        with self.assertRaises(central.CentralUnavailable) as caught:
+            link.forward_print(b"png", "a.png")
+        self.assertFalse(caught.exception.maybe_received)
+
+
+if __name__ == "__main__":
+    unittest.main()

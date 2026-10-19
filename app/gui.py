@@ -671,7 +671,7 @@ class PrinterAPILauncher:
 
         row3 = ctk.CTkFrame(frame, fg_color="transparent")
         row3.pack(fill='x', padx=10, pady=(0, 8))
-        ctk.CTkButton(row3, text="연결 해제 (새 번호 받기)", command=self._on_central_forget, font=font,
+        ctk.CTkButton(row3, text="연결 해제", command=self._on_central_forget, font=font,
                       fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
         ctk.CTkLabel(
             row3,
@@ -717,8 +717,34 @@ class PrinterAPILauncher:
             self.central_link.stop(timeout=1.0)
             self.central_link.start()
 
+    def _apply_typed_central_inputs(self):
+        """[저장] 을 안 누르고 [중앙제어 사용] 을 켰다 — 칸에 넣어 둔 키 · 주소를 쓴다. 키 모양이 틀렸으면 False.
+
+        주소 칸은 방송으로 찾은 주소를 보여 주기도 한다 — 그것은 저장하지 않는다 (다음에도 찾게). 사람이 친 것만.
+        """
+        text = self.central_key_var.get().strip()
+        key = central.normalize_join_key(text)
+        if text and not key:
+            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA' 처럼 8글자입니다 (영문 대문자 · 숫자).\n"
+                                           "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
+            return False
+        if key != (self.config.get(central.KEY_JOIN, "") or ""):
+            self.central_key_var.set(key)
+            self.config.set(central.KEY_JOIN, key)
+            self._append_log(f"연결 키 저장: {key[:4] + '-····' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
+        url = central.normalize_url(self.central_url_var.get())
+        saved = central.normalize_url(self.config.get(central.KEY_URL, ""))
+        if url != saved and url != getattr(self, "_central_found_url", ""):
+            self.central_url_var.set(url)
+            self.config.set(central.KEY_URL, url)
+            self._append_log(f"중앙 주소 저장: {url or '(자동 찾기)'}\n")
+        return True
+
     def _on_central_enabled_changed(self):
         enabled = self.central_enabled_var.get()
+        if enabled and not self._apply_typed_central_inputs():
+            self.central_enabled_var.set(False)
+            return
         self.config.set(central.KEY_ENABLED, enabled)
         if not self.central_link:
             return
@@ -746,7 +772,8 @@ class PrinterAPILauncher:
                                             "연결 키가 있으면 곧 다시 붙고, 없으면 새 연결 번호를 띄웁니다."):
             return
         self.central_link.forget_token()
-        self._append_log("중앙 연결을 지웠습니다 — 켜져 있으면 곧 새 연결 번호가 뜹니다.\n")
+        self._append_log("중앙 연결을 지웠습니다 — 켜져 있으면 "
+                         + ("연결 키로 곧 다시 붙습니다.\n" if self.central_link.join_key else "곧 새 연결 번호가 뜹니다.\n"))
 
     def _post_central_event(self, kind, value):
         """링크 스레드 → GUI 스레드. 창이 닫힌 뒤 늦게 끝난 스레드가 부르면 조용히 버린다."""
@@ -761,7 +788,8 @@ class PrinterAPILauncher:
         """CentralLink 의 상태 변화를 화면에 (GUI 스레드에서)."""
         if kind == "state":
             colors = {"connected": "#4CAF50", "disconnected": "#f44336", "pairing": "#FFC107",
-                      "finding": "#FFC107", "joining": "#FFC107", "key": "#f44336", "off": "gray"}
+                      "finding": "#FFC107", "joining": "#FFC107", "key": "#f44336", "blocked": "#f44336",
+                      "locked": "#f44336", "unreachable": "#f44336", "off": "gray"}
             self.central_state_dot.configure(text_color=colors.get(value, "gray"))
             self.central_state_text.configure(text=central.STATUS_TEXT.get(value, value))
             if value == "off":
@@ -783,6 +811,7 @@ class PrinterAPILauncher:
             else:
                 self.central_code_frame.pack_forget()
         elif kind == "url":
+            self._central_found_url = value   # 켤 때 '사람이 친 주소' 와 가르려고
             self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)
         elif kind == "host":
             self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름

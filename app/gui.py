@@ -601,10 +601,10 @@ class PrinterAPILauncher:
 
         ctk.CTkLabel(
             frame,
-            text="켜면 이 PC 는 중앙 프린터앱의 인쇄 대행이 됩니다 — 이 PC 의 프린터가 중앙 대시보드에 나타나고, "
-                 "키오스크 사이트가 여기로 보낸 카드는 중앙 큐로 넘어가 비는 프린터에서 나옵니다 "
-                 "(이 PC 의 프린터가 고장 나면 다른 PC 의 프린터로). 중앙에 닿지 않으면 예전처럼 이 PC 에서 바로 뽑습니다.",
-            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=620, justify='left'
+            text="켜면 키오스크 사이트가 여기로 보낸 카드가 중앙 큐로 넘어가고, 중앙이 프린터를 정합니다. "
+                 "프린터가 이 PC 에 있으면 이 PC 의 프린터가 중앙 대시보드에 나타나 중앙의 지시로 뽑고, "
+                 "프린터가 중앙 PC 에 있으면 이 PC 는 넘기기만 합니다.",
+            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left'
         ).pack(padx=10, pady=(6, 4), anchor='w')
 
         row1 = ctk.CTkFrame(frame, fg_color="transparent")
@@ -617,6 +617,22 @@ class PrinterAPILauncher:
         self.central_state_dot.pack(side='left', padx=(20, 4))
         self.central_state_text = ctk.CTkLabel(row1, text="꺼짐", font=font)
         self.central_state_text.pack(side='left')
+
+        # 프린터가 어디에 있나 — 이 PC(중앙이 이 PC 의 프린터를 씀) / 중앙 PC(인쇄를 넘기기만)
+        row_role = ctk.CTkFrame(frame, fg_color="transparent")
+        row_role.pack(fill='x', padx=10, pady=(0, 4))
+        ctk.CTkLabel(row_role, text="프린터 위치:", font=font).pack(side='left', padx=(0, 4))
+        self.central_role_switch = ctk.CTkSegmentedButton(
+            row_role, values=[central.ROLE_TEXT[central.ROLE_AGENT], central.ROLE_TEXT[central.ROLE_FORWARD]],
+            command=self._on_central_role_changed, font=font)
+        self.central_role_switch.set(central.ROLE_TEXT[
+            central.ROLE_FORWARD if self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
+            else central.ROLE_AGENT])
+        self.central_role_switch.pack(side='left', padx=2)
+        self.central_role_hint = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11),
+                                              text_color="gray", wraplength=580, justify='left')
+        self.central_role_hint.pack(padx=10, pady=(0, 4), anchor='w')
+        self._refresh_central_role_hint()
 
         row2 = ctk.CTkFrame(frame, fg_color="transparent")
         row2.pack(fill='x', padx=10, pady=(0, 4))
@@ -647,10 +663,31 @@ class PrinterAPILauncher:
                       fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
         ctk.CTkLabel(
             row3,
-            text="켜면 사이트의 인쇄를 중앙이 정합니다. 중앙이 꺼졌거나 못 뽑는 장은 이 PC 에서 바로 뽑습니다. "
-                 "별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4)과 같게 두면 그 종류로 저절로 지정됩니다.",
+            text="프린터가 이 PC 에 있을 때: 별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4)과 같게 두거나 "
+                 "[속성]에서 용지를 정해 두면 중앙에서 그 종류로 저절로 지정됩니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
         ).pack(side='left', padx=(12, 0))
+
+    def _refresh_central_role_hint(self):
+        forward = self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
+        self.central_role_hint.configure(text=(
+            "이 PC 는 인쇄를 중앙으로 넘기기만 합니다 (예전 중계기 자리) — 이 PC 의 프린터는 중앙에 알리지 않습니다. "
+            "중앙에 닿지 않거나 중앙이 받지 못하면 사이트에 오류를 돌려줍니다 (이 PC 기본 프린터로 새지 않게)"
+            if forward else
+            "이 PC 의 프린터를 중앙이 씁니다 — 중앙 대시보드에 나타나고 중앙의 지시로 뽑습니다. "
+            "중앙에 닿지 않거나 중앙에 그 종류 프린터가 없으면 이 PC 에서 바로 뽑습니다"))
+
+    def _on_central_role_changed(self, value):
+        role = central.ROLE_FORWARD if value == central.ROLE_TEXT[central.ROLE_FORWARD] else central.ROLE_AGENT
+        if role == self.config.get(central.KEY_ROLE, central.ROLE_AGENT):
+            return
+        self.config.set(central.KEY_ROLE, role)
+        self._refresh_central_role_hint()
+        self._append_log(f"중앙제어 프린터 위치: {central.ROLE_TEXT[role]}\n")
+        # 돌고 있으면 다시 붙는다 — 신호에 실을 것과 지시를 받을지가 바뀐다
+        if self.central_link and self.central_enabled_var.get():
+            self.central_link.stop(timeout=1.0)
+            self.central_link.start()
 
     def _on_central_enabled_changed(self):
         enabled = self.central_enabled_var.get()

@@ -217,7 +217,15 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
     중앙이 거절(4xx)하면 그대로 오류 — 설정 문제(모르는 종류 등)는 숨기지 않는다.
     """
     link = central.get_link()
-    if link is None or not link.enabled or not link.connected:
+    if link is None or not link.enabled:
+        return None
+    # '프린터가 중앙 PC 에' — 이 PC 에는 뽑을 프린터가 없다. 중앙에 닿지 않으면 이 PC 의 기본 프린터(PDF 등)로
+    # 잘못 나가지 않게 사이트에 그대로 알린다
+    forward_only = link.forward_only
+    if not link.connected:
+        if forward_only:
+            logger.warning("인쇄를 받지 못했습니다 — 중앙 인쇄 PC 에 연결돼 있지 않습니다 (중앙 주소 · 네트워크 확인)")
+            raise HTTPException(status_code=503, detail="중앙 인쇄 PC 에 연결돼 있지 않습니다 — 잠시 뒤 다시 보내세요")
         return None
     if not kind:
         kind = central.kind_for_request(printer, aliases.load_rows(get_config().get))
@@ -232,6 +240,10 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
         raise HTTPException(status_code=e.status if e.status in (400, 409, 413) else 502,
                             detail=f"중앙이 거절했습니다: {e.detail}")
     except central.CentralUnavailable as e:
+        if forward_only:
+            note = " — 중앙이 받았을 수도 있으니 대시보드를 확인하세요" if e.maybe_received else ""
+            logger.warning("인쇄를 넘기지 못했습니다 (중앙 인쇄 PC) — %s%s", e, note)
+            raise HTTPException(status_code=503, detail=f"중앙이 이 인쇄를 받지 못했습니다 — {e}")
         logger.warning("[중앙제어] 중앙에 넘기지 못해 이 PC 에서 인쇄합니다 — %s", e)
         if e.maybe_received and (tag or {}).get("job_key"):
             # 중앙이 사실은 받아 두었을 수 있다 — 다시 붙으면 '그 장은 이 PC 가 뽑았다' 고 알려 빼게 한다
@@ -359,7 +371,8 @@ async def health_check():
     link = central.get_link()
     return {"status": "ok", "app": "coredot-printer", "version": VERSION,
             # 사이트가 '지금 누가 정하나' 를 알게 — 중앙이 켜져 연결돼 있으면 중앙, 아니면 이 프로그램
-            "central": {"enabled": bool(link and link.enabled), "connected": bool(link and link.connected)}}
+            "central": {"enabled": bool(link and link.enabled), "connected": bool(link and link.connected),
+                        "role": link.role if link else ""}}
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")

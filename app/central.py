@@ -83,6 +83,13 @@ KEY_URL = "central_url"
 KEY_TOKEN = "central_token"
 KEY_API_KEY = "central_api_key"
 KEY_HOST = "central_host"
+KEY_ROLE = "central_role"
+
+# 프린터가 어디에 있나 — 중앙제어 탭에서 고른다
+ROLE_AGENT = "agent"        # 이 PC 에: 이 PC 의 프린터를 중앙이 쓴다 (신호에 프린터를 싣고, 지시를 받아 인쇄)
+ROLE_FORWARD = "forward"    # 중앙 PC 에: 사이트의 인쇄를 중앙으로 넘기기만 한다 (예전 중계기 자리)
+ROLE_TEXT = {ROLE_AGENT: "프린터가 이 PC 에", ROLE_FORWARD: "프린터가 중앙 PC 에"}
+SESSION_CHECK_SECONDS = 60.0   # 중앙의 구성(프린터가 어디 있나)을 이만큼마다 다시 묻는다
 
 
 class CentralUnavailable(Exception):
@@ -556,6 +563,8 @@ class CentralLink:
         self.handled = 0           # 처리한 명령 수 (화면·시험용)
         # 중앙에 보냈다가 답을 못 받고 이 PC 에서 직접 뽑은 장의 열쇠 — 다시 붙으면 중앙에서 빼게 한다
         self.withdraw = collections.deque(maxlen=WITHDRAW_KEEP)
+        self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
+        self._session_at = 0.0
 
     # -- 상태 ---------------------------------------------------------------
     @property
@@ -565,6 +574,15 @@ class CentralLink:
     @property
     def connected(self):
         return self.state == "connected"
+
+    @property
+    def role(self):
+        """프린터가 어디에 있나 — agent(이 PC) · forward(중앙 PC, 넘기기만)."""
+        return ROLE_FORWARD if self.config.get(KEY_ROLE, ROLE_AGENT) == ROLE_FORWARD else ROLE_AGENT
+
+    @property
+    def forward_only(self):
+        return self.role == ROLE_FORWARD
 
     @property
     def target(self):
@@ -718,10 +736,13 @@ class CentralLink:
         session = threading.Event()   # 이번 연결의 끝 — 명령 스레드는 긴 폴링이 돌아오는 대로 이걸 보고 끝난다
         heartbeat = threading.Thread(target=self._heartbeat_loop, args=(gen, session), daemon=True,
                                      name="central-heartbeat")
-        commands = threading.Thread(target=self._command_loop, args=(gen, session), daemon=True,
-                                    name="central-commands")
         heartbeat.start()
-        commands.start()
+        # 넘기기만 하는 PC 는 지시를 받지 않는다 — 이 PC 의 프린터를 중앙이 쓰지 않는다
+        if not self.forward_only:
+            commands = threading.Thread(target=self._command_loop, args=(gen, session), daemon=True,
+                                        name="central-commands")
+            commands.start()
+        self.central_print_via, self._session_at = "", 0.0
         while self._current(gen) and not self._unauthorized.is_set():
             time.sleep(0.2)
         session.set()
@@ -776,19 +797,21 @@ class CentralLink:
         # 끝낸 명령을 **먼저** 적고 그다음 대기열을 읽는다 — 그래야 "after 에 있는 명령은 이 보고의
         # 대기열보다 먼저 윈도우로 넘어갔다"가 참이 된다 (중앙은 이것으로 '나왔다'를 판단한다)
         after = list(self.finished)
-        try:
-            printers = self.printers.report()
-            self._warned.discard("report")
-        except Exception as e:
-            self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
-            printers = []
+        printers = []
+        if not self.forward_only:   # 넘기기만 하는 PC 는 프린터를 알리지 않는다 — 중앙이 이 PC 의 프린터를 쓰지 않게
+            try:
+                printers = self.printers.report()
+                self._warned.discard("report")
+            except Exception as e:
+                self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
-                   "after": after, "mode": "real", "logs": logs}
+                   "after": after, "mode": "real", "logs": logs, "role": self.role}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
             self._send_withdrawals()
+            self._check_central_mode()
             return True
         except urllib.error.HTTPError as e:
             OUTBOX.put_back(logs)
@@ -801,6 +824,28 @@ class CentralLink:
             OUTBOX.put_back(logs)
             self._note(False, f"{type(e).__name__}: {e}")
         return False
+
+    def _check_central_mode(self):
+        """중앙의 구성(프린터가 어디 있나)을 가끔 묻고, 이 PC 의 선택과 안 맞으면 알린다. 옛 중앙은 답하지 않는다."""
+        if time.monotonic() - self._session_at < SESSION_CHECK_SECONDS and self.central_print_via:
+            return
+        self._session_at = time.monotonic()
+        try:
+            info = self.client.get_json("/session", timeout=5) or {}
+        except Exception:
+            return
+        via = str(info.get("print_via") or "")
+        if not via or via == self.central_print_via:
+            return
+        self.central_print_via = via
+        if via == "local" and not self.forward_only:
+            self._say("중앙이 '프린터가 중앙 PC 에' 구성입니다 — 이 PC 의 프린터는 쓰이지 않고, 인쇄는 중앙 PC 에서 나옵니다. "
+                      "중앙제어 탭에서 '프린터가 중앙 PC 에' 를 고르세요", logging.WARNING)
+        elif self.forward_only:
+            where = "중앙 PC 의 프린터" if via == "local" else "중앙이 고른 키오스크 PC 의 프린터"
+            self._say(f"이 PC 는 인쇄를 중앙으로 넘기기만 합니다 — {where}로 나옵니다")
+        else:
+            self._say("이 PC 의 프린터를 중앙이 씁니다 (중앙의 지시로 인쇄)")
 
     def note_direct_print(self, job_key):
         """중앙에 보냈다가 답을 못 받아 이 PC 에서 직접 뽑았다 — 다시 붙으면 중앙에 알려 그 장을 빼게 한다."""
@@ -1082,5 +1127,5 @@ __all__ = [
     "CentralLink", "CentralClient", "CentralUnavailable", "CentralRefused", "LocalPrinters",
     "get_link", "set_link", "kind_for_request", "central_job_status", "encode_multipart",
     "parse_beacon", "new_pair_code", "host_name_of", "normalize_url", "STATUS_TEXT",
-    "KEY_ENABLED", "KEY_URL", "KEY_TOKEN", "KEY_API_KEY", "KEY_HOST",
+    "KEY_ENABLED", "KEY_URL", "KEY_TOKEN", "KEY_API_KEY", "KEY_HOST", "KEY_ROLE", "ROLE_AGENT", "ROLE_FORWARD",
 ]

@@ -72,6 +72,8 @@ LOG_PER_BEAT = 50              # 신호 한 번에 싣는 경고 수 (중앙의 
 STATUS_TEXT = {
     "off": "꺼짐",
     "finding": "중앙을 찾는 중",
+    "joining": "연결 키로 붙는 중",
+    "key": "연결 키 확인 필요",
     "pairing": "연결 번호 대기",
     "connected": "연결됨",
     "disconnected": "연결 끊김",
@@ -84,6 +86,14 @@ KEY_TOKEN = "central_token"
 KEY_API_KEY = "central_api_key"
 KEY_HOST = "central_host"
 KEY_ROLE = "central_role"
+KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (예: K7Q2-M9XA) — 넣으면 번호 없이 붙는다
+KEY_DEVICE = "device_id"           # 이 PC 의 기기 ID — 같은 이름의 PC 가 둘이어도 중앙이 가린다
+KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, url}} — 행사장을 오가도 다시 붙이지 않게
+
+#: 연결 키 글자 — 중앙과 같다 (헷갈리는 0/O · 1/I/L 은 뺀다)
+JOIN_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+REDISCOVER_SECONDS = 45.0   # 저장된 주소에 이만큼 닿지 않으면 같은 네트워크에서 키의 중앙을 다시 찾는다
+JOIN_WRONG_WAIT = 30.0      # 키가 틀렸을 때 다시 묻기까지
 
 # 프린터가 어디에 있나 — 중앙제어 탭에서 고른다
 ROLE_AGENT = "agent"        # 이 PC 에: 이 PC 의 프린터를 중앙이 쓴다 (신호에 프린터를 싣고, 지시를 받아 인쇄)
@@ -160,6 +170,72 @@ def parse_beacon(data, sender_ip):
     return f"http://{sender_ip}:{port}"
 
 
+def parse_beacon_info(data, sender_ip):
+    """중앙의 방송이면 {url, id, name}, 아니면 None. id 는 연결 키의 앞 4자리 (옛 중앙은 없다)."""
+    url = parse_beacon(data, sender_ip)
+    if not url:
+        return None
+    info = json.loads(data.decode("utf-8"))
+    return {"url": url, "id": str(info.get("id") or ""), "name": str(info.get("name") or "")}
+
+
+def normalize_join_key(text):
+    """'k7q2 m9xa' · 'K7Q2M9XA' → 'K7Q2-M9XA'. 모양이 아니면 빈칸 (중앙과 같은 규칙)."""
+    raw = "".join(c for c in (text or "").upper() if c.isalnum())
+    if len(raw) != 8 or any(c not in JOIN_ALPHABET for c in raw):
+        return ""
+    return f"{raw[:4]}-{raw[4:]}"
+
+
+def pick_central(found, want_id="", remembered=()):
+    """들린 중앙들 중 붙을 곳. 키가 있으면 그 키의 중앙만, 없으면 예전에 붙었던 중앙, 그래도 없으면 하나뿐일 때만.
+
+    중앙이 둘 이상 들리는데 고를 근거가 없으면 None — 아무 데나 붙지 않는다 (층마다 중앙이 있는 행사장).
+    """
+    if want_id:
+        return next((f for f in found if f.get("id") == want_id), None)
+    known = next((f for f in found if f.get("id") and f["id"] in remembered), None)
+    if known:
+        return known
+    urls = {f["url"] for f in found}
+    return found[0] if len(urls) == 1 else None
+
+
+def find_centrals(timeout, stop=None, port=None, want_id="", settle=2.5):
+    """timeout 초 동안 중앙의 방송을 모은다 → [{url, id, name}]. 찾는 ID 가 들리면 바로, 아니면 첫 방송 뒤 settle 초 더 듣는다."""
+    port = DISCOVERY_PORT if port is None else port   # 기본값을 정의할 때 굳히지 않는다 — 포트를 바꾸면 따라가게
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("", port))
+    except OSError as e:
+        logger.warning("[중앙제어] 중앙 찾기 포트 %d 를 열 수 없습니다 (%s)", port, e)
+        sock.close()
+        return []
+    sock.settimeout(0.3)
+    deadline = time.monotonic() + timeout
+    found = {}
+    try:
+        while time.monotonic() < deadline and not (stop and stop.is_set()):
+            try:
+                data, (ip, _port) = sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            info = parse_beacon_info(data, ip)
+            if not info:
+                continue
+            found.setdefault(info["url"], info)
+            if want_id and info["id"] == want_id:
+                break
+            if not want_id and len(found) == 1:
+                deadline = min(deadline, time.monotonic() + settle)
+        return list(found.values())
+    finally:
+        sock.close()
+
+
 def central_job_status(status):
     """중앙의 작업 상태 → 이 프로그램의 `/print-jobs` 상태 (queued / printing / done / error)."""
     if status == "completed":
@@ -189,8 +265,9 @@ def encode_multipart(fields, file_field, filename, data, content_type="image/png
     return f"multipart/form-data; boundary={boundary}", out.getvalue()
 
 
-def listen_for_central(timeout, stop=None, port=DISCOVERY_PORT):
+def listen_for_central(timeout, stop=None, port=None):
     """timeout 초 동안 중앙의 UDP 방송을 기다려 주소를 돌려준다. 못 들으면 None."""
+    port = DISCOVERY_PORT if port is None else port
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -565,6 +642,11 @@ class CentralLink:
         self.withdraw = collections.deque(maxlen=WITHDRAW_KEEP)
         self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
         self._session_at = 0.0
+        self.device_id = self._ensure_device_id()
+        self.central_id = ""            # 지금 붙은 중앙의 ID (연결 키의 앞 4자리, 옛 중앙은 빈칸)
+        self._rediscover = False        # 저장된 주소 대신 한 번 방송으로 찾기
+        self._last_ok = 0.0
+        self._unreachable_since = 0.0   # 중앙 주소에 처음 닿지 않은 때 (붙기 전)
 
     # -- 상태 ---------------------------------------------------------------
     @property
@@ -583,6 +665,55 @@ class CentralLink:
     @property
     def forward_only(self):
         return self.role == ROLE_FORWARD
+
+    @property
+    def join_key(self):
+        return normalize_join_key(self.config.get(KEY_JOIN, "") or "")
+
+    def _ensure_device_id(self):
+        device = str(self.config.get(KEY_DEVICE, "") or "")
+        if len(device) < 8:
+            device = uuid.uuid4().hex[:16]
+            self.config.set(KEY_DEVICE, device)
+        return device
+
+    # -- 중앙마다 기억하는 토큰 ------------------------------------------------
+    def _centrals(self):
+        value = self.config.get(KEY_CENTRALS, {}) or {}
+        return dict(value) if isinstance(value, dict) else {}
+
+    def _token_for(self, central_id):
+        """이 중앙에 붙었던 토큰. 모르는 중앙(또는 ID 없는 옛 중앙)이면 마지막 토큰 — 틀리면 401 을 받고 다시 붙는다."""
+        known = self._centrals().get(central_id) if central_id else None
+        if isinstance(known, dict) and known.get("token"):
+            return known["token"]
+        return self.config.get(KEY_TOKEN, "") or ""
+
+    def _remember(self, token, host=None):
+        self.config.set(KEY_TOKEN, token)
+        if self.central_id:
+            centrals = self._centrals()
+            centrals[self.central_id] = {"token": token, "host": host or self.host,
+                                         "url": self.client.target if self.client else ""}
+            self.config.set(KEY_CENTRALS, centrals)
+
+    def _drop_token(self):
+        self.config.set(KEY_TOKEN, "")
+        if self.central_id:
+            centrals = self._centrals()
+            if centrals.pop(self.central_id, None) is not None:
+                self.config.set(KEY_CENTRALS, centrals)
+        if self.client:
+            self.client.token = ""
+
+    def _adopt_host(self, host):
+        """중앙이 정해 준 이름 — 같은 이름의 다른 PC 가 있으면 -2 · -3."""
+        host = host_name_of(host or "")
+        if host and host != self.host:
+            self._say(f"같은 이름의 PC 가 있어 중앙이 이 PC 를 '{host}' 로 부릅니다 (원래 {self.host})")
+            self.host = host
+            self.config.set(KEY_HOST, host)
+            self.on_event("host", host)
 
     @property
     def target(self):
@@ -634,10 +765,8 @@ class CentralLink:
         self._set_state("off")
 
     def forget_token(self):
-        """연결 해제 — 토큰을 버린다. 켜져 있으면 곧 새 번호를 띄운다."""
-        self.config.set(KEY_TOKEN, "")
-        if self.client:
-            self.client.token = ""
+        """연결 해제 — 토큰을 버린다. 켜져 있으면 연결 키로 다시 붙거나(키가 있으면) 새 번호를 띄운다."""
+        self._drop_token()
         self._unauthorized.set()
 
     # -- 실행 ---------------------------------------------------------------
@@ -649,10 +778,36 @@ class CentralLink:
                 url = self._find_url(gen)
                 if not url:
                     continue
-                self.client = self.client_factory(url, api_key=self.config.get(KEY_API_KEY, "") or "",
-                                                  token=self.config.get(KEY_TOKEN, "") or "")
+                api_key = self.config.get(KEY_API_KEY, "") or ""
+                self.client = self.client_factory(url, api_key=api_key, token="")
+                self.central_id, reachable = self._central_id_of(self.client)
+                key = self.join_key
+                if not reachable and key:
+                    # 주소에 닿지 않는다 — 저장된 주소면 행사장을 옮겼을 수 있다. 오래 안 되면 방송으로 키의 중앙을 찾는다
+                    if not self._unreachable_since:
+                        self._unreachable_since = time.monotonic()
+                    self._warn_once("unreachable", f"중앙({url})에 닿지 않습니다 — 계속 시도합니다")
+                    if time.monotonic() - self._unreachable_since > REDISCOVER_SECONDS:
+                        self._say(f"중앙 주소에 {int(REDISCOVER_SECONDS)}초 넘게 닿지 않아 같은 네트워크에서 키의 중앙을 찾습니다")
+                        self._rediscover = True
+                        self._unreachable_since = 0.0
+                    self._stop.wait(RETRY_SECONDS)
+                    continue
+                self._unreachable_since = 0.0
+                self._warned.discard("unreachable")
+                if key and reachable and not self.central_id:
+                    self._warn_once("old-central", "이 중앙은 연결 키를 모르는 옛 판입니다 — 연결 번호로 붙습니다")
+                if key and self.central_id and self.central_id != key[:4]:
+                    # 주소로 찾아간 중앙이 키의 중앙이 아니다 — 행사장을 옮겼는데 옛 주소가 저장돼 있는 경우
+                    self._warn_once("other-central", f"{url} 의 중앙은 연결 키({key[:4]}…)의 중앙이 아닙니다 — "
+                                                     "같은 네트워크에서 키의 중앙을 찾습니다")
+                    self._rediscover = True
+                    self._stop.wait(RETRY_SECONDS)
+                    continue
+                self.client.token = self._token_for(self.central_id)
                 if not self.client.token and not self.client.api_key:
-                    if not self._pair(gen):
+                    ok = self._join(gen) if key and self.central_id else self._pair(gen)
+                    if not ok:
                         continue
                 self._serve(gen)
         finally:
@@ -661,23 +816,51 @@ class CentralLink:
                 self._set_state("off")
             self._say("꺼짐")
 
+    def _central_id_of(self, client):
+        """(그 주소의 중앙 ID, 닿았는지). ID 는 연결 키의 앞 4자리 — 옛 중앙은 빈칸(404 지만 닿기는 했다)."""
+        try:
+            info = client.get_json("/central/info", timeout=5) or {}
+        except urllib.error.HTTPError:
+            return "", True
+        except Exception:
+            return "", False
+        return (str(info.get("id") or "") if isinstance(info, dict) else ""), True
+
     def _find_url(self, gen=None):
-        """config 의 주소, 없으면 방송을 듣는다. stop 이 서면 빈 문자열."""
+        """저장된 주소, 없으면(또는 그 주소에 오래 닿지 않으면) 방송을 듣는다. stop 이 서면 빈 문자열.
+
+        연결 키가 있으면 그 키의 중앙만 고른다 — 같은 네트워크에 중앙이 여럿이어도, 행사장을 옮겨도.
+        키가 없으면 예전에 붙었던 중앙, 그래도 없으면 하나만 들릴 때만 붙는다 (아무 데나 붙지 않게).
+        """
         gen = self._gen if gen is None else gen
-        url = normalize_url(self.config.get(KEY_URL, ""))
-        if url:
-            return url
+        saved = normalize_url(self.config.get(KEY_URL, ""))
+        rediscover, self._rediscover = self._rediscover, False
+        if saved and not rediscover:
+            return saved
         self._set_state("finding")
+        key = self.join_key
         if "finding" not in self._warned:
             self._warned.add("finding")
-            self._say(f"중앙 주소가 비어 있어 같은 네트워크에서 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초씩 계속)")
+            self._say("같은 네트워크에서 " + (f"연결 키의 중앙({key[:4]})을" if key else "중앙을")
+                      + f" 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초씩 계속)")
         started = time.monotonic()
-        found = listen_for_central(DISCOVERY_WAIT_SECONDS, self._stop)
+        heard = find_centrals(DISCOVERY_WAIT_SECONDS, self._stop, want_id=key[:4] if key else "")
+        pick = pick_central(heard, key[:4] if key else "", set(self._centrals()))
+        if not pick and len(heard) > 1 and self._current(gen):
+            names = ", ".join(f"{h.get('name') or '?'}({h['url']})" for h in heard)
+            self._warn_once("many-centrals", f"중앙이 여럿 들립니다 — {names}. 연결 키를 넣으면 그 중앙에 붙습니다")
+        found = pick["url"] if pick else ""
         if found:
             self._warned.discard("finding")
             self._warned.discard("no-beacon")
-            self._say(f"중앙을 찾았습니다 — {found}")
+            self._say(f"중앙을 찾았습니다 — {pick.get('name') or ''} {found}".replace("  ", " "))
+            if saved and found != saved:
+                # 저장해 둔 주소가 바뀌었다(행사장을 옮김 · 중앙 PC 의 주소가 바뀜) — 키로 확인한 새 주소로 바꿔 둔다
+                self.config.set(KEY_URL, found)
+                self._say(f"중앙 주소가 바뀌었습니다: {saved} → {found}")
             self.on_event("url", found)
+        elif saved:
+            found = saved   # 방송으로 못 찾았다 — 저장된 주소로 다시 해 본다
         elif self._current(gen):
             self._warn_once("no-beacon", "중앙의 방송이 들리지 않습니다 — 중앙이 켜져 있는지 보거나 주소를 직접 적어 주세요 "
                                          "(같은 PC 에 다른 인쇄 대행(kiosk.exe)이 돌고 있지 않은지도)")
@@ -685,6 +868,39 @@ class CentralLink:
             quick = time.monotonic() - started < 1.0
             self._stop.wait(DISCOVERY_WAIT_SECONDS if quick else RETRY_SECONDS)
         return found or ""
+
+    def _join(self, gen=None):
+        """연결 키로 붙는다 — 토큰과 중앙이 정한 PC 이름을 받으면 저장하고 True. 키를 지우거나 stop 이 서면 False."""
+        gen = self._gen if gen is None else gen
+        self._set_state("joining")
+        while self._current(gen):
+            key = self.join_key
+            if not key:
+                return False   # 키를 지웠다 — 연결 번호로
+            try:
+                answer = self.client.post_json("/agents/join", {
+                    "key": key, "host": self.host, "device_id": self.device_id, "version": AGENT_VERSION}, timeout=10)
+            except urllib.error.HTTPError as e:
+                detail = _http_detail(e)
+                self._set_state("key")
+                self._warn_once(f"join-{e.code}", f"연결 키로 붙지 못했습니다 — {detail}")
+                self._stop.wait(JOIN_WRONG_WAIT * (2 if e.code == 429 else 1))
+                continue
+            except Exception as e:
+                self._warn_once("join-net", f"중앙({self.client.target})에 닿지 않습니다 — {e}")
+                self._stop.wait(RETRY_SECONDS)
+                continue
+            token = (answer or {}).get("token")
+            if not token:
+                self._stop.wait(RETRY_SECONDS)
+                continue
+            self._warned.difference_update({"join-403", "join-429", "join-net"})
+            self._adopt_host((answer or {}).get("host"))
+            self.client.token = token
+            self._remember(token, self.host)
+            self._say(f"연결 키로 붙었습니다 — 이 PC: {self.host}")
+            return True
+        return False
 
     def _pair(self, gen=None):
         """연결 번호 절차 — 토큰을 받을 때까지. 받으면 저장하고 True, stop 이 서면 False."""
@@ -700,7 +916,8 @@ class CentralLink:
                 reachable = None
             try:
                 self.client.post_json("/agents/pair/offer", {
-                    "host": self.host, "code": code, "ip": self._local_ip(), "version": AGENT_VERSION}, timeout=10)
+                    "host": self.host, "code": code, "ip": self._local_ip(), "version": AGENT_VERSION,
+                    "device_id": self.device_id}, timeout=10)
             except Exception as e:
                 if reachable is not False:
                     self._say(f"중앙({self.client.target})에 닿지 않습니다 — {e} (닿으면 연결 번호를 띄웁니다)", logging.WARNING)
@@ -718,8 +935,9 @@ class CentralLink:
                 info = None
             token = info.get("token") if isinstance(info, dict) and info.get("paired") else None
             if token:
+                self._adopt_host(info.get("host"))   # 같은 이름의 PC 가 있으면 중앙이 -2 를 붙여 준다
                 self.client.token = token
-                self.config.set(KEY_TOKEN, token)
+                self._remember(token, self.host)
                 self._set_code("")
                 self._say(f"연결 번호로 등록됨 — 이 PC: {self.host}")
                 return True
@@ -743,8 +961,15 @@ class CentralLink:
                                         name="central-commands")
             commands.start()
         self.central_print_via, self._session_at = "", 0.0
+        self._last_ok = time.monotonic()
         while self._current(gen) and not self._unauthorized.is_set():
             time.sleep(0.2)
+            if (self.join_key and normalize_url(self.config.get(KEY_URL, "")) and not self.connected
+                    and time.monotonic() - self._last_ok > REDISCOVER_SECONDS):
+                # 저장된 주소에 오래 닿지 않는다 — 행사장을 옮겼을 수 있다. 같은 네트워크에서 키의 중앙을 찾는다
+                self._say(f"저장된 중앙 주소에 {int(REDISCOVER_SECONDS)}초 넘게 닿지 않아 같은 네트워크에서 다시 찾습니다")
+                self._rediscover = True
+                break
         session.set()
         # 신호 스레드만 기다린다(길어야 한 번의 요청). 명령 스레드의 긴 폴링(최대 35초)은 기다리지 않는다 —
         # 예전엔 그걸 기다려서 끄고 다시 켜면 20초 넘게 안 켜졌다
@@ -757,14 +982,16 @@ class CentralLink:
             except Exception:
                 pass
         if self._unauthorized.is_set() and self._current(gen):
-            self._say("연결이 해제되었습니다 — 토큰을 버리고 새 연결 번호를 냅니다", logging.WARNING)
-            self.config.set(KEY_TOKEN, "")
-            self.client.token = ""
+            self._say("연결이 해제되었습니다 — 토큰을 버리고 " + ("연결 키로 다시 붙습니다" if self.join_key
+                                                             else "새 연결 번호를 냅니다"), logging.WARNING)
+            self._drop_token()
             if self.client.api_key:
                 self._warn_once("api-key", "API 키가 중앙과 다릅니다 — config.json 의 central_api_key 를 확인하세요")
                 self._stop.wait(30.0)   # 사람이 고칠 때까지 천천히
 
     def _note(self, ok, why=""):
+        if ok:
+            self._last_ok = time.monotonic()
         if ok != self._connected:
             if ok:
                 self._say(f"연결됨 — {self.client.target} · 이 PC: {self.host}")
@@ -806,7 +1033,7 @@ class CentralLink:
                 self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
-                   "after": after, "mode": "real", "logs": logs, "role": self.role}
+                   "after": after, "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
@@ -1128,4 +1355,5 @@ __all__ = [
     "get_link", "set_link", "kind_for_request", "central_job_status", "encode_multipart",
     "parse_beacon", "new_pair_code", "host_name_of", "normalize_url", "STATUS_TEXT",
     "KEY_ENABLED", "KEY_URL", "KEY_TOKEN", "KEY_API_KEY", "KEY_HOST", "KEY_ROLE", "ROLE_AGENT", "ROLE_FORWARD",
+    "KEY_JOIN", "KEY_DEVICE", "KEY_CENTRALS", "normalize_join_key", "pick_central", "find_centrals", "parse_beacon_info",
 ]

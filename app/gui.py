@@ -644,6 +644,18 @@ class PrinterAPILauncher:
         ctk.CTkButton(row2, text="저장", command=self._save_central_url, font=font,
                       fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
         ctk.CTkLabel(row2, text="이 PC 이름:", font=font).pack(side='left', padx=(16, 4))
+        # 연결 키 — 중앙 PC 대시보드(설정 탭)에 보이는 키. 넣으면 번호를 칠 필요 없이 붙는다
+        row_key = ctk.CTkFrame(frame, fg_color="transparent")
+        row_key.pack(fill='x', padx=10, pady=(0, 4))
+        ctk.CTkLabel(row_key, text="연결 키:", font=font).pack(side='left', padx=(0, 4))
+        self.central_key_var = tk.StringVar(value=self.config.get(central.KEY_JOIN, "") or "")
+        ctk.CTkEntry(row_key, textvariable=self.central_key_var, font=ctk.CTkFont(family="Consolas", size=14),
+                     width=140, placeholder_text="K7Q2-M9XA").pack(side='left', padx=2)
+        ctk.CTkButton(row_key, text="저장", command=self._save_central_key, font=font,
+                      fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
+        ctk.CTkLabel(row_key, text="중앙 PC 대시보드의 설정 탭에 보이는 키 — 넣으면 번호 없이 붙고, 주소도 저절로 찾습니다",
+                     font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=360,
+                     justify='left').pack(side='left', padx=(8, 0))
         ctk.CTkLabel(row2, textvariable=self.central_host_var, font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
                      text_color="#5599FF").pack(side='left')
 
@@ -667,6 +679,22 @@ class PrinterAPILauncher:
                  "[속성]에서 용지를 정해 두면 중앙에서 그 종류로 저절로 지정됩니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
         ).pack(side='left', padx=(12, 0))
+
+    def _save_central_key(self):
+        text = self.central_key_var.get().strip()
+        key = central.normalize_join_key(text)
+        if text and not key:
+            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA' 처럼 8글자입니다 (영문 대문자 · 숫자).\n"
+                                           "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
+            return
+        self.central_key_var.set(key)
+        if key == (self.config.get(central.KEY_JOIN, "") or ""):
+            return
+        self.config.set(central.KEY_JOIN, key)
+        self._append_log(f"연결 키 저장: {key[:4] + '-····' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
+        if self.central_link and self.central_enabled_var.get():
+            self.central_link.stop(timeout=1.0)
+            self.central_link.start()
 
     def _refresh_central_role_hint(self):
         forward = self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
@@ -714,8 +742,8 @@ class PrinterAPILauncher:
     def _on_central_forget(self):
         if not self.central_link:
             return
-        if not messagebox.askyesno("연결 해제", "중앙과의 연결(토큰)을 지우고 새 연결 번호를 받을까요?\n"
-                                            "중앙 대시보드에서 다시 번호를 쳐야 합니다."):
+        if not messagebox.askyesno("연결 해제", "중앙과의 연결(토큰)을 지울까요?\n"
+                                            "연결 키가 있으면 곧 다시 붙고, 없으면 새 연결 번호를 띄웁니다."):
             return
         self.central_link.forget_token()
         self._append_log("중앙 연결을 지웠습니다 — 켜져 있으면 곧 새 연결 번호가 뜹니다.\n")
@@ -733,7 +761,7 @@ class PrinterAPILauncher:
         """CentralLink 의 상태 변화를 화면에 (GUI 스레드에서)."""
         if kind == "state":
             colors = {"connected": "#4CAF50", "disconnected": "#f44336", "pairing": "#FFC107",
-                      "finding": "#FFC107", "off": "gray"}
+                      "finding": "#FFC107", "joining": "#FFC107", "key": "#f44336", "off": "gray"}
             self.central_state_dot.configure(text_color=colors.get(value, "gray"))
             self.central_state_text.configure(text=central.STATUS_TEXT.get(value, value))
             if value == "off":
@@ -756,6 +784,8 @@ class PrinterAPILauncher:
                 self.central_code_frame.pack_forget()
         elif kind == "url":
             self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)
+        elif kind == "host":
+            self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름
 
     def _build_kiosk_tab(self, parent):
         # 키오스크 설정 프레임

@@ -245,6 +245,11 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
         job = link.forward_print(data, filename or "card.png", kind=kind, name=name, ref=ref,
                                  source=f"{printer or 'kiosk'}-{link.host}", content_type=content_type, tag=tag)
     except central.CentralRefused as e:
+        if e.status == 409 and e.reason == "before-reset" and key:
+            # 중앙이 초기화되기 전에 이미 받은 장 — 오류로 돌려주면 사이트가 다시 인쇄를 연다. '모름' 으로 운영자에게
+            meta = _get_outbox().note(key, {"state": "unknown", "filename": filename or "card.png",
+                                            "error": "중앙이 초기화되기 전에 받은 장입니다 — 나왔는지 직접 확인하세요"})
+            return _held_answer(meta)
         raise HTTPException(status_code=e.status if e.status in (400, 409, 413) else 502,
                             detail=f"중앙이 거절했습니다: {e.detail}")
     except central.CentralUnavailable as e:
@@ -345,11 +350,17 @@ def _hold(tmp_path, filename, printer, kind, name, ref, tag, why, maybe=False):
         # maybe: 중앙이 받았을 수도 있다 — 끝내 못 보내도 '실패' 가 아니라 '모름' (실패로 두면 다시 인쇄를 불러 두 장)
         meta = _get_outbox().put(tag["job_key"], data, {
             "filename": filename or "card.png", "printer": printer or "", "kind": kind or "", "name": name or "",
-            "ref": ref or "", "tag": tag, "forward": bool(link and link.forward_only), "maybe": bool(maybe)})
+            "ref": ref or "", "tag": tag, "forward": bool(link and link.forward_only), "maybe": bool(maybe),
+            "central_id": _central_id(link)})
     except OSError as e:
         raise HTTPException(status_code=503, detail=f"중앙에 닿지 않고 보낼 줄도 쓸 수 없습니다 — {e}")
     logger.warning("[중앙제어] 중앙에 넘기지 못해 보낼 줄에 넣었습니다 — 같은 열쇠로 다시 보냅니다 (%s)", why)
     return _held_answer(meta)
+
+
+def _central_id(link):
+    cid = getattr(link, "central_id", "") if link is not None else ""
+    return cid if isinstance(cid, str) else ""
 
 
 def _held_answer(meta):
@@ -389,6 +400,11 @@ def _send_held(meta, image_path):
     link = central.get_link()
     age = _get_outbox().age(meta)
     forward_only = bool(link.forward_only) if link else bool(meta.get("forward"))
+    held_for = meta.get("central_id") or ""
+    now_id = _central_id(link)
+    if held_for and now_id and held_for != now_id:
+        # 다른 중앙으로 바뀌었다 — 앞 중앙이 받았을 수 있는 장을 새 중앙에 보내면 두 장. 끝을 모르는 장으로
+        return {"state": "unknown", "error": f"중앙이 바뀌어({held_for} → {now_id}) 보내지 않았습니다 — 앞 중앙에서 나왔는지 확인하세요"}
     if link is not None and link.enabled and link.connected:
         with open(image_path, "rb") as f:
             data = f.read()
@@ -424,6 +440,17 @@ def _send_held(meta, image_path):
         maybe_now = None
     no_local = None
     if not forward_only and age >= OUTBOX_LOCAL_AFTER and not meta.get("no_local"):
+        if maybe_now:
+            return maybe_now   # 방금 보낸 것이 닿았을 수도 있다 — 이번 차례엔 직접 뽑지 않는다 (중앙이 받는 중일 수 있다)
+        if link is not None and link.enabled and link.connected:
+            # 직접 뽑기 전에 중앙에 묻는다 — 받아 두었으면 직접 뽑지 않는다 (예전엔 묻지 않고 뽑아 'late' 두 장)
+            state, job = central.lookup_by_key(link, meta.get("key") or "")
+            if state == "found":
+                return {"state": "sent", "print_no": int(job.get("print_no") or 0), "kind": job.get("kind")}
+            if state == "before-reset":
+                return {"state": "sent", "print_no": 0, "before_reset": True}
+            if state != "unknown":
+                return None   # 받는 중이거나 묻지 못했다 — 다음 차례에
         done = _print_held_here(meta, image_path, link)
         if done:
             return done
@@ -506,6 +533,15 @@ def _take_print(file, printer, kind, name, ref, tag):
                 return answer
             raise
         job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob)
+        if tag.get("job_key"):
+            link = central.get_link()
+            if link is not None and link.enabled:
+                # 중앙제어가 켜진 채 이 PC 에서 뽑았다 — 다시 켜져 Once(메모리)를 잊어도 열쇠로 찾게 (사이트는 30분 따라간다)
+                try:
+                    _get_outbox().note(tag["job_key"], {"state": "local", "local_job": job_id,
+                                                         "filename": file.filename or "card.png"})
+                except OSError:
+                    pass
     except QueueFull as e:
         if tmp_path:
             try:
@@ -551,6 +587,10 @@ def get_print_job_by_key(job_key: str):
         return JSONResponse(status_code=202, content={"job_id": None, "status": "processing"})
     if state == "before-reset":
         return {"job_id": None, "status": "unknown"}
+    link = central.get_link()
+    if state is None and link is not None and link.enabled:
+        # 중앙에 아직 못 붙었거나 못 물었다 — '받은 적 없음' 이 아니다 (404 면 사이트가 다시 인쇄를 연다). 다시 물으라고
+        raise HTTPException(status_code=503, detail="중앙에 물어보지 못했습니다 — 잠시 뒤 다시 물어 주세요")
     raise HTTPException(status_code=404, detail="그 열쇠의 인쇄를 받은 적이 없습니다.")
 
 

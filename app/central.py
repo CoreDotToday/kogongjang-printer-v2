@@ -1090,6 +1090,7 @@ class CentralLink:
                 self._warned.discard("report")
             except Exception as e:
                 self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
+                printers = None   # '없음' 이 아니라 '못 읽음' — 중앙은 지난 목록을 그대로 둔다 (빈 목록이면 후보가 0대)
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
                    "after": after, "failed": failed, "spooling": spooling, "acks": True, "boot": self.boot,
@@ -1286,7 +1287,9 @@ class CentralLink:
                 self.journal.finish(cmd_id, False)
                 self._say(f"늦게 넘기던 장이 실패했습니다 — {job.get('error') or ''}", logging.WARNING)
                 return
-            self._stop.wait(1.0)
+            time.sleep(1.0)   # _stop 은 중앙제어를 끄면 켜진 채라 기다리지 않고 돌아온다 — 쉬지 않고 돌던 것
+        self._say(f"오래 넘기지 못한 장({job_id})이 있습니다 — 중앙에는 '확인 필요' 로 남습니다. 프린터를 확인하세요",
+                  logging.WARNING)
 
     ACK_RETRY_SECONDS = 2.0
 
@@ -1509,7 +1512,9 @@ class Journal:
         self.finished = collections.deque([str(i) for i in data.get("finished", [])][-keep:], maxlen=keep)
         self.failed = collections.deque([str(i) for i in data.get("failed", [])][-keep:], maxlen=keep)
         self.spooling = collections.deque([str(i) for i in data.get("spooling", [])][-keep:], maxlen=keep)
-        self.withdraw = collections.deque([str(i) for i in data.get("withdraw", [])][-keep:], maxlen=keep)
+        # '빼 달라' 는 따로 넉넉히 — 끝낸 지시 수(50)로 자르면 오래 끊긴 동안 직접 뽑은 장의 열쇠가 소리 없이 빠졌다
+        self.withdraw = collections.deque([str(i) for i in data.get("withdraw", [])][-WITHDRAW_KEEP:],
+                                          maxlen=WITHDRAW_KEEP)
 
     def _save(self):
         if not self.path:
@@ -1551,6 +1556,8 @@ class Journal:
             self._save()
 
     def note_withdraw(self, job_key):
+        if job_key and len(self.withdraw) >= WITHDRAW_KEEP and job_key not in self.withdraw:
+            logger.warning("[중앙제어] '빼 달라' 가 %d개를 넘어 가장 오래된 것을 버립니다 — %s", WITHDRAW_KEEP, self.withdraw[0])
         with self._lock:
             if job_key and job_key not in self.withdraw:
                 self.withdraw.append(job_key)

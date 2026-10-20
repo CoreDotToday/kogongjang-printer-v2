@@ -172,5 +172,82 @@ class CentralStatusTest(unittest.TestCase):
         link.client.get_json.assert_not_called()
 
 
+class SecondPassTest(unittest.TestCase):
+    """다시 분석 2차 — 보낼 줄 · 열쇠로 찾기 · 직접 뽑기 전에 묻기."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.image = os.path.join(self.folder, "x.bin")
+        with open(self.image, "wb") as f:
+            f.write(png())
+
+    def meta(self, age, **extra):
+        return {"key": "k", "filename": "x.png", "created": time.time() - age, "forward": False,
+                "tag": {"job_key": "k"}, "kind": "card", **extra}
+
+    def test_a_held_card_is_not_printed_here_when_the_central_already_has_it(self):
+        link = mock.Mock(enabled=True, connected=True, forward_only=False, host="A", central_id="K7Q2")
+        link.forward_print.side_effect = central.CentralUnavailable("refused", maybe_received=False)
+        with mock.patch.object(central, "get_link", return_value=link), \
+                mock.patch.object(central, "lookup_by_key", return_value=("found", {"print_no": 9, "kind": "photocard"})), \
+                mock.patch.object(api, "_print_held_here") as here:
+            update = api._send_held(self.meta(api.OUTBOX_LOCAL_AFTER + 1), self.image)
+        here.assert_not_called()
+        self.assertEqual(update["state"], "sent")
+        self.assertEqual(update["print_no"], 9)
+
+    def test_no_local_print_right_after_a_maybe_received_resend(self):
+        link = mock.Mock(enabled=True, connected=True, forward_only=False, host="A", central_id="K7Q2")
+        link.forward_print.side_effect = central.CentralUnavailable("timed out", maybe_received=True)
+        with mock.patch.object(central, "get_link", return_value=link), \
+                mock.patch.object(api, "_print_held_here") as here:
+            update = api._send_held(self.meta(api.OUTBOX_LOCAL_AFTER + 1), self.image)
+        here.assert_not_called()                                    # 방금 보낸 것이 닿았을 수 있다 — 이번 차례엔 뽑지 않는다
+        self.assertEqual(update, {"maybe": True})
+
+    def test_a_card_held_for_another_central_is_not_sent_to_this_one(self):
+        link = mock.Mock(enabled=True, connected=True, forward_only=True, host="F", central_id="NEW1")
+        with mock.patch.object(central, "get_link", return_value=link):
+            update = api._send_held(self.meta(5, central_id="OLD1"), self.image)
+        link.forward_print.assert_not_called()
+        self.assertEqual(update["state"], "unknown")
+
+    def test_a_waiting_card_without_its_picture_ends_as_unknown(self):
+        box = outbox.Outbox(os.path.join(self.folder, "box"), lambda m, p: None)
+        box.put("k", png(), {"filename": "x.png"})
+        os.remove(box._paths("k")[1])                               # 지우는 사이 꺼졌던 옛 판
+        box.run_once()
+        self.assertEqual(box.get("k")["state"], "unknown")          # 예외로 영영 멈추지 않는다
+
+    def test_by_key_does_not_say_never_received_when_it_could_not_ask(self):
+        from fastapi import HTTPException
+
+        link = mock.Mock(enabled=True, connected=False)
+        box = outbox.Outbox(tempfile.mkdtemp(), lambda m, p: None)
+        with mock.patch.object(api, "_once", api.Once()), mock.patch.object(api, "_outbox", box), \
+                mock.patch.object(central, "get_link", return_value=link):
+            with self.assertRaises(HTTPException) as caught:
+                api.get_print_job_by_key("k")
+        self.assertEqual(caught.exception.status_code, 503)        # 404 면 사이트가 다시 인쇄를 연다
+
+    def test_a_direct_before_reset_answer_is_unknown_not_an_error(self):
+        link = mock.Mock(enabled=True, connected=True, forward_only=False, central_id="K7Q2")
+        link.forward_print.side_effect = central.CentralRefused(409, "초기화 전", "before-reset")
+        card = os.path.join(self.folder, "c.png")
+        with open(card, "wb") as f:
+            f.write(png())
+        box = outbox.Outbox(os.path.join(self.folder, "box3"), lambda m, p: None)
+        with mock.patch.object(central, "get_link", return_value=link), mock.patch.object(api, "_outbox", box):
+            answer = api._forward_to_central(card, "c.png", None, "card", "", "", {"job_key": "k"})
+            self.assertEqual(answer["job_id"], "pending-k")
+            self.assertEqual(api._held_status("k")["status"], "unknown")
+
+    def test_the_withdraw_list_keeps_more_than_the_finished_list(self):
+        j = central.Journal(os.path.join(self.folder, "journal.json"), keep=central.FINISHED_KEEP)
+        for i in range(central.FINISHED_KEEP + 30):
+            j.note_withdraw(f"k{i}")
+        self.assertEqual(len(j.withdraw), central.FINISHED_KEEP + 30)   # 50개에서 소리 없이 잘리지 않는다
+
+
 if __name__ == "__main__":
     unittest.main()

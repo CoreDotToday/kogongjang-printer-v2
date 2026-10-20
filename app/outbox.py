@@ -110,6 +110,19 @@ class Outbox:
         self._wake()
         return dict(meta)
 
+    def note(self, key, meta):
+        """그림 없이 끝난 기록만 남긴다 (이미 있으면 그대로). 하루 뒤 지운다."""
+        with self._lock:
+            if key in self._items:
+                return dict(self._items[key])
+            meta = {**meta, "key": key, "created": self.clock(), "done_at": self.clock(), "size": 0, "attempts": 0}
+            try:
+                self._save(meta)
+            except OSError as e:
+                logger.warning("[보낼 줄] 기록을 남기지 못했습니다: %s", e)
+            self._items[key] = meta
+            return dict(meta)
+
     def get(self, key):
         with self._lock:
             meta = self._items.get(key)
@@ -137,6 +150,18 @@ class Outbox:
         """기다리는 장을 오래된 것부터 한 번씩 보내 본다 (시험이 직접 부른다)."""
         for meta in self.waiting():
             _, image = self._paths(meta["key"])
+            if not os.path.exists(image):
+                # 그림이 없다 (지우는 사이 꺼졌던 옛 판) — 보낼 수 없다. 끝을 모르는 장으로 남긴다
+                update = {"state": "unknown", "error": "보낼 그림이 없어졌습니다 — 나왔는지 직접 확인하세요"}
+                with self._lock:
+                    current = self._items.get(meta["key"])
+                    if current is not None and current.get("state") == "waiting":
+                        current.update(update, done_at=self.clock())
+                        try:
+                            self._save(current)
+                        except OSError:
+                            pass
+                continue
             try:
                 update = self.send(meta, image)
             except Exception:
@@ -147,18 +172,22 @@ class Outbox:
                 if current is None or current.get("state") != "waiting":
                     continue
                 current["attempts"] = int(current.get("attempts") or 0) + 1
+                done = False
                 if update:
                     current.update(update)
                     if current.get("state") != "waiting":
                         current["done_at"] = self.clock()
-                        try:
-                            os.remove(image)
-                        except OSError:
-                            pass
+                        done = True
                 try:
                     self._save(current)
                 except OSError as e:
                     logger.warning("[보낼 줄] 상태를 저장하지 못했습니다: %s", e)
+                    done = False   # 그림을 지우지 않는다 — 다시 켜졌을 때 '보낼 차례' 인데 그림이 없게 되지 않게
+                if done:
+                    try:
+                        os.remove(image)
+                    except OSError:
+                        pass
         with self._lock:
             self._forget_old()
 

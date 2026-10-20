@@ -249,5 +249,34 @@ class SecondPassTest(unittest.TestCase):
         self.assertEqual(len(j.withdraw), central.FINISHED_KEEP + 30)   # 50개에서 소리 없이 잘리지 않는다
 
 
+class CancelCommandTest(unittest.TestCase):
+    """중앙이 강행 재출력한 장의 원래 장 — 이 PC 의 윈도우 대기열에서 지운다 (걸려 멈춘 장이 고친 뒤 또 나오지 않게)."""
+
+    def test_the_cancel_command_deletes_the_document_and_reports_it(self):
+        deleted = []
+
+        class Printers:
+            def report(self):
+                return []
+
+            def cancel_document(self, printer, title):
+                deleted.append((printer, title))
+                return 1
+
+        tmp = tempfile.mkdtemp()
+        link = CentralLink(Cfg(os.path.join(tmp, "config.json")), Printers())
+        link.client = mock.Mock(target="http://c")
+        link.client.post_json.return_value = {}
+        link._local_ip = lambda: ""
+        link.handle({"id": "cx", "type": "cancel", "printer": "P", "title": "card-0001"})
+        deadline = time.monotonic() + 3
+        while not link.client.post_json.called and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(deleted, [("P", "card-0001")])
+        payload = link.client.post_json.call_args[0][1]
+        self.assertTrue(payload["ok"])
+        self.assertIn("지움", payload["result"])
+
+
 if __name__ == "__main__":
     unittest.main()

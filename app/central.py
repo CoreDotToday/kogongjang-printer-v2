@@ -548,6 +548,21 @@ class LocalPrinters:
             base = devmode.default_devmode(printer)
         return devmode.with_paper(base, match["id"], paper)
 
+    def cancel_document(self, printer, title):
+        """그 프린터의 윈도우 대기열에서 문서 이름이 title 인 작업을 지운다. 지운 수."""
+        import win32print
+
+        n = 0
+        handle = win32print.OpenPrinter(printer, {"DesiredAccess": win32print.PRINTER_ALL_ACCESS})
+        try:
+            for job in win32print.EnumJobs(handle, 0, 999, 1) or []:
+                if str(job.get("pDocument") or "") == title:
+                    win32print.SetJob(handle, job["JobId"], 0, None, win32print.JOB_CONTROL_DELETE)
+                    n += 1
+        finally:
+            win32print.ClosePrinter(handle)
+        return n
+
     def print_file(self, path, printer, title, paper="", offset=None,
                    queue_wait=QUEUE_WAIT_SECONDS, wait=PRINT_WAIT_SECONDS):
         """이 PC 의 인쇄 큐로 넣고 윈도우에 넘어갈 때까지 기다린다. 결과 문자열은 중앙 장부의 모양.
@@ -1200,6 +1215,10 @@ class CentralLink:
 
     def _dispatch(self, command):
         """지시를 그 프린터의 줄에. 같은 프린터의 지시는 온 순서대로, 다른 프린터의 지시는 따로 돈다."""
+        if command.get("type") == "cancel":
+            # 지우기는 줄을 기다리지 않는다 — 그 프린터의 줄이 막혀 있을 때 쓰는 것이다
+            threading.Thread(target=self.handle, args=(command,), daemon=True, name="central-cancel").start()
+            return
         printer = str(command.get("printer") or "")
         with self._lanes_lock:
             lane = self._lanes.get(printer)
@@ -1241,6 +1260,8 @@ class CentralLink:
                 result = self._do_print(command)
             elif kind == "test-print":
                 result = self._do_test_print(command)
+            elif kind == "cancel":
+                result = self._do_cancel(command)
             else:
                 raise ValueError(f"모르는 명령: {kind!r}")
             ok, error = True, ""
@@ -1356,6 +1377,18 @@ class CentralLink:
             raise CommandFailed("queue", e)
         except Exception as e:
             raise CommandFailed("spool", e)
+
+    def _do_cancel(self, command):
+        """중앙이 강행 재출력한 장의 원래 장 — 이 PC 의 윈도우 대기열에서 지운다 (걸려 멈춘 장이 고친 뒤 또 나오지 않게)."""
+        printer = str(command["printer"])
+        title = str(command.get("title") or "")
+        cancel = getattr(self.printers, "cancel_document", None)
+        if cancel is None or not title:
+            raise RuntimeError("이 판은 윈도우 대기열에서 지우지 못합니다")
+        n = cancel(printer, title)
+        self._say(f"중앙의 지시로 {printer} 의 {title} 을 윈도우 대기열에서 {'지웠습니다' if n else '찾지 못했습니다'}",
+                  logging.WARNING if n else logging.INFO)
+        return f"지움 {n}장" if n else "없음"
 
     def _do_test_print(self, command):
         printer = str(command["printer"])

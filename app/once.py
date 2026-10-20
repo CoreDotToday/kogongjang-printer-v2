@@ -31,6 +31,14 @@ class Once:
         for key in [k for k, v in self._items.items() if v["done"].is_set() and now - v["at"] > self.keep]:
             del self._items[key]
 
+    def lookup(self, key):
+        """그 열쇠의 끝난 답 (받은 적 없거나 아직 처리 중이거나 실패했으면 None)."""
+        with self._lock:
+            item = self._items.get(key)
+        if item and item["done"].is_set() and item["ok"]:
+            return item["result"]
+        return None
+
     def run(self, key, work):
         """(결과, 다시 온 것인지). 열쇠가 없으면 늘 새로 한다. work 가 예외를 던지면 그 열쇠는 잊는다 — 다시 받는다."""
         if not key:

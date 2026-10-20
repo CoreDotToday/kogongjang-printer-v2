@@ -488,6 +488,18 @@ def _take_print(file, printer, kind, name, ref, tag):
     }
 
 
+@api.get("/print-jobs/by-key/{job_key}")
+def get_print_job_by_key(job_key: str):
+    """사이트의 열쇠(job_key)로 — 보내는 중에 화면이 닫혀 작업 번호를 못 받은 장을 사이트가 찾는다. 모르면 404."""
+    found = _once.lookup(job_key)
+    if found:
+        return {"job_id": found.get("job_id"), "status": found.get("status")}
+    held = _get_outbox().get(job_key)
+    if held is not None:
+        return {"job_id": f"pending-{job_key}", "status": "queued"}
+    raise HTTPException(status_code=404, detail="그 열쇠의 인쇄를 받은 적이 없습니다.")
+
+
 @api.get("/print-jobs/{job_id}")
 def get_print_job(job_id: str):
     """인쇄 작업 상태 조회 (queued/printing/done/error). `central-<번호>` 는 중앙 큐의 작업."""

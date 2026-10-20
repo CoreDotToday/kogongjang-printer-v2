@@ -117,5 +117,21 @@ class MaybeReceivedTest(unittest.TestCase):
             self.assertEqual(caught.exception.maybe_received, maybe, reason)
 
 
+class ByKeyTest(unittest.TestCase):
+    def test_the_site_can_find_a_card_by_its_key(self):
+        from fastapi import HTTPException
+
+        folder = tempfile.mkdtemp()
+        box = outbox.Outbox(folder, lambda m, p: None)
+        box.put("held-1", png(), {"filename": "a.png"})
+        with mock.patch.object(api, "_outbox", box), mock.patch.object(api, "_once", api.Once()):
+            api._once.run("done-1", lambda: {"job_id": "central-7", "status": "queued"})
+            self.assertEqual(api.get_print_job_by_key("done-1")["job_id"], "central-7")
+            self.assertEqual(api.get_print_job_by_key("held-1")["job_id"], "pending-held-1")
+            with self.assertRaises(HTTPException) as caught:
+                api.get_print_job_by_key("never")
+            self.assertEqual(caught.exception.status_code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()

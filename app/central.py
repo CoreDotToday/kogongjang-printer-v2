@@ -1079,6 +1079,7 @@ class CentralLink:
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
                    "after": after, "failed": failed, "spooling": spooling, "acks": True, "boot": self.boot,
+                   "outbox": _outbox_stats(),
                    "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
@@ -1135,6 +1136,9 @@ class CentralLink:
                     self._warn_once("withdraw", "중앙이 옛 판이라 직접 뽑은 장을 중앙에서 빼지 못합니다 — 두 장 나갔는지 확인하세요")
                     for k in list(self.withdraw):
                         self.journal.drop_withdraw(k)
+                elif 400 <= e.code < 500 and e.code not in (401, 403, 408, 429):
+                    self.journal.drop_withdraw(key)   # 다시 보내도 같은 답 — 버리고 다음 열쇠로
+                    continue
                 return
             except Exception:
                 return   # 다음 신호 때 다시
@@ -1212,7 +1216,9 @@ class CentralLink:
         kind = command.get("type")
         if command.get("ack") and cmd_id and not self._ack(cmd_id):
             # 늦게 도착한 지시 — 중앙은 확인을 기다리다 이 장을 다른 프린터로 보냈다. 뽑으면 두 장이다
-            self._say(f"지시 {kind} 를 버립니다 — 중앙이 받았다는 확인을 기다리다 다른 프린터로 보냈습니다", logging.WARNING)
+            no = command.get("print_no")
+            self._say(f"지시 {kind}{f' #{int(no):04d}' if no else ''} 를 버립니다 — 중앙이 받았다는 확인을 기다리다 다른 프린터로 "
+                      "보냈습니다", logging.WARNING)
             return
         stage = ""
         try:
@@ -1249,6 +1255,8 @@ class CentralLink:
             except urllib.error.HTTPError as e:
                 if e.code in (409, 401, 403):
                     return False
+                if e.code in (404, 405):
+                    return True   # 확인을 모르는 중앙(판이 섞임) — 그 중앙은 확인을 기다리지 않는다
             except Exception:
                 pass
             if self._stop.is_set():
@@ -1284,7 +1292,8 @@ class CentralLink:
         title = str(command.get("title") or f"card-{print_no:04d}")
         self._say(f"지시 — #{print_no:04d} 을(를) {printer} 로")
         try:
-            data = self.client.download(f"/jobs/{print_no}/image", timeout=60)  # 스티커는 20MB 가 넘는다
+            # 지시 id 를 함께 — 그 사이 중앙이 초기화돼 번호가 다른 손님 것이면 410 (옛 지시로 남의 카드를 뽑지 않게)
+            data = self.client.download(f"/jobs/{print_no}/image?cmd={command.get('id') or ''}", timeout=60)  # 스티커는 20MB 가 넘는다
             fd, path = tempfile.mkstemp(prefix=f"card_{print_no:04d}_", suffix=".png")
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
@@ -1345,7 +1354,7 @@ class CentralLink:
             # 503 + no-printer 는 '중앙에 그 종류 프린터가 없다' — 중앙이 받지 않았다 (열쇠도 풀어 둔다).
             # 그 밖의 5xx 는 받아 둔 뒤에 났을 수 있다 — 직접 뽑고 '내가 뽑았다' 를 알려 빼게 한다 (못 받았으면 'unknown' 으로 끝)
             reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
-            raise CentralUnavailable(detail, maybe_received=e.code >= 500 and reason != "no-printer",
+            raise CentralUnavailable(detail, maybe_received=e.code >= 500 and reason not in ("no-printer", "resetting"),
                                      no_printer=reason == "no-printer")
         except urllib.error.URLError as e:
             # 연결 자체가 안 됨(거절·주소 없음) — 중앙은 이 장을 못 받았다. 시간 초과는 받았을 수도 있다
@@ -1478,6 +1487,18 @@ class Journal:
             except ValueError:
                 return
             self._save()
+
+
+#: api 가 보낼 줄을 열면 채운다 — () → (장 수, 가장 오래 든 장의 나이 초). 신호에 실어 중앙이 알린다
+outbox_stats = None
+
+
+def _outbox_stats():
+    try:
+        count, oldest = outbox_stats() if outbox_stats else (0, 0)
+    except Exception:
+        count, oldest = 0, 0
+    return {"count": int(count), "oldest_s": int(oldest)}
 
 
 def _remove_quietly(path):

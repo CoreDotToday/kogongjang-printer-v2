@@ -133,5 +133,68 @@ class ByKeyTest(unittest.TestCase):
             self.assertEqual(caught.exception.status_code, 404)
 
 
+class MixedVersionsTest(unittest.TestCase):
+    """판이 섞일 때 · 중앙이 초기화 중일 때."""
+
+    def test_an_old_central_without_ack_still_gets_printed(self):
+        import urllib.error
+
+        link = central.CentralLink(mock.Mock(get=lambda k, d=None: d), mock.Mock())
+        link.client = mock.Mock()
+        link.client.post_json.side_effect = urllib.error.HTTPError("http://c", 404, "nf", {}, io.BytesIO(b"{}"))
+        self.assertTrue(link._ack("cmd00001"))     # 확인을 모르는 중앙 — 그 중앙은 확인을 기다리지 않는다
+
+    def test_a_withdraw_refused_for_good_does_not_block_the_next_ones(self):
+        import urllib.error
+
+        link = central.CentralLink(mock.Mock(get=lambda k, d=None: d), mock.Mock())
+        link.client = mock.Mock()
+        answers = iter([urllib.error.HTTPError("http://c", 422, "bad", {}, io.BytesIO(b"{}")), {"result": "withdrawn", "print_no": 2}])
+
+        def post(path, payload, timeout=None):
+            a = next(answers)
+            if isinstance(a, Exception):
+                raise a
+            return a
+        link.client.post_json.side_effect = post
+        link.note_direct_print("bad-key")
+        link.note_direct_print("good-key")
+        link._send_withdrawals()
+        self.assertEqual(list(link.withdraw), [])
+
+    def test_a_central_that_is_resetting_did_not_take_the_card(self):
+        import urllib.error
+
+        link = central.CentralLink(mock.Mock(get=lambda k, d=None: d), mock.Mock())
+        link.state, link.client = "connected", mock.Mock()
+        link.client.post_multipart.side_effect = urllib.error.HTTPError(
+            "http://c", 503, "busy", {"X-Central-Reason": "resetting"}, io.BytesIO('{"detail": "초기화 중"}'.encode()))
+        with self.assertRaises(central.CentralUnavailable) as caught:
+            link.forward_print(b"png", "a.png")
+        self.assertFalse(caught.exception.maybe_received)
+
+    def test_an_old_central_does_not_get_cards_held_for_resending(self):
+        link = mock.Mock(enabled=True, connected=True, forward_only=False, central_id="")
+        link.forward_print.side_effect = central.CentralUnavailable("timed out", maybe_received=True)
+        folder = tempfile.mkdtemp()
+        card = os.path.join(folder, "x.png")
+        with open(card, "wb") as f:
+            f.write(png())
+        box = outbox.Outbox(os.path.join(folder, "outbox"), lambda m, p: None)
+        with mock.patch.object(central, "get_link", return_value=link), mock.patch.object(api, "_outbox", box):
+            # 옛 중앙은 같은 열쇠로 한 번만 받지 못한다 — 다시 보내면 두 장. 예전처럼 이 PC 에서 뽑는다 (None)
+            self.assertIsNone(api._forward_to_central(card, "x.png", None, "card", "", "", {"job_key": "k"}))
+
+
+class OutboxAgeTest(unittest.TestCase):
+    def test_the_age_does_not_jump_with_the_wall_clock(self):
+        now = {"t": 1000.0}
+        box = outbox.Outbox(tempfile.mkdtemp(), lambda m, p: None, clock=lambda: now["t"])
+        meta = box.put("k", png(), {})
+        now["t"] += 3600                                   # 벽시계가 한 시간 앞으로 뛰었다
+        self.assertLess(box.age(meta), 5)                  # 서둘러 이 PC 에서 뽑거나 버리지 않는다
+        self.assertEqual(box.stats()[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

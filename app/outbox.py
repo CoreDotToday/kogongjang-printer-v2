@@ -38,6 +38,7 @@ class Outbox:
         self._items = {}
         self._thread = None
         self._stop = threading.Event()
+        self._mono = {}   # 이 프로세스에서 넣은 장 — 나이는 시계(벽시계)가 뛰어도 맞게 monotonic 으로
         os.makedirs(folder, exist_ok=True)
         for fname in os.listdir(folder):
             if fname.endswith(".json"):
@@ -105,6 +106,7 @@ class Outbox:
                 os.fsync(f.fileno())
             self._save(meta)
             self._items[key] = meta
+            self._mono[key] = time.monotonic()
         self._wake()
         return dict(meta)
 
@@ -112,6 +114,18 @@ class Outbox:
         with self._lock:
             meta = self._items.get(key)
             return dict(meta) if meta else None
+
+    def age(self, meta):
+        """그 장을 들고 있은 시간(초). 이 프로세스에서 넣은 장은 monotonic — 시계가 앞으로 뛰어도 서둘러 뽑거나 버리지 않게.
+        다시 켜진 뒤의 장은 저장된 시각으로 (0 아래 · 하루 넘는 값은 자른다)."""
+        mono = self._mono.get(meta.get("key"))
+        if mono is not None:
+            return time.monotonic() - mono
+        return min(max(0.0, self.clock() - float(meta.get("created") or self.clock())), 24 * 3600.0)
+
+    def stats(self):
+        waiting = self.waiting()
+        return len(waiting), int(max((self.age(m) for m in waiting), default=0))
 
     def waiting(self):
         with self._lock:

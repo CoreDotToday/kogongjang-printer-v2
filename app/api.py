@@ -254,7 +254,7 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
                 raise HTTPException(status_code=503, detail=f"중앙이 이 인쇄를 받지 못했습니다 — {e}")
             logger.warning("[중앙제어] 중앙에 그 종류 프린터가 없어 이 PC 에서 인쇄합니다 — %s", e)
             return None
-        if key and (forward_only or e.maybe_received):
+        if key and (forward_only or e.maybe_received) and getattr(link, "central_id", "x"):
             # 받았을 수도 있다(시간 초과 · 끊김 · 5xx) — 여기서 뽑으면 중앙도 뽑아 두 장이 될 수 있다. 같은 열쇠로 다시 보낸다.
             # 넘기기만 하는 PC 는 확실히 못 보냈어도 들고 있다 (뽑을 프린터가 없다)
             return _hold(tmp_path, filename, printer, kind, name, ref, tag, str(e))
@@ -331,6 +331,7 @@ def _get_outbox():
             folder = os.path.join(os.path.dirname(path) if isinstance(path, str) and path else tempfile.gettempdir(),
                                   "outbox")
             _outbox = outbox.Outbox(folder, _send_held)
+            central.outbox_stats = _outbox.stats   # 신호에 실어 중앙 대시보드가 '못 보낸 카드 N장' 을 알린다
             _outbox.start()
         return _outbox
 
@@ -377,7 +378,7 @@ def _held_status(key):
 def _send_held(meta, image_path):
     """보낼 줄의 한 장 — 중앙에 다시 보내 보고, 프린터가 이 PC 에 있으면 오래 안 될 때 이 PC 에서 뽑는다."""
     link = central.get_link()
-    age = time.time() - float(meta.get("created") or time.time())
+    age = _get_outbox().age(meta)
     forward_only = bool(link.forward_only) if link else bool(meta.get("forward"))
     if link is not None and link.enabled and link.connected:
         with open(image_path, "rb") as f:

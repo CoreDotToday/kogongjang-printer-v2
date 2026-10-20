@@ -229,3 +229,19 @@ class CannotPrintHereTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OutboxFolderFallbackTest(unittest.TestCase):
+    def test_an_unwritable_exe_folder_falls_back_instead_of_failing_every_print(self):
+        """exe 폴더에 쓸 수 없어도(권한 · OneDrive 잠금) 보낼 줄은 다른 곳에 생긴다 — 예전엔 모든 /print-image 가 500."""
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = os.path.join(tmp, "blocked")
+            with open(blocked, "w") as f:   # 같은 이름의 파일이 있어 그 아래 폴더를 만들 수 없다
+                f.write("x")
+            local = os.path.join(tmp, "local")
+            cfg = mock.Mock(path=os.path.join(blocked, "config.json"))
+            with mock.patch.object(api, "_outbox", None), mock.patch.object(api, "get_config", return_value=cfg), \
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": local}), \
+                    mock.patch.object(outbox.Outbox, "start"):
+                box = api._get_outbox()
+                self.assertEqual(box.folder, os.path.join(local, "CoreDotPrinter", "outbox"))

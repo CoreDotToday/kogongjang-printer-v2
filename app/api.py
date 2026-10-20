@@ -344,9 +344,21 @@ def _get_outbox():
     with _outbox_lock:
         if _outbox is None:
             path = getattr(get_config(), "path", None)
-            folder = os.path.join(os.path.dirname(path) if isinstance(path, str) and path else tempfile.gettempdir(),
-                                  "outbox")
-            _outbox = outbox.Outbox(folder, _send_held)
+            # exe 옆 → LOCALAPPDATA → 임시 폴더. exe 폴더에 쓸 수 없으면(권한 · OneDrive 잠금) 예전엔 여기서
+            # OSError 가 나 열쇠가 있는 모든 /print-image 가 500 — 인쇄 자체가 막혔다
+            places = [os.path.dirname(path)] if isinstance(path, str) and path else []
+            if os.environ.get("LOCALAPPDATA"):
+                places.append(os.path.join(os.environ["LOCALAPPDATA"], "CoreDotPrinter"))
+            places.append(tempfile.gettempdir())
+            for i, base in enumerate(places):
+                folder = os.path.join(base, "outbox")
+                try:
+                    _outbox = outbox.Outbox(folder, _send_held)
+                    break
+                except OSError as exc:
+                    if i == len(places) - 1:
+                        raise
+                    logger.warning("보낼 줄 폴더를 쓸 수 없습니다 (%s: %s) — 다른 곳에 둡니다", folder, exc)
             central.outbox_stats = _outbox.stats   # 신호에 실어 중앙 대시보드가 '못 보낸 카드 N장' 을 알린다
             _outbox.start()
         return _outbox

@@ -240,6 +240,7 @@ class PrinterAPILauncher:
 
         # 프린터 상태 자동 갱신 타이머
         self.root.after(STATUS_REFRESH_MS, self._auto_refresh_printers)
+        self.root.after(5000, self._refresh_outbox_count)
 
         # 종료 시 정리
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -669,6 +670,10 @@ class PrinterAPILauncher:
             self.central_code_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=600)
         self.central_code_hint.pack(pady=(0, 8))
 
+        # 중앙으로 보낼 줄 — 중앙에 닿지 않아 들고 있는 카드가 있으면 보인다 (닿으면 저절로 보낸다)
+        self.central_outbox_label = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+                                                 text_color="#FFA726")
+        self.central_outbox_label.pack(fill='x', padx=10)
         row3 = ctk.CTkFrame(frame, fg_color="transparent")
         row3.pack(fill='x', padx=10, pady=(0, 8))
         ctk.CTkButton(row3, text="연결 해제", command=self._on_central_forget, font=font,
@@ -679,6 +684,24 @@ class PrinterAPILauncher:
                  "[속성]에서 용지를 정해 두면 중앙에서 그 종류로 저절로 지정됩니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
         ).pack(side='left', padx=(12, 0))
+
+    def _refresh_outbox_count(self):
+        """중앙으로 보낼 줄에 남은 카드 수 — 중앙에 닿지 않는 동안 쌓인다. 5초마다."""
+        if getattr(self, "_closing", False):
+            return
+        try:
+            from . import api
+            box = api._outbox
+            waiting = len(box.waiting()) if box is not None else 0
+        except Exception:
+            waiting = 0
+        text = (f"중앙으로 보낼 카드 {waiting}장 — 중앙에 닿으면 저절로 보냅니다 (프로그램을 꺼도 남습니다)"
+                if waiting else "")
+        try:
+            self.central_outbox_label.configure(text=text)
+            self.root.after(5000, self._refresh_outbox_count)
+        except (RuntimeError, tk.TclError):
+            pass
 
     def _save_central_key(self):
         text = self.central_key_var.get().strip()
@@ -700,10 +723,10 @@ class PrinterAPILauncher:
         forward = self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
         self.central_role_hint.configure(text=(
             "이 PC 는 인쇄를 중앙으로 넘기기만 합니다 (예전 중계기 자리) — 이 PC 의 프린터는 중앙에 알리지 않습니다. "
-            "중앙에 닿지 않거나 중앙이 받지 못하면 사이트에 오류를 돌려줍니다 (이 PC 기본 프린터로 새지 않게)"
+            "중앙에 닿지 않으면 카드를 들고 있다가 닿는 대로 보냅니다 (이 PC 기본 프린터로 새지 않게, 꺼도 남습니다)"
             if forward else
             "이 PC 의 프린터를 중앙이 씁니다 — 중앙 대시보드에 나타나고 중앙의 지시로 뽑습니다. "
-            "중앙에 닿지 않거나 중앙에 그 종류 프린터가 없으면 이 PC 에서 바로 뽑습니다"))
+            "중앙에 닿지 않거나 중앙에 그 종류 프린터가 없으면 이 PC 에서 뽑습니다 (중앙이 받았을 수도 있으면 30초 기다렸다가)"))
 
     def _on_central_role_changed(self, value):
         role = central.ROLE_FORWARD if value == central.ROLE_TEXT[central.ROLE_FORWARD] else central.ROLE_AGENT

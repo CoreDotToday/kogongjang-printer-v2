@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -120,12 +121,24 @@ class CentralUnavailable(Exception):
 
 
 class CentralRefused(Exception):
-    """중앙이 요청을 거절했다 (4xx) — 설정 문제라 바로 인쇄로 돌아가지 않고 그대로 알린다."""
+    """중앙이 요청을 거절했다 (4xx) — 설정 문제라 바로 인쇄로 돌아가지 않고 그대로 알린다.
+    reason: 중앙이 붙인 X-Central-Reason (before-reset = 초기화 전에 이미 받은 장)."""
 
-    def __init__(self, status, detail):
+    def __init__(self, status, detail, reason=""):
         super().__init__(detail)
         self.status = status
         self.detail = detail
+        self.reason = reason
+
+
+class StillSpooling(str):
+    """윈도우에 넘기는 데 너무 오래 걸려 '넘긴 것' 으로 먼저 답한 장 — 장부 문자열에 이 PC 큐의 작업 id 를 붙여 둔다.
+    끝났다(finished)는 기록은 이 PC 큐가 정말 넘긴 뒤에 남긴다."""
+
+    def __new__(cls, ledger, job_id):
+        obj = super().__new__(cls, ledger)
+        obj.job_id = job_id
+        return obj
 
 
 # ── 순수 로직 ──────────────────────────────────
@@ -563,9 +576,10 @@ class LocalPrinters:
             if job["status"] == "queued" and waited > queue_wait and self.cancel(job_id):
                 raise NotSpooled(f"{queue_wait:.0f}초 동안 이 PC 의 인쇄 큐가 앞 작업에 막혀 있어 뺐습니다 — 다른 프린터로")
             if waited > wait:
-                # 이미 그리고 있는 장 — 거둘 수 없다. 넘긴 것으로 두고 중앙이 대기열 보고로 판단하게 한다
-                logger.warning("[중앙제어] %s 가 %.0f초째 인쇄 중 — 넘긴 것으로 답합니다", title, waited)
-                return ledger
+                # 이미 그리고 있는 장 — 거둘 수 없다. 넘긴 것으로 답하되 '끝냈다' 는 이 PC 큐가 정말 넘긴 뒤에 적는다.
+                # 예전엔 바로 끝냈다고 적어, 아직 윈도우 대기열에 없는 장을 중앙이 '나왔다' 로 읽었다 (누락)
+                logger.warning("[중앙제어] %s 가 %.0f초째 인쇄 중 — 넘긴 것으로 답하고 끝까지 지켜봅니다", title, waited)
+                return StillSpooling(ledger, job_id)
             time.sleep(0.2)
 
     @staticmethod
@@ -1238,10 +1252,41 @@ class CentralLink:
             ok, result, error = False, "", f"{type(e).__name__}: {e}"[:500]
             self._say(f"지시 {kind} 실패 — {error}", logging.WARNING)
         self.handled += 1
-        if cmd_id:
+        if cmd_id and isinstance(result, StillSpooling):
+            # 아직 이 PC 큐가 그리고 있다 — 끝냈다는 기록은 넘긴 뒤에 (그때까지 중앙은 '확인 안 됨' 으로 본다)
+            threading.Thread(target=self._finish_when_spooled, args=(cmd_id, result.job_id), daemon=True,
+                             name="central-spool-watch").start()
+        elif cmd_id:
             # failed 를 finished 보다 먼저, 그리고 디스크에 — 다시 켜져도 '끝냈다 · 실패했다' 가 남는다
             self.journal.finish(cmd_id, ok)
-        self._report(cmd_id, ok, result, error, stage)
+        # 결과 알림은 따로 — 무선이 끊긴 동안 알림을 붙잡고 있으면 같은 프린터의 다음 지시가 '받았다' 를 못 보내
+        # 중앙이 분실로 보고 다른 프린터로 돌렸다
+        threading.Thread(target=self._report, args=(cmd_id, ok, str(result), error, stage), daemon=True,
+                         name="central-report").start()
+
+    SPOOL_WATCH_SECONDS = 6 * 3600
+
+    def _finish_when_spooled(self, cmd_id, job_id):
+        """늦게 넘어가는 장 — 이 PC 큐가 윈도우에 넘기면 '끝냄', 실패하면 '실패' 로 적는다. 사라지면 적지 않는다
+        (다시 켜졌을 때처럼 '넘기던 중' 으로 남아 중앙이 사람에게 맡긴다)."""
+        get_job = getattr(self.printers, "get_job", None)
+        deadline = time.monotonic() + self.SPOOL_WATCH_SECONDS
+        while get_job and time.monotonic() < deadline:
+            try:
+                job = get_job(job_id)
+            except Exception:
+                job = {"status": "printing"}
+            if job is None:
+                logger.warning("[중앙제어] 지켜보던 장(%s)이 이 PC 큐에서 사라졌습니다 — 중앙이 사람에게 맡깁니다", job_id)
+                return
+            if job.get("status") == "done":
+                self.journal.finish(cmd_id, True)
+                return
+            if job.get("status") == "error":
+                self.journal.finish(cmd_id, False)
+                self._say(f"늦게 넘기던 장이 실패했습니다 — {job.get('error') or ''}", logging.WARNING)
+                return
+            self._stop.wait(1.0)
 
     ACK_RETRY_SECONDS = 2.0
 
@@ -1334,7 +1379,8 @@ class CentralLink:
             "source": (source or f"kiosk-{self.host}")[:FIELD_MAX],
             "host": self.host,
         }
-        limits = {"width_mm": 16, "height_mm": 16, "paper": 32, "job_key": 128, "code": FIELD_MAX, "kiosk": FIELD_MAX}
+        limits = {"width_mm": 16, "height_mm": 16, "paper": 32, "job_key": 128, "code": FIELD_MAX, "kiosk": FIELD_MAX,
+                  "replaces": 64}
         for key, limit in limits.items():
             value = str((tag or {}).get(key) or "").strip()
             if value:
@@ -1349,7 +1395,7 @@ class CentralLink:
                 raise CentralUnavailable(f"연결이 해제되었습니다 ({detail})")   # 이 PC 에서 바로 찍는다
             if e.code in (400, 409, 413):
                 # 설정 문제(모르는 종류 등) — 숨기지 않고 사이트에 그대로
-                raise CentralRefused(e.code, detail)
+                raise CentralRefused(e.code, detail, (e.headers.get("X-Central-Reason") if e.headers else "") or "")
             # 422(형식)·5xx — 중앙 쪽 사정이다. 손님 앞에서 멈추지 말고 이 PC 에서 찍는다.
             # 503 + no-printer 는 '중앙에 그 종류 프린터가 없다' — 중앙이 받지 않았다 (열쇠도 풀어 둔다).
             # 그 밖의 5xx 는 받아 둔 뒤에 났을 수 있다 — 직접 뽑고 '내가 뽑았다' 를 알려 빼게 한다 (못 받았으면 'unknown' 으로 끝)
@@ -1367,12 +1413,22 @@ class CentralLink:
         self._say(f"카드를 중앙으로 — #{int(job.get('print_no') or 0):04d} ({job.get('kind') or '종류 미정'})")
         return job
 
-    def job_status(self, print_no):
-        """중앙 작업의 상태 — 이 프로그램의 `/print-jobs` 모양으로. 중앙에 닿지 않으면 None."""
-        if not self.client:
-            return None
+    def job_status(self, print_no, key=""):
+        """중앙 작업의 상태 — 이 프로그램의 `/print-jobs` 모양으로. 중앙에 닿지 않으면 None.
+
+        key(사이트의 열쇠)를 주면 중앙이 그 열쇠의 장인지 대조한다 — 초기화로 번호가 다시 쓰였으면 다른 손님의 장이다.
+        중앙이 그 장을 모르면(404) status 'unknown' — 사이트가 '확인 필요' 로 운영자에게 맡긴다."""
+        if not self.client or not self.connected:
+            return None   # 끊긴 동안 10초씩 붙잡지 않는다 (사이트의 5초 상태 묻기가 밀렸다)
+        query = f"?key={urllib.parse.quote(key)}" if key else ""
         try:
-            job = self.client.get_json(f"/jobs/{int(print_no)}", timeout=10)
+            job = self.client.get_json(f"/jobs/{int(print_no)}{query}", timeout=4)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {"id": f"central-{int(print_no)}", "status": "unknown", "print_no": int(print_no),
+                        "printer": "중앙", "file": "", "central_status": None,
+                        "error": "중앙에 이 장이 없습니다 (중앙이 초기화됐을 수 있습니다) — 나왔는지 직접 확인하세요"}
+            return None
         except Exception:
             return None
         if not isinstance(job, dict):
@@ -1388,6 +1444,26 @@ class CentralLink:
             "print_no": int(print_no),
             "central_status": job.get("status"),
         }
+
+
+def lookup_by_key(link, job_key):
+    """중앙에 그 열쇠의 장을 묻는다 — (상태, 작업 dict). 상태: found · processing · before-reset · unknown · None(못 물음)."""
+    if link is None or not link.client or not link.connected:
+        return None, None
+    try:
+        job = link.client.get_json(f"/jobs/by-key/{urllib.parse.quote(job_key, safe='')}", timeout=4)
+    except urllib.error.HTTPError as e:
+        reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
+        if e.code == 425:
+            return "processing", None
+        if e.code == 409 and reason == "before-reset":
+            return "before-reset", None
+        if e.code == 404:
+            return "unknown", None
+        return None, None
+    except Exception:
+        return None, None
+    return ("found", job) if isinstance(job, dict) and job.get("print_no") else (None, None)
 
 
 def _offset_of(command):

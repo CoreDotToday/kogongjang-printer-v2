@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
@@ -257,7 +257,7 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
         if key and (forward_only or e.maybe_received) and getattr(link, "central_id", "x"):
             # 받았을 수도 있다(시간 초과 · 끊김 · 5xx) — 여기서 뽑으면 중앙도 뽑아 두 장이 될 수 있다. 같은 열쇠로 다시 보낸다.
             # 넘기기만 하는 PC 는 확실히 못 보냈어도 들고 있다 (뽑을 프린터가 없다)
-            return _hold(tmp_path, filename, printer, kind, name, ref, tag, str(e))
+            return _hold(tmp_path, filename, printer, kind, name, ref, tag, str(e), maybe=e.maybe_received)
         if forward_only:
             logger.warning("인쇄를 넘기지 못했습니다 (중앙 인쇄 PC) — %s", e)
             raise HTTPException(status_code=503, detail=f"중앙이 이 인쇄를 받지 못했습니다 — {e}")
@@ -288,6 +288,7 @@ def print_image(
     job_key: Optional[str] = Form(None),
     code: Optional[str] = Form(None),
     kiosk: Optional[str] = Form(None),
+    replaces: Optional[str] = Form(None),
 ):
     """이미지를 지정된 프린터로 인쇄 (여백 없이).
 
@@ -300,7 +301,7 @@ def print_image(
     중앙에 닿지 않거나 중앙이 못 뽑는다고 하면(5xx — 그 종류 프린터 없음 등) 중앙을 끈 것처럼 이 PC 에서 뽑는다.
     """
     tag = {"width_mm": width_mm, "height_mm": height_mm, "paper": paper, "job_key": job_key, "code": code,
-           "kiosk": kiosk}
+           "kiosk": kiosk, "replaces": replaces}
     tag = {k: v.strip() for k, v in tag.items() if isinstance(v, str) and v.strip()}
     try:
         result, again = _once.run(tag.get("job_key", ""),
@@ -336,14 +337,15 @@ def _get_outbox():
         return _outbox
 
 
-def _hold(tmp_path, filename, printer, kind, name, ref, tag, why):
+def _hold(tmp_path, filename, printer, kind, name, ref, tag, why, maybe=False):
     with open(tmp_path, "rb") as f:
         data = f.read()
     link = central.get_link()
     try:
+        # maybe: 중앙이 받았을 수도 있다 — 끝내 못 보내도 '실패' 가 아니라 '모름' (실패로 두면 다시 인쇄를 불러 두 장)
         meta = _get_outbox().put(tag["job_key"], data, {
             "filename": filename or "card.png", "printer": printer or "", "kind": kind or "", "name": name or "",
-            "ref": ref or "", "tag": tag, "forward": bool(link and link.forward_only)})
+            "ref": ref or "", "tag": tag, "forward": bool(link and link.forward_only), "maybe": bool(maybe)})
     except OSError as e:
         raise HTTPException(status_code=503, detail=f"중앙에 닿지 않고 보낼 줄도 쓸 수 없습니다 — {e}")
     logger.warning("[중앙제어] 중앙에 넘기지 못해 보낼 줄에 넣었습니다 — 같은 열쇠로 다시 보냅니다 (%s)", why)
@@ -365,13 +367,20 @@ def _held_status(key):
         return {**base, "status": "queued", "detail": "중앙으로 보낼 줄에서 기다리는 중"}
     if state == "failed":
         return {**base, "status": "error"}
+    if state == "unknown":
+        return {**base, "status": "unknown"}
     if state == "sent":
+        if not meta.get("print_no"):
+            return {**base, "status": "unknown",
+                    "error": "중앙이 초기화되기 전에 받은 장입니다 — 나왔는지 직접 확인하세요"}
         link = central.get_link()
-        job = link.job_status(int(meta.get("print_no") or 0)) if link else None
+        job = link.job_status(int(meta.get("print_no") or 0), key=key) if link else None
         return job if job is not None else {**base, "status": "queued", "print_no": meta.get("print_no")}
     if state == "local":
         job = jobs.get_job(meta.get("local_job") or "")
-        return job if job is not None else {**base, "status": "done"}
+        # 이 PC 의 큐는 다시 켜지면 잊는다 — 나왔는지 모른다 (예전엔 '완료' 로 답했다)
+        return job if job is not None else {**base, "status": "unknown",
+                                            "error": "이 PC 에서 뽑았는데 프로그램이 다시 켜져 끝을 확인하지 못했습니다"}
     return {**base, "status": "queued"}
 
 
@@ -393,6 +402,10 @@ def _send_held(meta, image_path):
             logger.warning("[중앙제어] 보낼 줄의 카드를 중앙으로 보냈습니다 — #%04d", int(job.get("print_no") or 0))
             return {"state": "sent", "print_no": int(job.get("print_no") or 0), "kind": job.get("kind")}
         except central.CentralRefused as e:
+            if e.status == 409 and e.reason == "before-reset":
+                # 중앙이 초기화되기 전에 이미 받은 장 — 다시 받지 않는다 (번호는 다시 쓰였다)
+                logger.warning("[중앙제어] 보낼 줄의 카드는 중앙이 초기화 전에 이미 받은 장입니다 — %s", meta.get("key"))
+                return {"state": "sent", "print_no": 0, "before_reset": True}
             logger.error("[중앙제어] 보낼 줄의 카드를 중앙이 거절했습니다 — %s", e)
             return {"state": "failed", "error": f"중앙이 거절: {e.detail}"}
         except central.CentralUnavailable as e:
@@ -400,6 +413,15 @@ def _send_held(meta, image_path):
                 return _print_held_here(meta, image_path, link)
             if e.no_printer:
                 return {"state": "failed", "error": str(e)}
+            if e.maybe_received and not meta.get("maybe"):
+                meta = {**meta, "maybe": True}
+                maybe_now = {"maybe": True}
+            else:
+                maybe_now = None
+        else:
+            maybe_now = None
+    else:
+        maybe_now = None
     no_local = None
     if not forward_only and age >= OUTBOX_LOCAL_AFTER and not meta.get("no_local"):
         done = _print_held_here(meta, image_path, link)
@@ -407,9 +429,15 @@ def _send_held(meta, image_path):
             return done
         no_local = {"no_local": True}   # 이 PC 엔 그 용지 프린터가 없다 — 다시 시도하지 않고 중앙이 돌아오길 기다린다
     if age >= OUTBOX_MAX_AGE:
-        logger.error("[중앙제어] 보낼 줄의 카드를 %d분 동안 보내지 못해 버립니다 — %s", int(OUTBOX_MAX_AGE // 60), meta.get("key"))
+        logger.error("[중앙제어] 보낼 줄의 카드를 %d분 동안 보내지 못해 그만 보냅니다 — %s", int(OUTBOX_MAX_AGE // 60), meta.get("key"))
+        if meta.get("maybe"):
+            # 중앙이 받았을 수도 있다 — '실패' 로 두면 사이트에서 다시 인쇄해 중앙이 받아 둔 장과 두 장이 된다
+            return {"state": "unknown", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않았습니다. 중앙이 이 장을 "
+                                                 "받았을 수 있습니다 — 중앙 대시보드에서 확인하고, 없을 때만 다시 인쇄하세요"}
         return {"state": "failed", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않아 보내지 못했습니다"}
-    return no_local
+    if maybe_now and no_local:
+        return {**maybe_now, **no_local}
+    return no_local or maybe_now
 
 
 def _print_held_here(meta, image_path, link):
@@ -509,14 +537,25 @@ def get_print_job_by_key(job_key: str):
     found = _once.lookup(job_key)
     if found:
         return {"job_id": found.get("job_id"), "status": found.get("status")}
+    if _once.state(job_key) == "processing":
+        # 첫 요청이 아직 처리 중 (중앙이 느림) — 404 로 답하면 사이트가 '안 닿음' 으로 닫고 다시 인쇄를 연다
+        return JSONResponse(status_code=202, content={"job_id": None, "status": "processing"})
     held = _get_outbox().get(job_key)
     if held is not None:
         return {"job_id": f"pending-{job_key}", "status": "queued"}
+    # 이 프로그램이 다시 켜져 잊었을 수 있다 — 중앙이 받았는지 묻는다
+    state, job = central.lookup_by_key(central.get_link(), job_key)
+    if state == "found":
+        return {"job_id": f"central-{int(job['print_no'])}", "status": central.central_job_status(job.get("status"))}
+    if state == "processing":
+        return JSONResponse(status_code=202, content={"job_id": None, "status": "processing"})
+    if state == "before-reset":
+        return {"job_id": None, "status": "unknown"}
     raise HTTPException(status_code=404, detail="그 열쇠의 인쇄를 받은 적이 없습니다.")
 
 
 @api.get("/print-jobs/{job_id}")
-def get_print_job(job_id: str):
+def get_print_job(job_id: str, key: Optional[str] = None):
     """인쇄 작업 상태 조회 (queued/printing/done/error). `central-<번호>` 는 중앙 큐의 작업."""
     if job_id.startswith("pending-"):
         return _held_status(job_id[len("pending-"):])
@@ -525,7 +564,7 @@ def get_print_job(job_id: str):
         number = job_id[len("central-"):]
         if link is None or not number.isdigit():
             raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
-        job = link.job_status(int(number))
+        job = link.job_status(int(number), key=(key or "").strip())
         if job is None:
             raise HTTPException(status_code=502, detail="중앙에 닿지 않아 작업 상태를 알 수 없습니다.")
         return job

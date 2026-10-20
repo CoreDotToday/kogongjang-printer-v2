@@ -31,6 +31,16 @@ class Once:
         for key in [k for k, v in self._items.items() if v["done"].is_set() and now - v["at"] > self.keep]:
             del self._items[key]
 
+    def state(self, key):
+        """'done' (끝난 답이 있다) · 'processing' (첫 요청이 아직 처리 중) · None (모른다 · 실패해 잊었다)."""
+        with self._lock:
+            item = self._items.get(key)
+        if item is None:
+            return None
+        if not item["done"].is_set():
+            return "processing"
+        return "done" if item["ok"] else None
+
     def lookup(self, key):
         """그 열쇠의 끝난 답 (받은 적 없거나 아직 처리 중이거나 실패했으면 None)."""
         with self._lock:

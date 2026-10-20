@@ -196,5 +196,33 @@ class OutboxAgeTest(unittest.TestCase):
         self.assertEqual(box.stats()[0], 1)
 
 
+class CannotPrintHereTest(unittest.TestCase):
+    def test_a_card_this_pc_cannot_print_is_held_not_refused(self):
+        """A4 프린터가 없는 PC 가 중앙에 닿지 않을 때 받은 A4 — 예전엔 사이트에 400(빠짐). 들고 있다가 중앙에 보낸다."""
+        from fastapi import HTTPException
+
+        folder = tempfile.mkdtemp()
+        box = outbox.Outbox(os.path.join(folder, "outbox"), lambda m, p: None)
+        link = mock.Mock(enabled=True, connected=False, forward_only=False, central_id="K7Q2")
+        upload = mock.Mock(filename="plan.png", file=io.BytesIO(png()))
+        with mock.patch.object(central, "get_link", return_value=link), mock.patch.object(api, "_outbox", box),                 mock.patch.object(api, "_route_card", side_effect=HTTPException(400, "그 크기의 줄이 없음")):
+            answer = api._take_print(upload, None, "plan", "", "", {"job_key": "plan-1", "width_mm": "210", "height_mm": "297"})
+        self.assertEqual(answer["job_id"], "pending-plan-1")
+        self.assertEqual(box.get("plan-1")["state"], "waiting")
+
+    def test_it_does_not_retry_printing_here_every_loop(self):
+        folder = tempfile.mkdtemp()
+        image = os.path.join(folder, "x.bin")
+        with open(image, "wb") as f:
+            f.write(png())
+        link = mock.Mock(enabled=True, connected=False, forward_only=False)
+        meta = {"key": "k", "filename": "x.png", "created": time.time() - 60, "tag": {}}
+        from fastapi import HTTPException
+
+        with mock.patch.object(central, "get_link", return_value=link),                 mock.patch.object(api, "_route_card", side_effect=HTTPException(400, "없음")):
+            self.assertEqual(api._send_held(meta, image), {"no_local": True})
+            self.assertIsNone(api._send_held({**meta, "no_local": True}, image))
+
+
 if __name__ == "__main__":
     unittest.main()

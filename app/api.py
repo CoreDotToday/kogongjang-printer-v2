@@ -400,14 +400,16 @@ def _send_held(meta, image_path):
                 return _print_held_here(meta, image_path, link)
             if e.no_printer:
                 return {"state": "failed", "error": str(e)}
-    if not forward_only and age >= OUTBOX_LOCAL_AFTER:
+    no_local = None
+    if not forward_only and age >= OUTBOX_LOCAL_AFTER and not meta.get("no_local"):
         done = _print_held_here(meta, image_path, link)
         if done:
             return done
+        no_local = {"no_local": True}   # 이 PC 엔 그 용지 프린터가 없다 — 다시 시도하지 않고 중앙이 돌아오길 기다린다
     if age >= OUTBOX_MAX_AGE:
         logger.error("[중앙제어] 보낼 줄의 카드를 %d분 동안 보내지 못해 버립니다 — %s", int(OUTBOX_MAX_AGE // 60), meta.get("key"))
         return {"state": "failed", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않아 보내지 못했습니다"}
-    return None
+    return no_local
 
 
 def _print_held_here(meta, image_path, link):
@@ -461,8 +463,20 @@ def _take_print(file, printer, kind, name, ref, tag):
         if forwarded is not None:
             os.remove(tmp_path)
             return forwarded
-        target_printer, devmode_blob, how = _route_card(printer, kind, tag.get("width_mm"), tag.get("height_mm"),
-                                                        image_size)
+        try:
+            target_printer, devmode_blob, how = _route_card(printer, kind, tag.get("width_mm"), tag.get("height_mm"),
+                                                            image_size)
+        except HTTPException as e:
+            link = central.get_link()
+            if (e.status_code == 400 and tag.get("job_key") and link is not None and link.enabled
+                    and getattr(link, "central_id", "")):
+                # 중앙에 닿지 않아 이 PC 에서 뽑으려 했는데 이 PC 엔 그 용지 프린터가 없다(예: A4 프린터는 다른 PC 에) —
+                # 오류로 돌려주면 다시 누르지 않는 한 빠진다. 들고 있다가 중앙이 돌아오면 보낸다
+                answer = _hold(tmp_path, file.filename or "", printer, kind, name, ref, tag,
+                               f"이 PC 에서 뽑을 수 없음 ({e.detail})")
+                os.remove(tmp_path)
+                return answer
+            raise
         job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob)
     except QueueFull as e:
         if tmp_path:

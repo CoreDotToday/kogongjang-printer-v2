@@ -278,8 +278,10 @@ class CentralLinkTest(unittest.TestCase):
         self.fake.commands.append({"id": "11111111", "type": "test-print", "printer": "가짜-1", "alias": "왼쪽"})
         self.fake.commands.append({"id": "22222222", "type": "dance"})
         self.assertTrue(wait_until(lambda: len(self.fake.results) == 2))
-        self.assertEqual([r["ok"] for r in self.fake.results], [True, False])
-        self.assertIn("모르는 명령", self.fake.results[1]["error"])
+        # 프린터마다 따로 돈다 — 다른 프린터의 지시끼리는 끝나는 순서가 정해져 있지 않다
+        by_id = {r["id"]: r for r in self.fake.results}
+        self.assertEqual((by_id["11111111"]["ok"], by_id["22222222"]["ok"]), (True, False))
+        self.assertIn("모르는 명령", by_id["22222222"]["error"])
         self.assertEqual(self.printers.printed[0][1], "printer-test")
         link.stop()
 

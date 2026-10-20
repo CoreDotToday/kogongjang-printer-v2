@@ -31,6 +31,7 @@ import json
 import logging
 import mimetypes
 import os
+import queue
 import secrets
 import socket
 import tempfile
@@ -544,9 +545,9 @@ class LocalPrinters:
         try:
             blob = self.devmode_for(printer, paper)
             job_id = self.submit(path, printer, filename=title, devmode_blob=blob, offset=offset)
-        except Exception:
+        except Exception as e:
             _remove_quietly(path)
-            raise
+            raise NotSpooled(f"{type(e).__name__}: {e}") from e
         ledger = f"gdi -> {printer}|doc={title}|printer={printer}"
         started = time.monotonic()
         while True:
@@ -559,7 +560,7 @@ class LocalPrinters:
                 raise RuntimeError(job.get("error") or "인쇄 실패")
             waited = time.monotonic() - started
             if job["status"] == "queued" and waited > queue_wait and self.cancel(job_id):
-                raise RuntimeError(f"{queue_wait:.0f}초 동안 이 PC 의 인쇄 큐가 앞 작업에 막혀 있어 뺐습니다 — 다른 프린터로")
+                raise NotSpooled(f"{queue_wait:.0f}초 동안 이 PC 의 인쇄 큐가 앞 작업에 막혀 있어 뺐습니다 — 다른 프린터로")
             if waited > wait:
                 # 이미 그리고 있는 장 — 거둘 수 없다. 넘긴 것으로 두고 중앙이 대기열 보고로 판단하게 한다
                 logger.warning("[중앙제어] %s 가 %.0f초째 인쇄 중 — 넘긴 것으로 답합니다", title, waited)
@@ -639,11 +640,22 @@ class CentralLink:
         self._ip_cache = None
         self._warned = set()       # 한 번만 말할 경고들 (같은 경고가 3초마다 쌓이지 않게)
         # 끝낸 명령 id — 신호에 "이 보고를 만들기 전에 끝낸 것"으로 실어 중앙이 대기열 보고를 믿을지 가린다
-        self.finished = collections.deque(maxlen=FINISHED_KEEP)
-        self.failed = collections.deque(maxlen=FINISHED_KEEP)   # finished 가운데 실패한 것 — 같은 신호에 싣는다
+        # 끝낸 · 실패한 · 넘기는 중인 지시와 '직접 뽑았으니 빼 달라' 를 디스크에 — 다시 켜져도 남는다
+        path = getattr(config, "path", None)
+        path = path if isinstance(path, str) and path else None   # 시험의 가짜 설정 — 디스크에 쓰지 않는다
+        self.journal = Journal(os.path.join(os.path.dirname(path) or ".", "central_journal.json") if path else None,
+                               keep=FINISHED_KEEP)
+        self.finished = self.journal.finished
+        self.failed = self.journal.failed   # finished 가운데 실패한 것 — 같은 신호에 싣는다
+        self.boot = uuid.uuid4().hex[:12]   # 켤 때마다 — 중앙이 '다시 켜졌다' 를 안다
         self.handled = 0           # 처리한 명령 수 (화면·시험용)
+        # 프린터마다 지시를 처리하는 줄 — 한 프린터의 큰 그림 받기 · 인쇄가 다른 프린터의 지시를 막지 않게.
+        # 예전엔 지시를 하나씩 처리해서, 스티커 그림(20MB)을 받는 동안 같은 PC 의 포토카드 지시를 30초 안에 못 가져가
+        # 중앙이 거둬 갔다 (다른 포토카드 프린터가 없으면 '실패')
+        self._lanes = {}
+        self._lanes_lock = threading.Lock()
         # 중앙에 보냈다가 답을 못 받고 이 PC 에서 직접 뽑은 장의 열쇠 — 다시 붙으면 중앙에서 빼게 한다
-        self.withdraw = collections.deque(maxlen=WITHDRAW_KEEP)
+        self.withdraw = self.journal.withdraw
         self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
         self._session_at = 0.0
         self.device_id = self._ensure_device_id()
@@ -1055,6 +1067,7 @@ class CentralLink:
         # 대기열보다 먼저 윈도우로 넘어갔다"가 참이 된다 (중앙은 이것으로 '나왔다'를 판단한다)
         after = list(self.finished)
         failed = list(self.failed)   # after 다음에 읽는다 — after 에 든 실패는 반드시 여기에도 있다
+        spooling = list(self.journal.spooling)
         printers = []
         if not self.forward_only:   # 넘기기만 하는 PC 는 프린터를 알리지 않는다 — 중앙이 이 PC 의 프린터를 쓰지 않게
             try:
@@ -1064,7 +1077,8 @@ class CentralLink:
                 self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
-                   "after": after, "failed": failed, "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
+                   "after": after, "failed": failed, "spooling": spooling, "acks": True, "boot": self.boot,
+                   "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
@@ -1108,7 +1122,7 @@ class CentralLink:
     def note_direct_print(self, job_key):
         """중앙에 보냈다가 답을 못 받아 이 PC 에서 직접 뽑았다 — 다시 붙으면 중앙에 알려 그 장을 빼게 한다."""
         if job_key:
-            self.withdraw.append(job_key)
+            self.journal.note_withdraw(job_key)
 
     def _send_withdrawals(self):
         while self.withdraw:
@@ -1118,11 +1132,13 @@ class CentralLink:
             except urllib.error.HTTPError as e:
                 if e.code in (404, 405):   # 2.2.4 보다 옛 중앙 — 뺄 길이 없다
                     self._warn_once("withdraw", "중앙이 옛 판이라 직접 뽑은 장을 중앙에서 빼지 못합니다 — 두 장 나갔는지 확인하세요")
-                    self.withdraw.clear()
+                    for k in list(self.withdraw):
+                        self.journal.drop_withdraw(k)
                 return
             except Exception:
                 return   # 다음 신호 때 다시
-            self.withdraw.popleft()
+            # 중앙이 답했다 — 뺐거나 · 이미 넘겼거나 · 받는 중이라 표식을 남겼거나(pending: 접수가 끝나면 중앙이 뺀다)
+            self.journal.drop_withdraw(key)
             no = (result or {}).get("print_no")
             what = (result or {}).get("result")
             if what == "withdrawn":
@@ -1156,13 +1172,48 @@ class CentralLink:
                 if failed or self._connected is False:
                     self._stop.wait(RETRY_SECONDS)
                 continue
-            # 이미 가져온 명령은 끄는 중이라도 처리한다 — 중앙은 가져간 장을 '넘긴 것'으로 보므로 버리면 사라진다
-            self.handle(command)
+            # 이미 가져온 명령은 끄는 중이라도 처리한다 — 중앙은 가져간 장을 '넘긴 것'으로 보므로 버리면 사라진다.
+            # 그 프린터의 줄에 넘기고 곧바로 다음 지시를 받으러 간다
+            self._dispatch(command)
+
+    LANE_IDLE_SECONDS = 60.0
+
+    def _dispatch(self, command):
+        """지시를 그 프린터의 줄에. 같은 프린터의 지시는 온 순서대로, 다른 프린터의 지시는 따로 돈다."""
+        printer = str(command.get("printer") or "")
+        with self._lanes_lock:
+            lane = self._lanes.get(printer)
+            if lane is None:
+                lane = queue.Queue()
+                self._lanes[printer] = lane
+                threading.Thread(target=self._lane_loop, args=(printer, lane), daemon=True,
+                                 name=f"central-lane-{printer[:24]}").start()
+            lane.put(command)
+
+    def _lane_loop(self, printer, lane):
+        while True:
+            try:
+                command = lane.get(timeout=self.LANE_IDLE_SECONDS)
+            except queue.Empty:
+                with self._lanes_lock:
+                    if lane.empty():           # 넣는 쪽도 이 잠금 안에서 넣는다 — 비었으면 정말 끝
+                        self._lanes.pop(printer, None)
+                        return
+                continue
+            try:
+                self.handle(command)
+            except Exception:   # handle 은 스스로 실패를 알린다 — 여기까지 오면 줄이 죽지 않게만
+                logger.exception("[중앙제어] 지시 처리 중 예외 — %s", printer)
 
     # -- 명령 ---------------------------------------------------------------
     def handle(self, command):
         cmd_id = str(command.get("id") or "")
         kind = command.get("type")
+        if command.get("ack") and cmd_id and not self._ack(cmd_id):
+            # 늦게 도착한 지시 — 중앙은 확인을 기다리다 이 장을 다른 프린터로 보냈다. 뽑으면 두 장이다
+            self._say(f"지시 {kind} 를 버립니다 — 중앙이 받았다는 확인을 기다리다 다른 프린터로 보냈습니다", logging.WARNING)
+            return
+        stage = ""
         try:
             if kind == "print":
                 result = self._do_print(command)
@@ -1172,19 +1223,38 @@ class CentralLink:
                 raise ValueError(f"모르는 명령: {kind!r}")
             ok, error = True, ""
             self._say(f"지시 {kind} 완료 — {result}")
+        except CommandFailed as e:
+            ok, result, stage = False, "", e.stage
+            error = f"{type(e.error).__name__}: {e.error}"[:500]
+            self._say(f"지시 {kind} 실패 ({stage}) — {error}", logging.WARNING)
         except Exception as e:
             ok, result, error = False, "", f"{type(e).__name__}: {e}"[:500]
             self._say(f"지시 {kind} 실패 — {error}", logging.WARNING)
         self.handled += 1
         if cmd_id:
-            if not ok:
-                # finished 보다 **먼저** — 신호가 그 사이에 만들어져도 '끝냈다'만 실리고 '실패'가 빠지는 일이 없게.
-                # 중앙은 결과를 기다리다 '넘긴 것'으로 둔 장을 이것으로 '실패'로 안다 (대기열에 없다 ≠ 나왔다)
-                self.failed.append(cmd_id)
-            self.finished.append(cmd_id)   # 다음 신호부터 "이것은 끝냈다"가 실린다
-        self._report(cmd_id, ok, result, error)
+            # failed 를 finished 보다 먼저, 그리고 디스크에 — 다시 켜져도 '끝냈다 · 실패했다' 가 남는다
+            self.journal.finish(cmd_id, ok)
+        self._report(cmd_id, ok, result, error, stage)
 
-    def _report(self, cmd_id, ok, result, error):
+    ACK_RETRY_SECONDS = 2.0
+
+    def _ack(self, cmd_id):
+        """중앙에 '이 지시를 받았다'. 200 이면 뽑고(True), 409 면 버린다(False). 답을 못 받으면 답이 올 때까지 다시 —
+        중앙은 확인이 없으면 다른 프린터로 보내므로, 받았는지 모르는 채로 뽑으면 두 장이 될 수 있다."""
+        while True:
+            try:
+                self.client.post_json(f"/agents/{self.host}/ack", {"id": cmd_id, "boot": self.boot}, timeout=10)
+                return True
+            except urllib.error.HTTPError as e:
+                if e.code in (409, 401, 403):
+                    return False
+            except Exception:
+                pass
+            if self._stop.is_set():
+                return False   # 끄는 중 — 뽑지 않는다. 중앙은 확인이 없으니 다른 프린터로, 다시 켜지면 기록이 없으니 다시 보낸다
+            self._stop.wait(self.ACK_RETRY_SECONDS)
+
+    def _report(self, cmd_id, ok, result, error, stage=""):
         """결과를 알린다 — 와이파이가 잠깐 끊겨도 RESULT_RETRY_SECONDS 동안 계속 (끄는 중이면 몇 번만).
 
         못 알려도 두 장은 안 된다: 중앙은 가져간 명령의 결과가 없으면 '넘긴 것'으로 두고 다음 신호로 판단한다.
@@ -1195,7 +1265,8 @@ class CentralLink:
             attempt += 1
             try:
                 self.client.post_json(f"/agents/{self.host}/result",
-                                      {"id": cmd_id, "ok": ok, "result": result, "error": error}, timeout=10)
+                                      {"id": cmd_id, "ok": ok, "result": result, "error": error, "stage": stage},
+                                      timeout=10)
                 return
             except Exception as e:
                 if attempt == 1:
@@ -1211,13 +1282,22 @@ class CentralLink:
         printer = str(command["printer"])
         title = str(command.get("title") or f"card-{print_no:04d}")
         self._say(f"지시 — #{print_no:04d} 을(를) {printer} 로")
-        data = self.client.download(f"/jobs/{print_no}/image", timeout=60)  # 스티커는 20MB 가 넘는다
-        fd, path = tempfile.mkstemp(prefix=f"card_{print_no:04d}_", suffix=".png")
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
+        try:
+            data = self.client.download(f"/jobs/{print_no}/image", timeout=60)  # 스티커는 20MB 가 넘는다
+            fd, path = tempfile.mkstemp(prefix=f"card_{print_no:04d}_", suffix=".png")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except Exception as e:
+            raise CommandFailed("download", e)   # 그림을 못 받았다 — 안 나온 것이 확실하다
+        self.journal.spool(str(command.get("id") or ""))   # 여기서부터 꺼지면 나왔는지 모른다
         # 파일은 print_file 이 큐에 넘기면 큐의 것(인쇄 뒤 큐가 지운다), 넘기기 전에 실패하면 print_file 이 지운다
-        return self.printers.print_file(path, printer, title, paper=str(command.get("paper") or ""),
-                                        offset=_offset_of(command))
+        try:
+            return self.printers.print_file(path, printer, title, paper=str(command.get("paper") or ""),
+                                            offset=_offset_of(command))
+        except NotSpooled as e:
+            raise CommandFailed("queue", e)
+        except Exception as e:
+            raise CommandFailed("spool", e)
 
     def _do_test_print(self, command):
         printer = str(command["printer"])
@@ -1305,6 +1385,95 @@ def _offset_of(command):
         except (TypeError, ValueError):
             return None
     return None
+
+
+class NotSpooled(RuntimeError):
+    """윈도우에 넘기기 전에 실패했다 (드라이버 설정 · 큐에 넣기 · 큐가 막혀 뺌) — 안 나온 것이 확실하다."""
+
+
+class CommandFailed(Exception):
+    """지시 처리 실패 + 어느 단계였는지 (download · queue · spool) — 중앙이 다시 보낼지 정한다."""
+
+    def __init__(self, stage, error):
+        super().__init__(str(error))
+        self.stage = stage
+        self.error = error
+
+
+class Journal:
+    """끝낸 · 실패한 · 윈도우에 넘기는 중인 지시 id — 디스크에 남긴다 (프로그램이 다시 켜져도).
+
+    중앙은 '이 PC 가 다시 켜졌는데 그 지시를 끝냈다는 기록이 없다' 로 안 나온 장을 알아 다시 보낸다. 메모리에만 두면
+    다시 켜진 뒤 끝낸 장도 '기록 없음' 이 되어 두 장, 넘기던 장은 구별할 수 없다.
+    """
+
+    def __init__(self, path=None, keep=50):
+        self.path = path
+        self._lock = threading.Lock()
+        data = {}
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+            except (OSError, ValueError):
+                data = {}
+        self.finished = collections.deque([str(i) for i in data.get("finished", [])][-keep:], maxlen=keep)
+        self.failed = collections.deque([str(i) for i in data.get("failed", [])][-keep:], maxlen=keep)
+        self.spooling = collections.deque([str(i) for i in data.get("spooling", [])][-keep:], maxlen=keep)
+        self.withdraw = collections.deque([str(i) for i in data.get("withdraw", [])][-keep:], maxlen=keep)
+
+    def _save(self):
+        if not self.path:
+            return
+        tmp = None
+        try:
+            folder = os.path.dirname(self.path) or "."
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix="journal.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"finished": list(self.finished), "failed": list(self.failed),
+                           "spooling": list(self.spooling), "withdraw": list(self.withdraw)}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            tmp = None
+        except OSError as e:
+            logger.warning("[중앙제어] 지시 기록을 저장하지 못했습니다: %s", e)
+        finally:
+            if tmp:
+                _remove_quietly(tmp)
+
+    def spool(self, cmd_id):
+        """윈도우에 넘기기 직전 — 여기서 꺼지면 나왔는지 모른다 (중앙이 다시 보내지 않고 사람이 보게 한다)."""
+        with self._lock:
+            if cmd_id and cmd_id not in self.spooling:
+                self.spooling.append(cmd_id)
+                self._save()
+
+    def finish(self, cmd_id, ok):
+        """끝 — 실패면 failed 를 finished 보다 **먼저** (신호가 그 사이에 만들어져도 '끝냄' 만 실리지 않게)."""
+        with self._lock:
+            if not ok:
+                self.failed.append(cmd_id)
+            self.finished.append(cmd_id)
+            try:
+                self.spooling.remove(cmd_id)
+            except ValueError:
+                pass
+            self._save()
+
+    def note_withdraw(self, job_key):
+        with self._lock:
+            if job_key and job_key not in self.withdraw:
+                self.withdraw.append(job_key)
+                self._save()
+
+    def drop_withdraw(self, job_key):
+        with self._lock:
+            try:
+                self.withdraw.remove(job_key)
+            except ValueError:
+                return
+            self._save()
 
 
 def _remove_quietly(path):

@@ -160,5 +160,39 @@ class FailedCommandsTest(unittest.TestCase):
         self.assertFalse(caught.exception.maybe_received)
 
 
+class LanesTest(unittest.TestCase):
+    """프린터마다 따로 — 한 프린터의 큰 그림 받기 · 인쇄가 같은 PC 의 다른 프린터 지시를 막지 않는다."""
+
+    def test_a_stuck_printer_does_not_hold_up_the_other_printer(self):
+        import threading
+
+        gate = threading.Event()
+        done = []
+
+        class Printers:
+            def report(self):
+                return []
+
+            def print_file(self, path, printer, title, paper="", offset=None):
+                if printer == "STICKER":
+                    gate.wait(5)        # 20MB 그림을 약한 와이파이로 받는 중이라 치자
+                done.append((printer, title))
+                return f"gdi -> {printer}|doc={title}|printer={printer}"
+
+        link = CentralLink(mock.Mock(get=lambda k, d=None: d), Printers())
+        link.client = mock.Mock(target="http://c")
+        link.client.download.return_value = b"png"
+        link._report = lambda *a: None
+        link._dispatch({"id": "s1", "type": "print", "print_no": 1, "printer": "STICKER", "title": "card-0001"})
+        link._dispatch({"id": "p1", "type": "print", "print_no": 2, "printer": "PHOTO", "title": "card-0002"})
+        link._dispatch({"id": "p2", "type": "print", "print_no": 3, "printer": "PHOTO", "title": "card-0003"})
+        self.assertTrue(wait_until(lambda: len(done) == 2, timeout=2))
+        self.assertEqual(done, [("PHOTO", "card-0002"), ("PHOTO", "card-0003")])   # 같은 프린터는 온 순서대로
+        gate.set()
+        self.assertTrue(wait_until(lambda: len(done) == 3, timeout=2))
+        self.assertEqual(done[-1], ("STICKER", "card-0001"))
+        self.assertEqual(set(link.finished), {"s1", "p1", "p2"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -354,5 +354,104 @@
     "role",
     "spooling",
     "version"
-  ]
+  ],
+  "capabilities": {
+    "about": "판·기능 목록 — 신호(heartbeat)의 caps 와 중앙 /session 의 caps 로 서로 알린다 (B 단계에서 구현). 상대가 모르는 기능의 지시는 보내지 않고, 그 기능의 버튼은 화면에서 숨긴다. 상태 값은 새로 만들지 않는다 (옛 코어닷프린트는 모르는 상태를 'queued' 로 읽는다). since = 처음 들어간 판, planned = 개편에서 넣을 것.",
+    "coredotprinter": {
+      "ack": {
+        "since": "2.10.5",
+        "meaning": "지시를 받으면 '받았다'(ack)를 보낸다 — 중앙은 확인이 없으면 분실로 못 박고 다른 프린터로"
+      },
+      "journal": {
+        "since": "2.10.5",
+        "meaning": "끝낸 · 실패한 · 넘기던 지시를 디스크에 적고 boot · spooling · after · failed 로 알린다"
+      },
+      "outbox": {
+        "since": "2.10.5",
+        "meaning": "받았을 수도 있는 장을 보낼 줄(디스크)에 들고 같은 열쇠로 다시 보낸다"
+      },
+      "forward-role": {
+        "since": "2.10.5",
+        "meaning": "프린터 위치 '중앙 PC 에' — 넘기기만, 프린터를 알리지 않는다"
+      },
+      "result-stage": {
+        "since": "2.10.5",
+        "meaning": "결과에 실패 단계(download · queue · spool)를 싣는다"
+      },
+      "cancel": {
+        "since": "2.10.6",
+        "meaning": "cancel 지시 — 그 문서를 윈도우 대기열에서 지운다"
+      },
+      "jobs-null": {
+        "since": "2.10.6",
+        "meaning": "윈도우 대기열을 못 읽으면 jobs: null (빈 목록이 아니라)"
+      },
+      "journal-lost": {
+        "since": "2.10.6",
+        "meaning": "일지를 못 읽었으면 journal_lost"
+      },
+      "leave": {
+        "planned": "C",
+        "meaning": "정리하고 끄기 — 중앙에 '그만 씀' 을 알리고 돌려받기"
+      },
+      "return-cards": {
+        "planned": "C",
+        "meaning": "돌려받은 장(그 PC 출신, 아직 안 넘긴 장)을 이 PC 의 맞는 프린터로"
+      },
+      "driver-dialog": {
+        "planned": "C",
+        "meaning": "중앙의 '드라이버 설정 창 열기' 지시"
+      },
+      "emergency-rows": {
+        "planned": "C",
+        "meaning": "비상용 줄 — 중앙 PC 프린터 설정 사본을 들고 있다가 같은 프린터를 꽂으면 켬"
+      },
+      "claim-direct": {
+        "planned": "D",
+        "meaning": "직접 뽑기 전에 중앙에 '이 열쇠는 내가 뽑음' 을 먼저 등록"
+      },
+      "job-id": {
+        "planned": "D",
+        "meaning": "윈도우 작업 ID 를 보고에 싣는다"
+      },
+      "caps": {
+        "planned": "B",
+        "meaning": "이 목록 자체 — caps 를 싣는 판"
+      }
+    },
+    "central": {
+      "ack-lease": {
+        "since": "2.2.4",
+        "meaning": "ack 를 기다리고 없으면 분실(lost)로"
+      },
+      "by-key": {
+        "since": "2.2.4",
+        "meaning": "GET /jobs/by-key/{key}"
+      },
+      "withdraw": {
+        "since": "2.2.4",
+        "meaning": "POST /print-image/withdraw — 직접 뽑은 장을 중앙에서 뺀다"
+      },
+      "replaces": {
+        "since": "2.2.4",
+        "meaning": "사이트 [다시 인쇄]의 replaces — 두 곳 재출력 막기"
+      },
+      "timeline": {
+        "since": "2.2.6",
+        "meaning": "GET /timeline — 단계 시각 (지연 측정)"
+      },
+      "lanes": {
+        "planned": "D1",
+        "meaning": "순서 바꾸는 대기열 · 프린터 줄"
+      },
+      "leave": {
+        "planned": "C",
+        "meaning": "PC 의 '그만 씀' 을 받아 돌려주기"
+      },
+      "caps": {
+        "planned": "B",
+        "meaning": "/session 에 caps"
+      }
+    }
+  }
 }

@@ -11,3 +11,5 @@ data/
 server.log*
 error.log.1
 startup.log*
+outbox/
+central_journal.json

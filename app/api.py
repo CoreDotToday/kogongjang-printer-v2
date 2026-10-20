@@ -5,6 +5,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -13,7 +14,7 @@ from fastapi.responses import Response
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, kiosk, printing, routing
+from . import VERSION, aliases, central, compose, devmode, kiosk, outbox, printing, routing
 from . import template as tpl
 from .config import get_config
 from .jobs import PrintJobQueue, QueueFull
@@ -222,8 +223,15 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
     # '프린터가 중앙 PC 에' — 이 PC 에는 뽑을 프린터가 없다. 중앙에 닿지 않으면 이 PC 의 기본 프린터(PDF 등)로
     # 잘못 나가지 않게 사이트에 그대로 알린다
     forward_only = link.forward_only
+    key = (tag or {}).get("job_key", "")
+    held = _get_outbox().get(key) if key else None
+    if held is not None:
+        return _held_answer(held)   # 이미 보낼 줄에 있다 (다시 켜진 뒤 사이트가 같은 열쇠로 다시 보냄)
     if not link.connected:
         if forward_only:
+            if key:
+                # 넘기기만 하는 PC — 이 PC 에는 뽑을 프린터가 없다. 오류를 돌려주면 다시 누르지 않는 한 빠진다 — 들고 있다가 보낸다
+                return _hold(tmp_path, filename, printer, kind, name, ref, tag, "중앙에 연결돼 있지 않음")
             logger.warning("인쇄를 받지 못했습니다 — 중앙 인쇄 PC 에 연결돼 있지 않습니다 (중앙 주소 · 네트워크 확인)")
             raise HTTPException(status_code=503, detail="중앙 인쇄 PC 에 연결돼 있지 않습니다 — 잠시 뒤 다시 보내세요")
         return None
@@ -240,14 +248,20 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
         raise HTTPException(status_code=e.status if e.status in (400, 409, 413) else 502,
                             detail=f"중앙이 거절했습니다: {e.detail}")
     except central.CentralUnavailable as e:
+        if e.no_printer:
+            if forward_only:
+                logger.warning("인쇄를 넘기지 못했습니다 (중앙 인쇄 PC) — %s", e)
+                raise HTTPException(status_code=503, detail=f"중앙이 이 인쇄를 받지 못했습니다 — {e}")
+            logger.warning("[중앙제어] 중앙에 그 종류 프린터가 없어 이 PC 에서 인쇄합니다 — %s", e)
+            return None
+        if key and (forward_only or e.maybe_received):
+            # 받았을 수도 있다(시간 초과 · 끊김 · 5xx) — 여기서 뽑으면 중앙도 뽑아 두 장이 될 수 있다. 같은 열쇠로 다시 보낸다.
+            # 넘기기만 하는 PC 는 확실히 못 보냈어도 들고 있다 (뽑을 프린터가 없다)
+            return _hold(tmp_path, filename, printer, kind, name, ref, tag, str(e))
         if forward_only:
-            note = " — 중앙이 받았을 수도 있으니 대시보드를 확인하세요" if e.maybe_received else ""
-            logger.warning("인쇄를 넘기지 못했습니다 (중앙 인쇄 PC) — %s%s", e, note)
+            logger.warning("인쇄를 넘기지 못했습니다 (중앙 인쇄 PC) — %s", e)
             raise HTTPException(status_code=503, detail=f"중앙이 이 인쇄를 받지 못했습니다 — {e}")
         logger.warning("[중앙제어] 중앙에 넘기지 못해 이 PC 에서 인쇄합니다 — %s", e)
-        if e.maybe_received and (tag or {}).get("job_key"):
-            # 중앙이 사실은 받아 두었을 수 있다 — 다시 붙으면 '그 장은 이 PC 가 뽑았다' 고 알려 빼게 한다
-            link.note_direct_print(tag["job_key"])
         return None
     print_no = int(job.get("print_no") or 0)
     return {
@@ -300,6 +314,133 @@ def print_image(
     return result
 
 
+# ---- 중앙으로 보낼 줄 ----------------------------------------------------------------
+_outbox = None
+_outbox_lock = __import__("threading").Lock()
+#: 프린터가 이 PC 에 있는 PC — 받았을 수도 있어 줄에 넣은 장을, 중앙이 이만큼 안 되면 이 PC 에서 뽑는다 (그때는 '빼 달라' 도)
+OUTBOX_LOCAL_AFTER = 30.0
+#: 이만큼 지나도 못 보내면 버린다 (손님은 이미 떠났다) — 오류로 남는다
+OUTBOX_MAX_AGE = 15 * 60.0
+
+
+def _get_outbox():
+    global _outbox
+    with _outbox_lock:
+        if _outbox is None:
+            path = getattr(get_config(), "path", None)
+            folder = os.path.join(os.path.dirname(path) if isinstance(path, str) and path else tempfile.gettempdir(),
+                                  "outbox")
+            _outbox = outbox.Outbox(folder, _send_held)
+            _outbox.start()
+        return _outbox
+
+
+def _hold(tmp_path, filename, printer, kind, name, ref, tag, why):
+    with open(tmp_path, "rb") as f:
+        data = f.read()
+    link = central.get_link()
+    try:
+        meta = _get_outbox().put(tag["job_key"], data, {
+            "filename": filename or "card.png", "printer": printer or "", "kind": kind or "", "name": name or "",
+            "ref": ref or "", "tag": tag, "forward": bool(link and link.forward_only)})
+    except OSError as e:
+        raise HTTPException(status_code=503, detail=f"중앙에 닿지 않고 보낼 줄도 쓸 수 없습니다 — {e}")
+    logger.warning("[중앙제어] 중앙에 넘기지 못해 보낼 줄에 넣었습니다 — 같은 열쇠로 다시 보냅니다 (%s)", why)
+    return _held_answer(meta)
+
+
+def _held_answer(meta):
+    return {"status": "queued", "file": meta.get("filename"), "printer": "중앙(보낼 줄)",
+            "job_id": f"pending-{meta['key']}", "central": True, "pending": meta.get("state") == "waiting"}
+
+
+def _held_status(key):
+    meta = _get_outbox().get(key)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    state = meta.get("state")
+    base = {"id": f"pending-{key}", "file": meta.get("filename"), "printer": "중앙(보낼 줄)", "error": meta.get("error")}
+    if state == "waiting":
+        return {**base, "status": "queued", "detail": "중앙으로 보낼 줄에서 기다리는 중"}
+    if state == "failed":
+        return {**base, "status": "error"}
+    if state == "sent":
+        link = central.get_link()
+        job = link.job_status(int(meta.get("print_no") or 0)) if link else None
+        return job if job is not None else {**base, "status": "queued", "print_no": meta.get("print_no")}
+    if state == "local":
+        job = jobs.get_job(meta.get("local_job") or "")
+        return job if job is not None else {**base, "status": "done"}
+    return {**base, "status": "queued"}
+
+
+def _send_held(meta, image_path):
+    """보낼 줄의 한 장 — 중앙에 다시 보내 보고, 프린터가 이 PC 에 있으면 오래 안 될 때 이 PC 에서 뽑는다."""
+    link = central.get_link()
+    age = time.time() - float(meta.get("created") or time.time())
+    forward_only = bool(link.forward_only) if link else bool(meta.get("forward"))
+    if link is not None and link.enabled and link.connected:
+        with open(image_path, "rb") as f:
+            data = f.read()
+        suffix = os.path.splitext(meta.get("filename") or "")[1].lower()
+        content_type = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+        try:
+            job = link.forward_print(data, meta.get("filename") or "card.png", kind=meta.get("kind") or "",
+                                     name=meta.get("name") or "", ref=meta.get("ref") or "",
+                                     source=f"{meta.get('printer') or 'kiosk'}-{link.host}", content_type=content_type,
+                                     tag=meta.get("tag") or {})
+            logger.warning("[중앙제어] 보낼 줄의 카드를 중앙으로 보냈습니다 — #%04d", int(job.get("print_no") or 0))
+            return {"state": "sent", "print_no": int(job.get("print_no") or 0), "kind": job.get("kind")}
+        except central.CentralRefused as e:
+            logger.error("[중앙제어] 보낼 줄의 카드를 중앙이 거절했습니다 — %s", e)
+            return {"state": "failed", "error": f"중앙이 거절: {e.detail}"}
+        except central.CentralUnavailable as e:
+            if e.no_printer and not forward_only:
+                return _print_held_here(meta, image_path, link)
+            if e.no_printer:
+                return {"state": "failed", "error": str(e)}
+    if not forward_only and age >= OUTBOX_LOCAL_AFTER:
+        done = _print_held_here(meta, image_path, link)
+        if done:
+            return done
+    if age >= OUTBOX_MAX_AGE:
+        logger.error("[중앙제어] 보낼 줄의 카드를 %d분 동안 보내지 못해 버립니다 — %s", int(OUTBOX_MAX_AGE // 60), meta.get("key"))
+        return {"state": "failed", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않아 보내지 못했습니다"}
+    return None
+
+
+def _print_held_here(meta, image_path, link):
+    """이 PC 에서 뽑는다 — 중앙이 사실 받아 두었을 수 있으니 뽑은 **뒤에** '빼 달라' 를 남긴다."""
+    tag = meta.get("tag") or {}
+    try:
+        with Image.open(image_path) as img:
+            size = img.size
+        target, devmode_blob, _how = _route_card(meta.get("printer") or None, meta.get("kind") or None,
+                                                 tag.get("width_mm"), tag.get("height_mm"), size)
+        fd, copy = tempfile.mkstemp(suffix=os.path.splitext(meta.get("filename") or "")[1] or ".png")
+        with os.fdopen(fd, "wb") as f, open(image_path, "rb") as src:
+            f.write(src.read())
+        job_id = jobs.submit(copy, target, filename=meta.get("filename") or "", devmode_blob=devmode_blob)
+    except HTTPException as e:
+        logger.warning("[중앙제어] 보낼 줄의 카드를 이 PC 에서도 뽑을 수 없습니다 — %s (계속 중앙에 보내 봅니다)", e.detail)
+        return None
+    except QueueFull:
+        return None
+    if link is not None and meta.get("key"):
+        link.note_direct_print(meta["key"])
+    logger.warning("[중앙제어] 중앙에 닿지 않아 보낼 줄의 카드를 이 PC 에서 뽑았습니다 — %s", target)
+    return {"state": "local", "local_job": job_id}
+
+
+@api.on_event("startup")
+def _resume_outbox():
+    # 다시 켜졌을 때 보낼 줄에 남은 장을 이어서 보낸다
+    try:
+        _get_outbox()
+    except OSError as e:
+        logger.warning("보낼 줄을 열지 못했습니다: %s", e)
+
+
 def _take_print(file, printer, kind, name, ref, tag):
     suffix = os.path.splitext(file.filename or "")[1] or ".png"
     tmp_path = None
@@ -350,6 +491,8 @@ def _take_print(file, printer, kind, name, ref, tag):
 @api.get("/print-jobs/{job_id}")
 def get_print_job(job_id: str):
     """인쇄 작업 상태 조회 (queued/printing/done/error). `central-<번호>` 는 중앙 큐의 작업."""
+    if job_id.startswith("pending-"):
+        return _held_status(job_id[len("pending-"):])
     if job_id.startswith("central-"):
         link = central.get_link()
         number = job_id[len("central-"):]
@@ -369,7 +512,8 @@ def get_print_job(job_id: str):
 async def health_check():
     """서버 상태 확인 — app 식별자·버전 포함 (중복 실행 감지, 키오스크 앱의 버전 확인용)"""
     link = central.get_link()
-    return {"status": "ok", "app": "coredot-printer", "version": VERSION,
+    waiting = len(_get_outbox().waiting()) if _outbox is not None else 0
+    return {"status": "ok", "app": "coredot-printer", "version": VERSION, "outbox": waiting,
             # 사이트가 '지금 누가 정하나' 를 알게 — 중앙이 켜져 연결돼 있으면 중앙, 아니면 이 프로그램
             "central": {"enabled": bool(link and link.enabled), "connected": bool(link and link.connected),
                         "role": link.role if link else ""}}

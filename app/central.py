@@ -113,9 +113,10 @@ class CentralUnavailable(Exception):
     그러면 직접 뽑은 뒤 중앙에 '그 장은 내가 뽑았다' 고 알려 빼게 한다 (두 장이 나가지 않게).
     """
 
-    def __init__(self, message="", maybe_received=False):
+    def __init__(self, message="", maybe_received=False, no_printer=False):
         super().__init__(message)
         self.maybe_received = maybe_received
+        self.no_printer = no_printer   # 중앙에 그 종류 프린터가 없다(503 no-printer) — 다시 보내도 같다
 
 
 class CentralRefused(Exception):
@@ -1344,11 +1345,14 @@ class CentralLink:
             # 503 + no-printer 는 '중앙에 그 종류 프린터가 없다' — 중앙이 받지 않았다 (열쇠도 풀어 둔다).
             # 그 밖의 5xx 는 받아 둔 뒤에 났을 수 있다 — 직접 뽑고 '내가 뽑았다' 를 알려 빼게 한다 (못 받았으면 'unknown' 으로 끝)
             reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
-            raise CentralUnavailable(detail, maybe_received=e.code >= 500 and reason != "no-printer")
+            raise CentralUnavailable(detail, maybe_received=e.code >= 500 and reason != "no-printer",
+                                     no_printer=reason == "no-printer")
         except urllib.error.URLError as e:
             # 연결 자체가 안 됨(거절·주소 없음) — 중앙은 이 장을 못 받았다. 시간 초과는 받았을 수도 있다
             reason = getattr(e, "reason", None)
-            raise CentralUnavailable(f"{type(e).__name__}: {e}", maybe_received=isinstance(reason, socket.timeout))
+            # 연결 거부 · 주소 없음 = 보내지도 못했다. 리셋 · 시간 초과 = 보내는 도중이나 답을 기다리다 — 받았을 수도
+            sure_not = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+            raise CentralUnavailable(f"{type(e).__name__}: {e}", maybe_received=not sure_not)
         except Exception as e:
             raise CentralUnavailable(f"{type(e).__name__}: {e}", maybe_received=True)
         self._say(f"카드를 중앙으로 — #{int(job.get('print_no') or 0):04d} ({job.get('kind') or '종류 미정'})")

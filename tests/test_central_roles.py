@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """중앙제어 '프린터 위치' (2.10.5) — 프린터가 이 PC 에(대행) / 중앙 PC 에(넘기기만)."""
 import time
+import os
 import unittest
 from unittest import mock
 
@@ -86,14 +87,23 @@ class RoleTest(unittest.TestCase):
             with self.assertRaises(HTTPException) as caught:
                 api._forward_to_central("x.png", "x.png", None, "card", "", "", {})
         self.assertEqual(caught.exception.status_code, 503)
-        # 연결은 됐는데 중앙이 못 받음(끊김 · 5xx) — 역시 이 PC 에서 뽑지 않는다
+        # 연결은 됐는데 중앙이 못 받음(끊김 · 5xx) — 이 PC 에서 뽑지 않고, 버리지도 않는다: 보낼 줄에 들고 있다가
+        # 같은 열쇠로 다시 보낸다 (예전엔 503 — 사이트가 다시 누르지 않으면 빠졌다)
+        import tempfile
+
+        from app import outbox
+
+        folder = tempfile.mkdtemp()
+        card = os.path.join(folder, "x.png")
+        with open(card, "wb") as f:
+            f.write(b"png")
         link.connected = True
         link.forward_print.side_effect = central.CentralUnavailable("down", maybe_received=True)
-        with mock.patch.object(central, "get_link", return_value=link), \
-                mock.patch("builtins.open", mock.mock_open(read_data=b"png")):
-            with self.assertRaises(HTTPException) as caught:
-                api._forward_to_central("x.png", "x.png", None, "card", "", "", {"job_key": "k"})
-        self.assertEqual(caught.exception.status_code, 503)
+        box = outbox.Outbox(os.path.join(folder, "outbox"), lambda m, p: None)
+        with mock.patch.object(central, "get_link", return_value=link), mock.patch.object(api, "_outbox", box):
+            answer = api._forward_to_central(card, "x.png", None, "card", "", "", {"job_key": "k"})
+            self.assertEqual((answer["job_id"], answer["pending"]), ("pending-k", True))
+            self.assertEqual(api._held_status("k")["status"], "queued")
         link.note_direct_print.assert_not_called()   # 직접 뽑지 않았으니 중앙에서 뺄 것도 없다
 
     def test_agent_role_still_prints_here_when_the_central_is_down(self):

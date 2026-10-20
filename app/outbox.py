@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+"""중앙으로 보낼 줄 — 중앙에 닿지 않거나 받았는지 모를 때 카드를 버리지 않고 디스크에 들고 있다가 다시 보낸다.
+
+같은 열쇠(job_key)로 다시 보내므로 중앙이 이미 받아 두었으면 그 장을 돌려줄 뿐 두 장이 되지 않는다.
+예전엔 받았는지 모를 때 이 PC 에서 바로 뽑고 '빼 달라' 를 보냈는데, 중앙이 이미 프린터로 넘겼으면 두 장이 됐고
+(무선 시험에서 실제로 났다), 넘기기만 하는 PC 는 사이트에 오류를 돌려줘 아무도 다시 누르지 않으면 빠졌다.
+
+카드마다 그림(.bin)과 상태(.json)를 남긴다 — 프로그램이 다시 켜져도 이어서 보낸다. 보낸 뒤엔 그림을 지우고
+상태만 하루 남긴다 (사이트가 `pending-<열쇠>` 로 상태를 묻는다).
+상태: waiting(보낼 차례) · sent(중앙이 받음, print_no) · local(이 PC 에서 뽑음, local_job) · failed(error)
+"""
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import threading
+import time
+
+logger = logging.getLogger(__name__)
+
+KEEP_DONE_SECONDS = 24 * 3600
+MAX_BYTES = 1024 * 1024 * 1024   # 1GB — 스티커 한 장이 20MB 남짓
+
+
+def _name(key):
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
+
+
+class Outbox:
+    def __init__(self, folder, send, interval=2.0, clock=time.time):
+        """send(meta, image_path) → 상태 갱신 dict (state 등) 또는 None(아직 — 다음에 다시)."""
+        self.folder = folder
+        self.send = send
+        self.interval = interval
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._items = {}
+        self._thread = None
+        self._stop = threading.Event()
+        os.makedirs(folder, exist_ok=True)
+        for fname in os.listdir(folder):
+            if fname.endswith(".json"):
+                try:
+                    with open(os.path.join(folder, fname), "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    if isinstance(meta, dict) and meta.get("key"):
+                        self._items[meta["key"]] = meta
+                except (OSError, ValueError):
+                    continue
+        self._forget_old()
+
+    # -- 파일 ------------------------------------------------------------------
+    def _paths(self, key):
+        base = os.path.join(self.folder, _name(key))
+        return base + ".json", base + ".bin"
+
+    def _save(self, meta):
+        path, _ = self._paths(meta["key"])
+        fd, tmp = tempfile.mkstemp(dir=self.folder, prefix="item.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _bytes(self):
+        total = 0
+        for meta in self._items.values():
+            if meta.get("state") == "waiting":
+                total += int(meta.get("size") or 0)
+        return total
+
+    def _forget_old(self):
+        now = self.clock()
+        for key, meta in list(self._items.items()):
+            if meta.get("state") != "waiting" and now - float(meta.get("done_at") or now) > KEEP_DONE_SECONDS:
+                for path in self._paths(key):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                del self._items[key]
+
+    # -- 넣기 · 묻기 ----------------------------------------------------------------
+    def put(self, key, data, meta):
+        """카드를 줄에 넣는다 (이미 있으면 그대로). 디스크에 다 쓴 뒤에 돌아온다. 줄이 너무 크면 OSError."""
+        with self._lock:
+            if key in self._items:
+                return dict(self._items[key])
+            if self._bytes() + len(data) > MAX_BYTES:
+                raise OSError("중앙으로 보낼 줄이 가득 찼습니다")
+            meta = {**meta, "key": key, "state": "waiting", "created": self.clock(), "size": len(data), "attempts": 0}
+            _, image = self._paths(key)
+            with open(image, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            self._save(meta)
+            self._items[key] = meta
+        self._wake()
+        return dict(meta)
+
+    def get(self, key):
+        with self._lock:
+            meta = self._items.get(key)
+            return dict(meta) if meta else None
+
+    def waiting(self):
+        with self._lock:
+            return sorted((dict(m) for m in self._items.values() if m.get("state") == "waiting"),
+                          key=lambda m: m.get("created") or 0)
+
+    # -- 보내기 ---------------------------------------------------------------------
+    def run_once(self):
+        """기다리는 장을 오래된 것부터 한 번씩 보내 본다 (시험이 직접 부른다)."""
+        for meta in self.waiting():
+            _, image = self._paths(meta["key"])
+            try:
+                update = self.send(meta, image)
+            except Exception:
+                logger.exception("[보낼 줄] %s 를 보내다 예외", meta["key"])
+                update = None
+            with self._lock:
+                current = self._items.get(meta["key"])
+                if current is None or current.get("state") != "waiting":
+                    continue
+                current["attempts"] = int(current.get("attempts") or 0) + 1
+                if update:
+                    current.update(update)
+                    if current.get("state") != "waiting":
+                        current["done_at"] = self.clock()
+                        try:
+                            os.remove(image)
+                        except OSError:
+                            pass
+                try:
+                    self._save(current)
+                except OSError as e:
+                    logger.warning("[보낼 줄] 상태를 저장하지 못했습니다: %s", e)
+        with self._lock:
+            self._forget_old()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="central-outbox")
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _wake(self):
+        pass   # 다음 차례(interval)에 보낸다 — 넣자마자 같은 실패를 되풀이하지 않게
+
+    def _loop(self):
+        while not self._stop.is_set():
+            if self.waiting():
+                self.run_once()
+            self._stop.wait(self.interval)

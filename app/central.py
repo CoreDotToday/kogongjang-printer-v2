@@ -553,7 +553,8 @@ class LocalPrinters:
         import win32print
 
         n = 0
-        handle = win32print.OpenPrinter(printer, {"DesiredAccess": win32print.PRINTER_ALL_ACCESS})
+        # 이 프로그램이 넣은 작업만 지우므로 '사용' 권한이면 된다 (관리자 권한이 없는 키오스크 PC 에서 거부되지 않게)
+        handle = win32print.OpenPrinter(printer, {"DesiredAccess": win32print.PRINTER_ACCESS_USE})
         try:
             for job in win32print.EnumJobs(handle, 0, 999, 1) or []:
                 if str(job.get("pDocument") or "") == title:

@@ -157,6 +157,7 @@ api.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Print-Reason"],   # 사이트가 '같은 열쇠를 아직 처리 중'(409)을 가려 읽게 — 다른 출처라 열어 줘야 보인다
 )
 
 
@@ -308,11 +309,14 @@ def print_image(
     tag = {"width_mm": width_mm, "height_mm": height_mm, "paper": paper, "job_key": job_key, "code": code,
            "kiosk": kiosk, "replaces": replaces}
     tag = {k: v.strip() for k, v in tag.items() if isinstance(v, str) and v.strip()}
+    if tag.get("job_key"):
+        tag["job_key"] = tag["job_key"][:128]   # 중앙이 받는 길이 — 넘기기에서만 자르면 빼기 · 상태 묻기의 열쇠와 어긋났다
     try:
         result, again = _once.run(tag.get("job_key", ""),
                                   lambda: _take_print(file, printer, kind, name, ref, tag))
     except StillWorking:
-        raise HTTPException(status_code=409, detail="같은 인쇄(job_key)를 아직 처리하는 중입니다 — 다시 보내지 마세요")
+        raise HTTPException(status_code=409, detail="같은 인쇄(job_key)를 아직 처리하는 중입니다 — 다시 보내지 마세요",
+                            headers={"X-Print-Reason": "still-working"})   # 사이트는 '받았을 수도' 로 열쇠 확인
     if again:
         logger.info("같은 인쇄를 다시 받음 (job_key %s) — 새로 뽑지 않고 처음 답(%s)을 돌려줍니다",
                     tag.get("job_key"), result.get("job_id"))
@@ -534,14 +538,13 @@ def _take_print(file, printer, kind, name, ref, tag):
             raise
         job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob)
         if tag.get("job_key"):
-            link = central.get_link()
-            if link is not None and link.enabled:
-                # 중앙제어가 켜진 채 이 PC 에서 뽑았다 — 다시 켜져 Once(메모리)를 잊어도 열쇠로 찾게 (사이트는 30분 따라간다)
-                try:
-                    _get_outbox().note(tag["job_key"], {"state": "local", "local_job": job_id,
-                                                         "filename": file.filename or "card.png"})
-                except OSError:
-                    pass
+            # 이 PC 에서 뽑았다 — 다시 켜져 Once(메모리, 10분)를 잊어도 열쇠로 찾게 (사이트는 60분까지 따라간다).
+            # 중앙제어가 꺼져 있을 때도 — 예전엔 켜져 있을 때만 남겨, 꺼진 채 뽑은 장을 사이트가 '못 보냄' 으로 닫았다
+            try:
+                _get_outbox().note(tag["job_key"], {"state": "local", "local_job": job_id,
+                                                     "filename": file.filename or "card.png"})
+            except OSError:
+                pass
     except QueueFull as e:
         if tmp_path:
             try:

@@ -33,7 +33,12 @@ class Config:
         except FileNotFoundError:
             pass
         except Exception as e:
-            logger.warning("config.json 로드 실패: %s", e)
+            logger.warning("config.json 로드 실패: %s — 깨진 파일은 .bad 로 옮깁니다", e)
+            # 그대로 두면 곧 빈 설정으로 덮여 기기 ID 가 바뀐다 → 중앙이 이 PC 를 'PC-2' 로 받아 프린터 지정이 풀린다
+            try:
+                os.replace(self.path, self.path + ".bad")
+            except OSError:
+                pass
         return {}
 
     def get(self, key, default=None):

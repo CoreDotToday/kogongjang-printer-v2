@@ -98,12 +98,16 @@ class Outbox:
                 return dict(self._items[key])
             if self._bytes() + len(data) > MAX_BYTES:
                 raise OSError("중앙으로 보낼 줄이 가득 찼습니다")
+        # 그림(최대 수십 MB)은 잠금 밖에서 — 쓰는 동안 /health 의 '보낼 줄 수' 가 멈추지 않게. 같은 열쇠는 Once 가 한 번만 들여보낸다
+        _, image = self._paths(key)
+        with open(image, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        with self._lock:
+            if key in self._items:
+                return dict(self._items[key])
             meta = {**meta, "key": key, "state": "waiting", "created": self.clock(), "size": len(data), "attempts": 0}
-            _, image = self._paths(key)
-            with open(image, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
             self._save(meta)
             self._items[key] = meta
             self._mono[key] = time.monotonic()
@@ -127,6 +131,10 @@ class Outbox:
         with self._lock:
             meta = self._items.get(key)
             return dict(meta) if meta else None
+
+    def from_this_run(self, key):
+        """이 프로그램이 켜진 뒤에 넣은 장인가 (아니면 지난번 실행에서 남은 장)."""
+        return key in self._mono
 
     def age(self, meta):
         """그 장을 들고 있은 시간(초). 이 프로세스에서 넣은 장은 monotonic — 시계가 앞으로 뛰어도 서둘러 뽑거나 버리지 않게.

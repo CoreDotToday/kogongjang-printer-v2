@@ -55,6 +55,37 @@ def show_startup_error(title, message):
         pass
 
 
+_INSTANCE_MUTEX = None
+
+
+def _single_instance():
+    """이 PC 에서 한 번만 — 둘이 켜지면 같은 일지 · 기기 ID 로 번갈아 신호를 보내 중앙이 '다시 켜짐' 으로 읽고 다시 보낸다
+    (두 장). /health 로만 보면 서버를 꺼 둔 채나 켜는 중엔 못 가렸다. 윈도우가 아니면 늘 True."""
+    global _INSTANCE_MUTEX
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        _INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, "Local\\CoreDotPrinter")
+        return kernel32.GetLastError() != 183   # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
+
+
+def _keep_awake():
+    """행사 중 PC 가 잠들지 않게 — 잠들면 중앙과 끊겨 보낼 줄의 카드가 15분 뒤 실패한다 (화면 끄기는 막지 않는다)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)   # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    except Exception:
+        pass
+
+
 def _already_running(port):
     """중복 실행 감지 — /health 응답의 app 식별자로 '우리 서버'인지 판정.
 
@@ -104,7 +135,7 @@ if __name__ == "__main__":
 
         port = get_config().port
         diag.mark("config ok", f"port={port}")
-        if _already_running(port):
+        if not _single_instance() or _already_running(port):
             diag.mark("already running → exit")
             diag.dismiss_onefile_splash()
             messagebox.showwarning(
@@ -113,6 +144,7 @@ if __name__ == "__main__":
             )
             sys.exit(0)
 
+        _keep_awake()
         PrinterAPILauncher().run()
         diag.mark("exit", "mainloop 종료")
     except SystemExit:

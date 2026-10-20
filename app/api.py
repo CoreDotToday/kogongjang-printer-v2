@@ -12,6 +12,10 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from PIL import Image
+
+# 압축 폭탄 — 경고(8950만 화소)만 하고 통과하면 인쇄 때 메모리가 모자라 그 장이 실패한다. A4 300dpi 가 870만 화소
+Image.MAX_IMAGE_PIXELS = 60_000_000
+__import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
 from . import VERSION, aliases, central, compose, devmode, kiosk, outbox, printing, routing
@@ -310,7 +314,7 @@ def print_image(
            "kiosk": kiosk, "replaces": replaces}
     tag = {k: v.strip() for k, v in tag.items() if isinstance(v, str) and v.strip()}
     if tag.get("job_key"):
-        tag["job_key"] = tag["job_key"][:128]   # 중앙이 받는 길이 — 넘기기에서만 자르면 빼기 · 상태 묻기의 열쇠와 어긋났다
+        tag["job_key"] = _norm_key(tag["job_key"])   # 중앙이 받는 길이 — 넘기기에서만 자르면 빼기 · 상태 묻기의 열쇠와 어긋났다
     try:
         result, again = _once.run(tag.get("job_key", ""),
                                   lambda: _take_print(file, printer, kind, name, ref, tag))
@@ -331,6 +335,8 @@ _outbox_lock = __import__("threading").Lock()
 OUTBOX_LOCAL_AFTER = 30.0
 #: 이만큼 지나도 못 보내면 버린다 (손님은 이미 떠났다) — 오류로 남는다
 OUTBOX_MAX_AGE = 15 * 60.0
+#: 이 프로그램이 켜진 때 — 지난 실행의 보낼 줄 장은 이번 실행이 중앙에 붙어 볼 틈을 준 뒤에 직접 뽑는다
+_STARTED = time.monotonic()
 
 
 def _get_outbox():
@@ -365,6 +371,11 @@ def _hold(tmp_path, filename, printer, kind, name, ref, tag, why, maybe=False):
 def _central_id(link):
     cid = getattr(link, "central_id", "") if link is not None else ""
     return cid if isinstance(cid, str) else ""
+
+
+def _norm_key(key):
+    """열쇠는 어디서나 같게 — 앞뒤 공백을 빼고 중앙이 받는 128자까지."""
+    return (key or "").strip()[:128]
 
 
 def _held_answer(meta):
@@ -442,8 +453,19 @@ def _send_held(meta, image_path):
             maybe_now = None
     else:
         maybe_now = None
+    if age >= OUTBOX_MAX_AGE:
+        # 최대 나이를 먼저 본다 — 하루 지난 장을 다시 켜자마자 이 PC 에서 뽑던 것
+        logger.error("[중앙제어] 보낼 줄의 카드를 %d분 동안 보내지 못해 그만 보냅니다 — %s", int(OUTBOX_MAX_AGE // 60), meta.get("key"))
+        if meta.get("maybe"):
+            # 중앙이 받았을 수도 있다 — '실패' 로 두면 사이트에서 다시 인쇄해 중앙이 받아 둔 장과 두 장이 된다
+            return {"state": "unknown", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않았습니다. 중앙이 이 장을 "
+                                                 "받았을 수 있습니다 — 중앙 대시보드에서 확인하고, 없을 때만 다시 인쇄하세요"}
+        return {"state": "failed", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않아 보내지 못했습니다"}
+    # 지난 실행에서 남은 장은 이번 실행에서 중앙에 붙어 볼 틈(OUTBOX_LOCAL_AFTER)을 준 뒤에 — 다시 켜자마자 링크가 붙기 전에
+    # 묻지도 않고 뽑으면 중앙이 이미 받아 넘긴 장과 두 장이 됐다
+    settled = _get_outbox().from_this_run(meta.get("key")) or time.monotonic() - _STARTED >= OUTBOX_LOCAL_AFTER
     no_local = None
-    if not forward_only and age >= OUTBOX_LOCAL_AFTER and not meta.get("no_local"):
+    if not forward_only and settled and age >= OUTBOX_LOCAL_AFTER and not meta.get("no_local"):
         if maybe_now:
             return maybe_now   # 방금 보낸 것이 닿았을 수도 있다 — 이번 차례엔 직접 뽑지 않는다 (중앙이 받는 중일 수 있다)
         if link is not None and link.enabled and link.connected:
@@ -459,13 +481,6 @@ def _send_held(meta, image_path):
         if done:
             return done
         no_local = {"no_local": True}   # 이 PC 엔 그 용지 프린터가 없다 — 다시 시도하지 않고 중앙이 돌아오길 기다린다
-    if age >= OUTBOX_MAX_AGE:
-        logger.error("[중앙제어] 보낼 줄의 카드를 %d분 동안 보내지 못해 그만 보냅니다 — %s", int(OUTBOX_MAX_AGE // 60), meta.get("key"))
-        if meta.get("maybe"):
-            # 중앙이 받았을 수도 있다 — '실패' 로 두면 사이트에서 다시 인쇄해 중앙이 받아 둔 장과 두 장이 된다
-            return {"state": "unknown", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않았습니다. 중앙이 이 장을 "
-                                                 "받았을 수 있습니다 — 중앙 대시보드에서 확인하고, 없을 때만 다시 인쇄하세요"}
-        return {"state": "failed", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않아 보내지 못했습니다"}
     if maybe_now and no_local:
         return {**maybe_now, **no_local}
     return no_local or maybe_now
@@ -504,7 +519,14 @@ def _resume_outbox():
 
 
 def _take_print(file, printer, kind, name, ref, tag):
-    suffix = os.path.splitext(file.filename or "")[1] or ".png"
+    key = (tag or {}).get("job_key", "")
+    done = _get_outbox().get(key) if key else None
+    if done is not None:
+        # 이 열쇠의 장은 이미 받았다(보낼 줄 · 직접 뽑은 기록) — 중앙제어가 꺼져 있어도, Once 가 잊은 뒤에도 다시 뽑지 않는다
+        return _held_answer(done)
+    suffix = os.path.splitext(file.filename or "")[1].lower()
+    if suffix not in (".png", ".jpg", ".jpeg"):
+        suffix = ".png"   # 사용자 파일 이름의 확장자를 그대로 쓰면 ?*<>: 로 임시 파일을 못 만들거나 NTFS 대체 스트림이 생긴다
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -570,9 +592,10 @@ def _take_print(file, printer, kind, name, ref, tag):
     }
 
 
-@api.get("/print-jobs/by-key/{job_key}")
+@api.get("/print-jobs/by-key/{job_key:path}")
 def get_print_job_by_key(job_key: str):
     """사이트의 열쇠(job_key)로 — 보내는 중에 화면이 닫혀 작업 번호를 못 받은 장을 사이트가 찾는다. 모르면 404."""
+    job_key = _norm_key(job_key)
     found = _once.lookup(job_key)
     if found:
         return {"job_id": found.get("job_id"), "status": found.get("status")}
@@ -601,13 +624,13 @@ def get_print_job_by_key(job_key: str):
 def get_print_job(job_id: str, key: Optional[str] = None):
     """인쇄 작업 상태 조회 (queued/printing/done/error). `central-<번호>` 는 중앙 큐의 작업."""
     if job_id.startswith("pending-"):
-        return _held_status(job_id[len("pending-"):])
+        return _held_status(_norm_key(job_id[len("pending-"):]))
     if job_id.startswith("central-"):
         link = central.get_link()
         number = job_id[len("central-"):]
-        if link is None or not number.isdigit():
+        if link is None or not (number.isascii() and number.isdigit()):
             raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
-        job = link.job_status(int(number), key=(key or "").strip())
+        job = link.job_status(int(number), key=_norm_key(key or ""))
         if job is None:
             raise HTTPException(status_code=502, detail="중앙에 닿지 않아 작업 상태를 알 수 없습니다.")
         return job

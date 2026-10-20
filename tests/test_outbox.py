@@ -11,6 +11,9 @@ from PIL import Image
 
 from app import api, central, outbox
 
+# 시험은 '켜진 지 오래된' 프로그램으로 — 지난 실행의 장을 켜자마자 직접 뽑지 않는 규칙은 따로 본다
+api._STARTED -= 3600
+
 
 def png():
     b = io.BytesIO()

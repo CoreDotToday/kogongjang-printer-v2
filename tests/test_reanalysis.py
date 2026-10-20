@@ -18,6 +18,9 @@ import urllib.error
 from unittest import mock
 
 from app import api, central, outbox
+
+# 시험은 '켜진 지 오래된' 프로그램으로 — 지난 실행의 장을 켜자마자 직접 뽑지 않는 규칙은 따로 본다
+api._STARTED -= 3600
 from app.central import CentralLink, StillSpooling
 
 
@@ -276,6 +279,65 @@ class CancelCommandTest(unittest.TestCase):
         payload = link.client.post_json.call_args[0][1]
         self.assertTrue(payload["ok"])
         self.assertIn("지움", payload["result"])
+
+
+class OtherDirectionTest(unittest.TestCase):
+    """다른 방향 점검 — 다시 켜짐 · 옛 세대 · 대기열 못 읽음 · 같은 열쇠 다시."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.image = os.path.join(self.folder, "x.bin")
+        with open(self.image, "wb") as f:
+            f.write(png())
+
+    def test_a_card_left_from_the_last_run_is_not_printed_here_right_after_start(self):
+        link = mock.Mock(enabled=True, connected=False, forward_only=False, host="A", central_id="K7Q2")
+        meta = {"key": "old", "filename": "x.png", "created": time.time() - 120, "forward": False,
+                "tag": {"job_key": "old"}, "kind": "card"}
+        box = outbox.Outbox(os.path.join(self.folder, "box"), lambda m, p: None)
+        with mock.patch.object(central, "get_link", return_value=link), mock.patch.object(api, "_outbox", box),                 mock.patch.object(api, "_STARTED", time.monotonic()), mock.patch.object(api, "_print_held_here") as here:
+            self.assertIsNone(api._send_held(meta, self.image))
+        here.assert_not_called()                                  # 링크가 붙어 중앙에 물어볼 틈을 준다
+
+    def test_a_card_older_than_the_max_age_is_never_printed_on_start(self):
+        link = mock.Mock(enabled=True, connected=False, forward_only=False, host="A", central_id="K7Q2")
+        meta = {"key": "day-old", "filename": "x.png", "created": time.time() - 86000, "forward": False,
+                "tag": {"job_key": "day-old"}, "kind": "card"}
+        with mock.patch.object(central, "get_link", return_value=link), mock.patch.object(api, "_print_held_here") as here:
+            self.assertEqual(api._send_held(meta, self.image)["state"], "failed")
+        here.assert_not_called()
+
+    def test_a_stale_generation_does_not_overwrite_the_new_connection_state(self):
+        link = CentralLink(mock.Mock(get=lambda k, d=None: d), mock.Mock())
+        link._gen = 5
+        link.state = "connected"
+        link._tls.gen = 4                                          # 주소를 바꾸기 전의 옛 스레드
+        link._set_state("unreachable")
+        link._note(False, "옛 연결")
+        self.assertEqual(link.state, "connected")
+
+    def test_an_unreadable_windows_queue_is_reported_as_unknown_not_empty(self):
+        import types
+
+        fake = types.SimpleNamespace(OpenPrinter=mock.Mock(side_effect=OSError("spooler")))
+        with mock.patch.dict("sys.modules", {"win32print": fake}):
+            self.assertIsNone(central.LocalPrinters._jobs("P"))   # [] 면 중앙이 넘긴 장을 모두 '나왔다' 로 읽는다
+
+    def test_the_same_key_after_a_local_print_is_not_printed_again(self):
+        box = outbox.Outbox(os.path.join(self.folder, "box2"), lambda m, p: None)
+        box.note("k1", {"state": "local", "local_job": "j1", "filename": "a.png"})
+        upload = mock.Mock(filename="a.png", file=io.BytesIO(png()))
+        with mock.patch.object(api, "_outbox", box), mock.patch.object(central, "get_link", return_value=None):
+            answer = api._take_print(upload, None, "card", "", "", {"job_key": "k1"})
+        self.assertEqual(answer["job_id"], "pending-k1")           # Once 가 잊은 뒤 · 중앙제어가 꺼져 있어도
+
+    def test_a_corrupt_journal_is_flagged_and_kept(self):
+        path = os.path.join(self.folder, "central_journal.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        j = central.Journal(path)
+        self.assertTrue(j.lost)
+        self.assertTrue(os.path.exists(path + ".bad"))
 
 
 if __name__ == "__main__":

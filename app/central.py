@@ -275,7 +275,7 @@ def encode_multipart(fields, file_field, filename, data, content_type="image/png
         out.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n".encode("utf-8"))
         out.write(str(value).encode("utf-8"))
         out.write(b"\r\n")
-    safe_name = (filename or "card.png").replace('"', "")
+    safe_name = "".join(ch for ch in (filename or "card.png") if ch >= " " and ch != '"') or "card.png"
     out.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
               f"filename=\"{safe_name}\"\r\nContent-Type: {content_type}\r\n\r\n".encode("utf-8"))
     out.write(data)
@@ -477,7 +477,7 @@ class LocalPrinters:
             finally:
                 win32print.ClosePrinter(handle)
         except Exception:
-            return []
+            return None   # 못 읽었다 — 빈 목록이면 중앙이 넘긴 장을 모두 '나왔다' 로 읽는다
         return [{"doc": str(j.get("pDocument", "")), "status": int(j.get("Status", 0) or 0)} for j in jobs]
 
     def _current_paper(self, name, devmode):
@@ -587,6 +587,8 @@ class LocalPrinters:
             if job["status"] == "done":
                 return ledger
             if job["status"] == "error":
+                if job.get("error") == __import__("app.jobs", fromlist=["x"]).CANCELLED_MESSAGE:
+                    raise NotSpooled("앱 종료로 이 PC 의 큐에서 취소됐습니다 — 윈도우에 넘기기 전이라 다시 보내도 됩니다")
                 raise RuntimeError(job.get("error") or "인쇄 실패")
             waited = time.monotonic() - started
             if job["status"] == "queued" and waited > queue_wait and self.cancel(job_id):
@@ -689,6 +691,7 @@ class CentralLink:
         self.withdraw = self.journal.withdraw
         self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
         self._session_at = 0.0
+        self._tls = threading.local()   # 스레드마다 그 스레드의 세대
         self.device_id = self._ensure_device_id()
         self.central_id = ""            # 지금 붙은 중앙의 ID (연결 키의 앞 4자리, 옛 중앙은 빈칸)
         self._rediscover = False        # 저장된 주소 대신 한 번 방송으로 찾기
@@ -766,12 +769,21 @@ class CentralLink:
     def target(self):
         return self.client.target if self.client else ""
 
+    def _stale(self):
+        """이 스레드가 옛 세대(주소 · 키를 바꾸기 전)의 것인가 — 늦게 끝나며 새 연결의 상태를 덮지 않게."""
+        gen = getattr(self._tls, "gen", None)
+        return gen is not None and gen != self._gen
+
     def _set_state(self, state):
+        if self._stale():
+            return
         if state != self.state:
             self.state = state
             self.on_event("state", state)
 
     def _set_code(self, code):
+        if self._stale():
+            return
         if code != self.code:
             self.code = code
             self.on_event("code", code)
@@ -803,6 +815,9 @@ class CentralLink:
 
     def stop(self, timeout=1.0):
         """끈다. 화면을 붙잡지 않는다 — "나 간다"는 링크 스레드가 끝나며 보낸다."""
+        if self.withdraw:
+            self._say(f"중앙에 '직접 뽑았으니 빼 달라' 를 아직 {len(self.withdraw)}장 못 보냈습니다 — 중앙제어를 끄면 중앙도 "
+                      "그 장을 뽑을 수 있습니다. 중앙 대시보드에서 두 장인지 확인하세요", logging.WARNING)
         with self._lock:
             self._stop.set()
             self._gen += 1   # 옛 세대 무효 — 늦게 끝나는 스레드가 상태를 덮지 않게
@@ -819,6 +834,7 @@ class CentralLink:
     # -- 실행 ---------------------------------------------------------------
     def _run(self, gen=None):
         gen = self._gen if gen is None else gen
+        self._tls.gen = gen
         self._say(f"켜짐 — 이 PC: {self.host}")
         try:
             while self._current(gen):
@@ -826,8 +842,12 @@ class CentralLink:
                 if not url:
                     continue
                 api_key = self.config.get(KEY_API_KEY, "") or ""
-                self.client = self.client_factory(url, api_key=api_key, token="")
-                self.central_id, reachable = self._central_id_of(self.client)
+                client = self.client_factory(url, api_key=api_key, token="")
+                central_id, reachable = self._central_id_of(client)
+                with self._lock:
+                    if not self._current(gen):
+                        break   # 그 사이 주소 · 키가 바뀌어 새 세대가 돈다 — 옛 연결로 덮지 않는다
+                    self.client, self.central_id = client, central_id
                 key = self.join_key
                 if not reachable and key:
                     # 주소에 닿지 않는다 — 저장된 주소면 행사장을 옮겼을 수 있다. 오래 안 되면 방송으로 키의 중앙을 찾는다
@@ -1063,9 +1083,11 @@ class CentralLink:
                 self._stop.wait(30.0)   # 사람이 고칠 때까지 천천히
 
     def _note(self, ok, why=""):
+        if self._stale():
+            return
         if ok:
             self._last_ok = time.monotonic()
-        if ok != self._connected:
+        if ok != self._connected or (ok and self.state != "connected"):   # 상태가 어긋났으면 바로잡는다
             if ok:
                 self._say(f"연결됨 — {self.client.target} · 이 PC: {self.host}")
             else:
@@ -1110,6 +1132,7 @@ class CentralLink:
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
                    "after": after, "failed": failed, "spooling": spooling, "acks": True, "boot": self.boot,
+                   "journal_lost": bool(getattr(self.journal, "lost", False)),
                    "outbox": _outbox_stats(),
                    "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
         try:
@@ -1185,6 +1208,7 @@ class CentralLink:
 
     def _heartbeat_loop(self, gen=None, session=None):
         gen = self._gen if gen is None else gen
+        self._tls.gen = gen
         session = session or threading.Event()
         while self._current(gen) and not self._unauthorized.is_set() and not session.is_set():
             self.heartbeat_once()
@@ -1192,6 +1216,7 @@ class CentralLink:
 
     def _command_loop(self, gen=None, session=None):
         gen = self._gen if gen is None else gen
+        self._tls.gen = gen
         session = session or threading.Event()
         while self._current(gen) and not self._unauthorized.is_set() and not session.is_set():
             failed = False
@@ -1537,11 +1562,20 @@ class Journal:
         self.path = path
         self._lock = threading.Lock()
         data = {}
+        self.lost = False   # 일지를 읽지 못했다 — 끝낸 기록이 없으니 중앙은 다시 켜진 장을 사람에게 맡긴다
         if path:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f) or {}
-            except (OSError, ValueError):
+            except FileNotFoundError:
+                data = {}
+            except (OSError, ValueError) as e:
+                logger.warning("[중앙제어] 일지(%s)를 읽지 못했습니다 — %s. 깨진 파일은 .bad 로 옮깁니다", path, e)
+                self.lost = True
+                try:
+                    os.replace(path, path + ".bad")
+                except OSError:
+                    pass
                 data = {}
         self.finished = collections.deque([str(i) for i in data.get("finished", [])][-keep:], maxlen=keep)
         self.failed = collections.deque([str(i) for i in data.get("failed", [])][-keep:], maxlen=keep)

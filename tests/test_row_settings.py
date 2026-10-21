@@ -1,0 +1,126 @@
+# -*- coding: utf-8 -*-
+"""중앙에서 정한 프린터 설정이 이 PC 의 프린터 줄에 적히고, 중앙을 바꾸면 새 중앙에 그대로 알린다 (B4).
+
+사용자 결정 (2026-10-21): 중앙에서 정한 것은 코어닷프린트 줄에 저절로 적히고 새 중앙은 줄에서 가져온다. 줄이 아닌 프린터는
+중앙의 [줄로 만들기] 로 줄을 만든다. 그리고 바꾸기 전 점검 — 다른 중앙의 키로 바꿀 때 보낼 줄에 장이 있으면 묻는다.
+"""
+import unittest
+from unittest import mock
+
+from app import aliases, central
+
+
+class FakeConfig:
+    def __init__(self, **values):
+        self.values = dict(values)
+
+    def get(self, key, default=None):
+        return self.values.get(key, default)
+
+    def set(self, key, value):
+        self.values[key] = value
+
+
+ROW = {"by": "ABCD", "kind": "photocard", "kind_label": "포토카드", "kind_paper_mm": [101.6, 152.4],
+       "kind_image_px": [1200, 1800], "paper": "4x6", "offset": [3, -2], "label": "포토-1"}
+
+
+def link_with(config, printers=None, reply=None):
+    link = central.CentralLink(config, mock.Mock(report=lambda: printers or []))
+    link.client = mock.Mock(target="http://c")
+    link.client.post_json.return_value = reply if reply is not None else {}
+    link._local_ip = lambda: ""
+    return link
+
+
+class ApplyRowsTest(unittest.TestCase):
+    def test_the_central_writes_its_settings_into_the_rows(self):
+        config = FakeConfig()
+        events = []
+        link = link_with(config, reply={"central": "ABCD", "rows": {"IDP": dict(ROW, extra="버림")}, "make_rows": []})
+        link.on_event = lambda kind, value: events.append(kind)
+        with self.assertLogs("app.central", "INFO") as logs:
+            self.assertTrue(link.heartbeat_once())
+        self.assertEqual(config.get(central.KEY_ROW_SETTINGS), {"IDP": ROW})   # 모르는 칸은 버린다
+        self.assertIn("rows", events)
+        self.assertTrue(any("IDP" in line and "포토카드" in line for line in logs.output))
+        # 같은 것을 다시 받으면 다시 적지 않는다 (로그도 없음)
+        events.clear()
+        link.heartbeat_once()
+        self.assertNotIn("rows", events)
+
+    def test_an_old_central_without_a_reply_body_changes_nothing(self):
+        config = FakeConfig()
+        link = link_with(config, reply={})
+        link.heartbeat_once()
+        self.assertIsNone(config.get(central.KEY_ROW_SETTINGS))
+
+    def test_bad_shapes_are_not_stored(self):
+        self.assertIsNone(central.clean_row_settings("포토카드"))
+        clean = central.clean_row_settings({"kind": 3, "offset": ["a", 1], "kind_paper_mm": [1]})
+        self.assertEqual((clean["kind"], clean["offset"], clean["kind_paper_mm"]), ("", None, []))
+
+    def test_the_heartbeat_tells_any_central_what_was_written_into_each_row(self):
+        """중앙을 다른 PC 로 바꾸면 새 중앙이 이것으로 시작한다 — 줄인 프린터만 싣는다."""
+        config = FakeConfig(**{central.KEY_ROW_SETTINGS: {"IDP": ROW, "PDF": ROW}})
+        printers = [{"name": "IDP", "configured": True}, {"name": "PDF", "configured": False}]
+        link = link_with(config, printers=printers)
+        link.heartbeat_once()
+        sent = link.client.post_json.call_args_list[0][0][1]["printers"]
+        self.assertEqual(sent[0]["row_settings"], ROW)
+        self.assertNotIn("row_settings", sent[1])
+
+    def test_this_program_says_it_writes_rows(self):
+        self.assertIn("row-settings", central.CAPS)
+
+
+class MakeRowTest(unittest.TestCase):
+    def test_without_a_screen_the_row_goes_straight_into_the_settings(self):
+        config = FakeConfig(printer="IDP", printer_rows=[{"alias": "", "printer": "IDP"}])
+        link = link_with(config, reply={"rows": {"EPSON": dict(ROW, kind="sticker", kind_label="스티커")},
+                                        "make_rows": ["EPSON"]})
+        link.heartbeat_once()
+        rows = config.get("printer_rows")
+        self.assertEqual([(r["alias"], r["printer"]) for r in rows], [("", "IDP"), ("스티커", "EPSON")])
+        link.heartbeat_once()   # 중앙이 다시 보내도 (30초 안) 한 번만
+        self.assertEqual(len(config.get("printer_rows")), 2)
+
+    def test_with_a_screen_the_screen_adds_the_row(self):
+        config = FakeConfig()
+        link = link_with(config, reply={"make_rows": ["EPSON"]})
+        asked = []
+        link.make_row = lambda printer, alias: asked.append((printer, alias))
+        link.heartbeat_once()
+        self.assertEqual(asked, [("EPSON", "")])
+        self.assertIsNone(config.get("printer_rows"))
+
+    def test_add_row_keeps_names_unique_and_respects_the_limit(self):
+        rows = [{"alias": "", "printer": "IDP", "devmode": None, "paper": None},
+                {"alias": "포토카드", "printer": "HITI", "devmode": None, "paper": None}]
+        self.assertIsNone(aliases.add_row(rows, "IDP", "스티커"))               # 이미 줄이 있다
+        added = aliases.add_row(rows, "EPSON", "포토카드")                       # 별칭이 겹친다 → 별칭 없이
+        self.assertEqual((added[-1]["alias"], added[-1]["printer"]), ("", "EPSON"))
+        full = [{"alias": f"p{i}", "printer": f"P{i}", "devmode": None, "paper": None} for i in range(aliases.MAX_ROWS)]
+        self.assertIsNone(aliases.add_row(full, "NEW", "스티커"))
+
+
+class KeyChangeTest(unittest.TestCase):
+    """바꾸기 전 점검 — 보낼 줄의 장은 지금 중앙이 받았을 수도 있다. 다른 중앙으로 가면 두 장이 될 수 있다."""
+
+    def test_a_different_central_with_cards_waiting_asks(self):
+        message = central.key_change_warning("ABCD-EFGH", "WXYZ-2345", "ABCD", 3)
+        self.assertIn("3장", message)
+        self.assertIn("ABCD", message)
+        self.assertIn("WXYZ", message)
+
+    def test_no_question_when_nothing_waits_or_it_is_the_same_central(self):
+        self.assertIsNone(central.key_change_warning("ABCD-EFGH", "WXYZ-2345", "ABCD", 0))
+        self.assertIsNone(central.key_change_warning("ABCD-EFGH", "ABCD-2345", "ABCD", 3))   # 같은 중앙의 키 바꾸기
+        self.assertIsNone(central.key_change_warning("", "WXYZ-2345", "", 3))                 # 붙은 중앙이 없었다
+
+    def test_a_pc_that_joined_by_code_uses_the_central_it_is_on(self):
+        self.assertIsNotNone(central.key_change_warning("", "WXYZ-2345", "ABCD", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

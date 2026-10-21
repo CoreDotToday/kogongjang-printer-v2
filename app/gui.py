@@ -48,7 +48,7 @@ DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안
 WINDOW_WIDTH = 680
 WINDOW_HEIGHT = 840           # 처음 열 때의 창 높이
 WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼과 하단 정보 줄이 보인다 (로그 창만 줄어든다)
-MAX_PRINTER_ROWS = 6          # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
+MAX_PRINTER_ROWS = aliases.MAX_ROWS   # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
 KIOSK_ARGS_MENU_LABEL = "저장된 옵션"
@@ -231,6 +231,8 @@ class PrinterAPILauncher:
             on_event=self._post_central_event,
         )
         central.set_link(self.central_link)
+        # 중앙의 [줄로 만들기] — 줄 목록은 화면이 쥐고 있어(저장할 때 통째로 쓴다) 화면이 더한다
+        self.central_link.make_row = lambda printer, alias: self._post_central_event("make_row", (printer, alias))
         self.central_host_var.set(self.central_link.host)
         if self.central_enabled_var.get():
             self.central_link.start()
@@ -689,12 +691,7 @@ class PrinterAPILauncher:
         """중앙으로 보낼 줄에 남은 카드 수 — 중앙에 닿지 않는 동안 쌓인다. 5초마다."""
         if getattr(self, "_closing", False):
             return
-        try:
-            from . import api
-            box = api._outbox
-            waiting = len(box.waiting()) if box is not None else 0
-        except Exception:
-            waiting = 0
+        waiting = self._outbox_waiting()
         text = (f"중앙으로 보낼 카드 {waiting}장 — 중앙에 닿으면 저절로 보냅니다 (프로그램을 꺼도 남습니다)"
                 if waiting else "")
         try:
@@ -703,6 +700,21 @@ class PrinterAPILauncher:
         except (RuntimeError, tk.TclError):
             pass
 
+    def _outbox_waiting(self):
+        try:
+            from . import api
+            box = api._outbox
+            return len(box.waiting()) if box is not None else 0
+        except Exception:
+            return 0
+
+    def _confirm_key_change(self, key):
+        """바꾸기 전 점검 — 다른 중앙의 키로 바꾸는데 보낼 줄에 장이 있으면 묻는다. 그대로 가면 True."""
+        warning = central.key_change_warning(self.config.get(central.KEY_JOIN, "") or "", key,
+                                             self.central_link.central_id if self.central_link else "",
+                                             self._outbox_waiting())
+        return warning is None or messagebox.askyesno("다른 중앙으로 바꾸기", warning, icon="warning")
+
     def _save_central_key(self):
         text = self.central_key_var.get().strip()
         key = central.normalize_join_key(text)
@@ -710,9 +722,13 @@ class PrinterAPILauncher:
             messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA' 처럼 8글자입니다 (영문 대문자 · 숫자).\n"
                                            "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
             return
-        self.central_key_var.set(key)
         if key == (self.config.get(central.KEY_JOIN, "") or ""):
+            self.central_key_var.set(key)
             return
+        if not self._confirm_key_change(key):
+            self.central_key_var.set(self.config.get(central.KEY_JOIN, "") or "")
+            return
+        self.central_key_var.set(key)
         self.config.set(central.KEY_JOIN, key)
         self._append_log(f"연결 키 저장: {key[:4] + '-····' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
         if self.central_link and self.central_enabled_var.get():
@@ -752,6 +768,9 @@ class PrinterAPILauncher:
                                            "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
             return False
         if key != (self.config.get(central.KEY_JOIN, "") or ""):
+            if not self._confirm_key_change(key):
+                self.central_key_var.set(self.config.get(central.KEY_JOIN, "") or "")
+                return False
             self.central_key_var.set(key)
             self.config.set(central.KEY_JOIN, key)
             self._append_log(f"연결 키 저장: {key[:4] + '-····' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
@@ -838,6 +857,11 @@ class PrinterAPILauncher:
             self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)
         elif kind == "host":
             self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름
+        elif kind == "rows":
+            for row in self._printer_rows:    # 중앙이 줄에 적어 준 종류를 줄 옆에 보인다
+                self._refresh_row_summary(row)
+        elif kind == "make_row":
+            self._make_row_from_central(*value)
 
     def _build_kiosk_tab(self, parent):
         # 키오스크 설정 프레임
@@ -1523,13 +1547,35 @@ class PrinterAPILauncher:
         return self._default_paper_cache[printer]
 
     def _refresh_row_summary(self, row):
-        """이 줄로 인쇄될 용지 크기 표시."""
+        """이 줄로 인쇄될 용지 크기 표시 (+ 중앙이 이 줄에 적어 준 종류)."""
         if row["devmode"]:
             text = f"✔ {self._paper_size_text(row['paper']) or '속성 지정됨'}"
-            row["summary"].configure(text=text, text_color="#5599FF")
+            color = "#5599FF"
         else:
-            paper = self._default_paper(row["combo"].get().strip())
-            row["summary"].configure(text=self._paper_size_text(paper), text_color="gray")
+            text = self._paper_size_text(self._default_paper(row["combo"].get().strip()))
+            color = "gray"
+        stored = self.config.get(central.KEY_ROW_SETTINGS, {}) or {}
+        saved = stored.get(row["combo"].get().strip()) if isinstance(stored, dict) else None
+        if isinstance(saved, dict):
+            # 중앙에서 정한 것 — 중앙을 다른 PC 로 바꾸면 새 중앙이 이것으로 시작한다
+            text = (text + "  ·  " if text else "") + f"중앙: {saved.get('kind_label') or saved.get('kind') or '사용 안 함'}"
+        row["summary"].configure(text=text, text_color=color)
+
+    def _make_row_from_central(self, printer, alias):
+        """중앙의 [줄로 만들기] — 그 프린터의 줄을 끝에 더하고 저장한다 (이미 있으면 그대로)."""
+        if any(r["combo"].get().strip() == printer for r in self._printer_rows):
+            return
+        saved_rows = [dict(r["saved"]) for r in self._printer_rows if r["saved"]]
+        rows = aliases.add_row(saved_rows, printer, alias, self._installed_printer_names())
+        if rows is None or len(self._printer_rows) >= MAX_PRINTER_ROWS or not self._room_for_another_row():
+            self._append_log(f"중앙이 '{printer}' 의 프린터 줄을 만들라고 했지만 자리가 없습니다 (최대 {MAX_PRINTER_ROWS}줄)\n")
+            return
+        self._add_printer_row(rows[-1])
+        self._write_printer_rows()
+        self._append_log(f"중앙의 요청으로 프린터 줄을 만들었습니다: {rows[-1]['alias'] or printer} → {printer}\n")
+
+    def _installed_printer_names(self):
+        return list(self.available_printers)
 
     def _refresh_row_status(self, row, announce=False):
         """줄의 연결 표시등 갱신 (초록 연결됨 / 빨강 미연결). 프린터 목록을 조회할 때마다(30초 주기·새로고침) 불린다.

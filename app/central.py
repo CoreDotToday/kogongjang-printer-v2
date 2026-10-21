@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 AGENT_VERSION = f"coredot-{VERSION}"
 #: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
-CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost",
+CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
         "failed-stage", "clock", "caps")
 HEARTBEAT_SECONDS = 3.0
 RETRY_SECONDS = 3.0
@@ -96,6 +96,10 @@ KEY_ROLE = "central_role"
 KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (예: K7Q2-M9XA) — 넣으면 번호 없이 붙는다
 KEY_DEVICE = "device_id"           # 이 PC 의 기기 ID — 같은 이름의 PC 가 둘이어도 중앙이 가린다
 KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, url}} — 행사장을 오가도 다시 붙이지 않게
+# 중앙이 프린터 줄마다 적어 준 설정 {프린터 이름: {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}}.
+# 중앙을 다른 PC 로 바꾸면 새 중앙이 신호의 printers[].row_settings 로 이것을 받아 같은 설정으로 시작한다 (B4)
+KEY_ROW_SETTINGS = "central_rows"
+ROW_ASK_AGAIN = 30.0   # 중앙이 [줄로 만들기] 를 되풀이해 보내도 이만큼 안에는 한 번만 만든다 (화면이 줄을 쓰는 사이)
 
 #: 연결 키 글자 — 중앙과 같다 (헷갈리는 0/O · 1/I/L 은 뺀다)
 JOIN_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
@@ -254,6 +258,53 @@ def find_centrals(timeout, stop=None, port=None, want_id="", settle=2.5):
         return list(found.values())
     finally:
         sock.close()
+
+
+def clean_row_settings(value):
+    """중앙이 보낸 줄 설정을 아는 칸 · 아는 모양만 남겨 저장할 꼴로. 모양이 틀리면 None."""
+    if not isinstance(value, dict):
+        return None
+
+    def text(key, limit):
+        v = value.get(key)
+        return v[:limit] if isinstance(v, str) else ""
+
+    def pair(key, kind):
+        v = value.get(key)
+        if isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v):
+            return [kind(x) for x in v]
+        return None
+
+    return {"by": text("by", 16), "kind": text("kind", 32), "kind_label": text("kind_label", 32),
+            "kind_paper_mm": pair("kind_paper_mm", float) or [], "kind_image_px": pair("kind_image_px", int) or [],
+            "paper": text("paper", 64), "offset": pair("offset", int), "label": text("label", 40)}
+
+
+def key_change_warning(old_key, new_key, current_central_id, waiting):
+    """바꾸기 전 점검 — 다른 중앙의 키로 바꾸는데 보낼 줄에 장이 있으면 물을 말, 아니면 None.
+
+    보낼 줄의 장은 지금 중앙에 보내려다 답을 못 받은 것이다 (받았을 수도 있다). 키를 바꾸면 새 중앙으로 가는데, 옛 중앙이
+    이미 받아 뽑은 장이면 두 장이 된다. 같은 중앙의 키(앞 4자리가 같음 — 키 바꾸기)면 묻지 않는다.
+    """
+    new_id = normalize_join_key(new_key)[:4]
+    old_id = normalize_join_key(old_key)[:4] or (current_central_id or "")
+    if not waiting or not new_id or not old_id or new_id == old_id:
+        return None
+    return (f"보낼 줄에 {waiting}장이 있습니다 — 지금 중앙({old_id})으로 보내려다 답을 못 받은 장입니다.\n\n"
+            f"키를 바꾸면 이 장들은 새 중앙({new_id})으로 갑니다. 옛 중앙이 이미 받아 뽑은 장이면 두 장이 나옵니다.\n"
+            "옛 중앙 대시보드에서 그 장들이 있는지 먼저 보세요.\n\n그래도 바꿀까요?")
+
+
+def describe_row_settings(row):
+    """'종류 포토카드 · 용지 4x6 · 보정 3,-2' — 로그 · 화면용."""
+    parts = [f"종류 {row.get('kind_label') or row.get('kind')}" if row.get("kind") else "사용 안 함"]
+    if row.get("paper"):
+        parts.append(f"용지 {row['paper']}")
+    if row.get("offset"):
+        parts.append(f"보정 {row['offset'][0]},{row['offset'][1]}")
+    if row.get("label"):
+        parts.append(f"이름 {row['label']}")
+    return " · ".join(parts)
 
 
 def central_job_status(status):
@@ -692,6 +743,9 @@ class CentralLink:
         self.central_caps = None        # 중앙이 알려 온 기능 (/session 의 caps) — 옛 중앙은 None
         self._session_at = 0.0
         self._tls = threading.local()   # 스레드마다 그 스레드의 세대
+        # 중앙의 [줄로 만들기] — 화면이 있으면 화면이 줄을 더한다(화면이 줄 목록의 주인). 없으면(시험 · 화면 없이) 설정에 바로
+        self.make_row = None            # make_row(printer, alias)
+        self._rows_asked = {}           # 프린터 → 마지막으로 만들려 한 때 (되풀이 막기)
         self.device_id = self._ensure_device_id()
         self.central_id = ""            # 지금 붙은 중앙의 ID (연결 키의 앞 4자리, 옛 중앙은 빈칸)
         self._rediscover = False        # 저장된 주소 대신 한 번 방송으로 찾기
@@ -1134,6 +1188,13 @@ class CentralLink:
             except Exception as e:
                 self._warn_once("report", f"프린터 상태를 읽지 못했습니다: {e}")
                 printers = None   # '없음' 이 아니라 '못 읽음' — 중앙은 지난 목록을 그대로 둔다 (빈 목록이면 후보가 0대)
+        if printers:
+            # 중앙이 그 줄에 적어 준 설정을 다시 알린다 — 중앙을 바꾸면 새 중앙이 이것으로 시작한다 (줄인 프린터만)
+            stored = self.config.get(KEY_ROW_SETTINGS, {}) or {}
+            if isinstance(stored, dict):
+                for p in printers:
+                    if isinstance(p, dict) and p.get("configured") and isinstance(stored.get(p.get("name")), dict):
+                        p["row_settings"] = stored[p["name"]]
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
                    "after": after, "failed": failed, "failed_stage": failed_stage, "spooling": spooling, "acks": True,
@@ -1146,8 +1207,12 @@ class CentralLink:
                    # 판 · 기능 목록 — 중앙이 모르는 지시를 보내지 않게 (판 번호는 개편 동안 그대로라 그것으로는 못 가린다)
                    "caps": list(CAPS)}
         try:
-            self.client.post_json("/agents/heartbeat", payload, timeout=10)
+            reply = self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
+            try:
+                self.apply_central_rows(reply)
+            except Exception:   # 줄 적기가 틀어져도 신호 · 인쇄는 계속
+                logger.exception("[중앙제어] 중앙이 보낸 프린터 줄 설정을 적지 못했습니다")
             self._send_withdrawals()
             self._check_central_mode()
             return True
@@ -1162,6 +1227,47 @@ class CentralLink:
             OUTBOX.put_back(logs)
             self._note(False, f"{type(e).__name__}: {e}")
         return False
+
+    def apply_central_rows(self, reply):
+        """신호의 답 — 중앙이 프린터 줄마다 적어 준 설정(rows)을 저장하고, [줄로 만들기](make_rows) 를 한다 (B4).
+
+        옛 중앙은 답에 본문이 없다 — 아무것도 안 한다. 이 PC 가 혼자 뽑는 방식은 바뀌지 않는다 (줄 고르기는 별칭 · 속성 그대로).
+        """
+        if not isinstance(reply, dict):
+            return
+        rows = reply.get("rows") if isinstance(reply.get("rows"), dict) else {}
+        stored = self.config.get(KEY_ROW_SETTINGS, {}) or {}
+        stored = dict(stored) if isinstance(stored, dict) else {}
+        changed = []
+        for name, value in rows.items():
+            clean = clean_row_settings(value)
+            if clean is not None and stored.get(name) != clean:
+                stored[str(name)] = clean
+                changed.append((str(name), clean))
+        if changed:
+            self.config.set(KEY_ROW_SETTINGS, stored)
+            for name, clean in changed:
+                self._say(f"중앙이 '{name}' 프린터 줄에 설정을 적었습니다 — {describe_row_settings(clean)}")
+            self.on_event("rows", None)
+        for name in reply.get("make_rows") or []:
+            if isinstance(name, str) and name:
+                self._make_row(name, (rows.get(name) or {}).get("kind_label") or "")
+
+    def _make_row(self, printer, alias):
+        now = time.monotonic()
+        if now - self._rows_asked.get(printer, -ROW_ASK_AGAIN) < ROW_ASK_AGAIN:
+            return
+        self._rows_asked[printer] = now
+        if self.make_row is not None:
+            self.make_row(printer, alias)   # 화면이 줄을 더한다
+            return
+        rows = aliases.add_row(aliases.load_rows(self.config.get), printer, alias)
+        if rows is None:
+            self._warn_once(f"make-row-{printer}", f"중앙이 '{printer}' 의 프린터 줄을 만들라고 했지만 줄이 이미 있거나 "
+                                                   f"꽉 찼습니다 (최대 {aliases.MAX_ROWS}줄)")
+            return
+        self.config.set("printer_rows", rows)
+        self._say(f"중앙의 요청으로 프린터 줄을 만들었습니다 — {rows[-1]['alias'] or printer} → {printer}")
 
     def _check_central_mode(self):
         """중앙의 구성(프린터가 어디 있나)을 가끔 묻고, 이 PC 의 선택과 안 맞으면 알린다. 옛 중앙은 답하지 않는다."""

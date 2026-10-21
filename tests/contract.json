@@ -428,6 +428,10 @@
       "clock": {
         "since": "개편 작은 판",
         "meaning": "신호의 now — 이 PC 의 시계 (중앙이 시계 차이를 알린다)"
+      },
+      "row-settings": {
+        "since": "개편 B4",
+        "meaning": "신호 답의 rows 를 프린터 줄(central 칸)에 적고 printers[].row_settings 로 다시 알린다, make_rows 로 줄을 만든다 — 중앙을 바꾸면 새 중앙이 줄에서 설정을 가져온다"
       }
     },
     "central": {
@@ -462,6 +466,14 @@
       "caps": {
         "since": "개편 B2",
         "meaning": "/session 에 caps"
+      },
+      "row-settings": {
+        "since": "개편 B4",
+        "meaning": "신호 답에 그 PC 프린터 줄에 적을 설정(rows · make_rows), 다른 중앙이 줄에 적어 둔 설정을 가져온다 (POST /printers/import-rows)"
+      },
+      "handover": {
+        "since": "개편 B4",
+        "meaning": "GET /admin/handover — 바꾸기 전 점검 (남은 장 · 키오스크 PC 보낼 줄). 끄기는 남은 것이 있으면 force 가 있어야"
       }
     }
   }

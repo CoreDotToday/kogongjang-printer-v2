@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, devmode, diag, fake_printers, infopage, kiosk, touch
+from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, fake_printers, infopage, kiosk, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
@@ -996,13 +996,18 @@ class PrinterAPILauncher:
         # 키오스크 설정 프레임
         kiosk_frame = create_labeled_frame(parent, "키오스크 설정")
         kiosk_frame.pack(fill='x', padx=10, pady=5)
-        # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 허용 창을 띄운다 — 키오스크 프로필에서 처음 한 번
-        ctk.CTkLabel(
-            kiosk_frame,
-            text="처음 키오스크를 열면 크롬이 '로컬 네트워크의 기기 찾기 · 연결' 을 허용할지 물을 수 있습니다 — [허용] 을 누르세요. "
-                 "한 번 누르면 이 PC 의 키오스크 크롬에 남습니다 (안 누르면 사이트가 이 프로그램으로 인쇄를 보내지 못합니다).",
-            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=600, justify='left'
-        ).pack(fill='x', padx=10, pady=(6, 0), anchor='w')
+        # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 '로컬 네트워크' 허용 창을 띄운다 — 버튼 하나로 미리 (B6)
+        chrome_row = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
+        chrome_row.pack(fill='x', padx=10, pady=(6, 0))
+        ctk.CTkButton(
+            chrome_row, text="크롬 허용 미리 하기", command=self._allow_chrome_local_network,
+            font=ctk.CTkFont(family="맑은 고딕", size=12), fg_color="#2196F3", hover_color="#42A5F5", width=150,
+            corner_radius=6).pack(side='left', padx=5)
+        self.chrome_policy_label = ctk.CTkLabel(
+            chrome_row, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=440,
+            justify='left')
+        self.chrome_policy_label.pack(side='left', padx=(8, 0))
+        self._refresh_chrome_policy_status()
 
         kiosk_url_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
         kiosk_url_frame.pack(fill='x', padx=10, pady=8)
@@ -1412,6 +1417,7 @@ class PrinterAPILauncher:
             self.kiosk_url_var.set(kiosk_url)
         self.kiosk_auto_open_var.set(self.config.get("kiosk_auto_open", False))
         self.kiosk_zoom_var.set(str(self.config.get("kiosk_zoom", 100)))
+        self._refresh_chrome_policy_status()   # 저장된 키오스크 주소로 '미리 허용' 상태를 다시 본다
         saved_args = self.config.get("saved_kiosk_args", [])
         # 기본 옵션(--disable-direct-composition 등)은 목록에 늘 따로 붙는다 — 설정에는 사용자가 저장한 것만
         self._saved_kiosk_args = ([a for a in saved_args if isinstance(a, str) and not kiosk.is_builtin_saved_arg(a)]
@@ -1546,6 +1552,7 @@ class PrinterAPILauncher:
 
         self._update_kiosk_url_menu()
         self._append_log(f"키오스크 URL 저장됨: {url}\n")
+        self._refresh_chrome_policy_status()   # 새 주소면 '미리 허용' 을 다시 해야 한다고 보인다
 
     def _delete_kiosk_url(self):
         """현재 선택된 URL을 저장 목록에서 삭제"""
@@ -2086,6 +2093,51 @@ class PrinterAPILauncher:
     def _on_kiosk_auto_open_changed(self):
         """키오스크 자동 열기 체크박스 변경 시 호출"""
         self.config.set("kiosk_auto_open", self.kiosk_auto_open_var.get())
+
+    def _refresh_chrome_policy_status(self):
+        try:
+            machine, user = chrome_policy.describe()
+        except Exception:
+            machine, user = [], []
+        wanted = chrome_policy.origins([self.kiosk_url_var.get(), *self._saved_urls])
+        done = [o for o in wanted if o in machine or o in user]
+        if wanted and len(done) == len(wanted):
+            where = "이 PC 전체" if all(o in machine for o in wanted) else "이 사용자"
+            text, color = f"미리 허용됨 ({where}) — 키오스크 화면에서 크롬이 묻지 않습니다", "#4CAF50"
+        else:
+            text, color = ("처음 키오스크를 열면 크롬이 '로컬 네트워크의 기기 찾기 · 연결' 을 물을 수 있습니다 — 이 버튼으로 "
+                           "미리 허용하거나, 화면에서 [허용] 을 누르세요 (안 하면 사이트의 인쇄가 이 프로그램으로 오지 않습니다)"), "gray"
+        try:
+            self.chrome_policy_label.configure(text=text, text_color=color)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _allow_chrome_local_network(self):
+        """키오스크 사이트 주소를 크롬 정책에 넣는다 — 이 사용자(바로) + 이 PC 전체(윈도우가 [예] 를 묻는다)."""
+        wanted = chrome_policy.origins([self.kiosk_url_var.get(), *self._saved_urls])
+        if not wanted:
+            messagebox.showinfo("크롬 허용 미리 하기", "키오스크 사이트 주소(https://…)를 위 URL 칸에 넣고 [저장] 한 뒤 누르세요.")
+            return
+        if not messagebox.askyesno(
+                "크롬 허용 미리 하기",
+                "키오스크 사이트가 이 프로그램으로 인쇄를 보낼 때 크롬이 묻는 '로컬 네트워크의 기기 찾기 · 연결' 을 미리 허용해 둡니다:\n\n"
+                + "\n".join(wanted)
+                + "\n\n다음에 윈도우가 '이 앱이 디바이스를 변경하도록 허용하시겠어요?' 를 물으면 [예] 를 누르세요."):
+            return
+        try:
+            chrome_policy.write_user(wanted)
+        except Exception as e:
+            logger.warning("크롬 허용을 이 사용자 범위에 넣지 못했습니다: %s", e)
+        ok, message = chrome_policy.write_machine(wanted)
+        self._refresh_chrome_policy_status()
+        self._append_log(f"크롬 허용 미리 하기: {', '.join(wanted)} — {message}\n")
+        if ok:
+            messagebox.showinfo("크롬 허용 미리 하기", f"{message}.\n\n키오스크 화면을 다시 열면 적용됩니다.")
+        else:
+            messagebox.showwarning(
+                "크롬 허용 미리 하기",
+                f"{message}.\n\n이 사용자 범위에는 넣었습니다 — 그것으로 되는 PC 도 있습니다. 키오스크 화면에서 크롬이 계속 "
+                "물으면 이 버튼을 다시 눌러 [예] 를 누르거나, 화면에서 [허용] 을 누르세요.")
 
     def _open_kiosk_chrome(self):
         """키오스크 모드로 크롬 열기"""

@@ -92,6 +92,7 @@ class FakeCentralTest(unittest.TestCase):
         KeyCentral.signs = True
         self.addCleanup(lambda: setattr(KeyCentral, "signs", True))
         self.addCleanup(lambda: setattr(KeyCentral, "secret", KEY))
+        self.addCleanup(lambda: setattr(KeyCentral, "addr", None))
         self.fakes = []
 
     def factory(self, url, token=""):
@@ -116,6 +117,75 @@ class FakeCentralTest(unittest.TestCase):
         self.assertTrue(all(not f.heartbeats for f in self.fakes))   # 토큰을 실은 신호도 보내지 않았다
         self.assertIn("http://fake", link._bad_urls)
         self.assertTrue(any("가짜" in line for line in logs.output))
+
+    def test_a_proof_signed_at_another_address_is_a_relay_and_nothing_is_sent(self):
+        """서명을 옮겨 주는 가짜 (B 전체 검증에서 찾음) — 같은 네트워크의 기기가 PC 의 nonce 로 진짜 중앙(열린 길)에 물어 그 서명을
+        그대로 건넨다. 서명은 맞지만 진짜 중앙이 적은 '닿은 주소'(10.0.0.5:8000)가 PC 가 찾아간 주소(evil)가 아니다 — 예전엔
+        통과해 토큰을 신호마다 가짜에게 보냈다. 이제 키도 토큰도 보내지 않고 그 주소는 다시 고르지 않는다."""
+        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://evil:8000",
+                            KEY_CENTRALS: {"K7Q2": {"token": "tok-key", "host": "KIOSK1-2", "proof": True}}})
+        KeyCentral.addr = "10.0.0.5:8000"
+
+        def factory(url, token=""):
+            fake = self.factory(url, token)
+            fake.host_tokens["KIOSK1-2"] = "tok-key"     # 진짜 중앙이 그 PC 토큰으로도 서명해 준다
+            fake.valid_tokens.add("tok-key")
+            return fake
+
+        link = CentralLink(cfg, FakePrinters(), client_factory=factory)
+        with mock.patch.object(central, "find_centrals", return_value=[]), self.assertLogs("app.central", "WARNING") as logs:
+            link.start()
+            self.assertTrue(wait_until(lambda: "http://evil:8000" in link._bad_urls))
+            link.stop()
+        self.assertEqual(self.joins(), 0)
+        self.assertTrue(all(not f.heartbeats and not f.offers for f in self.fakes))
+        self.assertTrue(any("10.0.0.5:8000" in line for line in logs.output))
+
+    def test_a_central_of_the_key_that_cannot_sign_gets_neither_the_key_nor_a_code(self):
+        """처음 붙는 PC(이 ID 의 서명을 본 적 없음) 에게 키의 ID 로 답하면서 서명이 없다 — 예전엔 '옛 판 중앙' 으로 보고 키를 보냈다
+        (같은 ID 로 방송하는 가짜가 키를 받았다). 이제 키를 보내지 않고 연결 번호로 빠지지도 않는다 — 번호는 신청에 실려 가므로
+        가짜가 스스로 승인하면 손님 카드가 그쪽으로 간다. 옛 판(2.2.5 이하) 중앙이면 중앙을 새 판으로, 아니면 키를 지우고 번호로."""
+        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://fake"})
+        KeyCentral.signs = False
+        link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
+        with mock.patch.object(central, "find_centrals", return_value=[]), self.assertLogs("app.central", "WARNING") as logs:
+            link.start()
+            self.assertTrue(wait_until(lambda: "http://fake" in link._bad_urls))
+            link.stop()
+        self.assertEqual(self.joins(), 0)
+        self.assertTrue(all(not f.heartbeats and not f.offers for f in self.fakes))
+        self.assertTrue(any("옛 판" in line for line in logs.output))
+
+    def test_with_a_key_a_central_that_knows_no_keys_is_not_paired_with(self):
+        """키를 넣은 PC 가 ID 가 없는 중앙(/central/info 404 — 아주 옛 판, 또는 그런 척하는 기기)을 만났다 — 키의 중앙이 아니다.
+        예전엔 연결 번호로 붙었다."""
+        from tests.test_central import FakeCentral
+
+        fakes = []
+
+        def factory(url, token=""):
+            fakes.append(FakeCentral(url, token))
+            return fakes[-1]
+
+        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://old"})
+        link = CentralLink(cfg, FakePrinters(), client_factory=factory)
+        with mock.patch.object(central, "find_centrals", return_value=[]), self.assertLogs("app.central", "WARNING"):
+            link.start()
+            self.assertTrue(wait_until(lambda: "http://old" in link._bad_urls))
+            link.stop()
+        self.assertTrue(all(not f.offers and not f.heartbeats for f in fakes))
+
+    def test_the_signed_address_must_be_where_this_pc_went(self):
+        match = central.addr_matches
+        self.assertTrue(match("http://10.0.0.5:8000", "10.0.0.5:8000"))
+        self.assertFalse(match("http://10.0.0.66:8000", "10.0.0.5:8000"))       # 다른 기기
+        self.assertFalse(match("http://10.0.0.5:8000", "10.0.0.5:8100"))        # 같은 PC 의 다른 프로그램
+        self.assertTrue(match("http://10.0.0.5", "10.0.0.5:80"))                # 기본 포트
+        self.assertTrue(match("http://localhost:8100", "127.0.0.1:8100"))       # 이 PC 를 중앙으로
+        self.assertTrue(match("http://[::1]:8100", "[::1]:8100"))
+        self.assertTrue(match("http://real", "real"))                           # 시험 흉내(이름 그대로)
+        self.assertFalse(match("http://10.0.0.5:8000", ""))                     # 주소를 안 적은 서명
+        self.assertFalse(match("http://10.0.0.5:8000", "garbage::x"))
 
     def test_a_signed_central_is_remembered_and_its_token_proof_lets_an_old_key_still_connect(self):
         """중앙에서 키를 바꿨다 — PC 의 키는 옛것이지만 토큰 서명이 맞으니 진짜 중앙이다. 토큰으로 붙고 새 키를 넣으라고 알린다."""

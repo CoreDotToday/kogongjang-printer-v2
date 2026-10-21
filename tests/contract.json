@@ -477,7 +477,7 @@
       },
       "central-proof": {
         "since": "개편 B6",
-        "meaning": "GET /central/info?nonce=&host= 에 proof(연결 키로 서명) · token_proof(그 PC 토큰으로 서명) — PC 는 맞는지 본 뒤에만 키 · 토큰을 보낸다 (가짜 중앙 막기)"
+        "meaning": "GET /central/info?nonce=&host= 에 addr(그 요청이 닿은 중앙의 주소 — 소켓의 이쪽 끝) · proof(연결 키로 nonce|addr 서명) · token_proof(그 PC 토큰으로 nonce|host|addr 서명) — PC 는 서명이 맞고 addr 가 자기가 찾아간 주소일 때만 키 · 토큰을 보낸다 (가짜 중앙 · 서명을 옮겨 주는 가짜 막기). 키의 ID 로 답하면서 서명이 없는 중앙에는 키를 보내지 않는다"
       }
     }
   }

@@ -23,6 +23,7 @@ class KeyCentral(FakeCentral):
 
     secret = KEY          # 서명에 쓰는 연결 키 — 가짜 중앙 시험은 다른 값으로
     signs = True          # False 면 서명을 모르는 옛 중앙처럼 (proof 없음)
+    addr = None           # 서명에 넣는 '요청이 닿은 주소' — None 이면 이 흉내의 주소. 서명을 옮겨 주는 가짜 시험은 진짜 중앙의 주소
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
@@ -34,11 +35,14 @@ class KeyCentral(FakeCentral):
             info = {"id": self.central_id, "name": "CENTRAL"}
             query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
             if self.signs and query.get("nonce"):
-                info["proof"] = central.central_proof(self.secret, query["nonce"])
+                parts = urllib.parse.urlsplit(self.target)
+                addr = self.addr if self.addr is not None else parts.hostname + (f":{parts.port}" if parts.port else "")
+                info["addr"] = addr
+                info["proof"] = central.central_proof(self.secret, query["nonce"], addr)
                 token = self.host_tokens.get(query.get("host", ""))
                 if token:
                     secret = hashlib.sha256(token.encode()).hexdigest()
-                    info["token_proof"] = central.central_proof(secret, query["nonce"], query["host"])
+                    info["token_proof"] = central.central_proof(secret, query["nonce"], f"{query['host']}|{addr}")
             return info
         if path == "/session":
             return {"print_via": "agents"}

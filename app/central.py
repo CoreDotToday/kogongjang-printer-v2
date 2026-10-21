@@ -29,6 +29,7 @@ import datetime
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -174,9 +175,50 @@ def machine_fingerprint():
 
 
 def central_proof(secret, nonce, extra=""):
-    """중앙의 서명 — HMAC-SHA256(secret, nonce[|extra]) (중앙 agents.proofs 와 같은 규칙)."""
+    """중앙의 서명 — HMAC-SHA256(secret, nonce[|extra]) (중앙 agents._sign 과 같은 규칙).
+    키: extra = 닿은 주소, 토큰: extra = 'PC 이름|닿은 주소'."""
     msg = f"{nonce}|{extra}" if extra else nonce
     return hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _ip(text):
+    try:
+        ip = ipaddress.ip_address((text or "").split("%")[0])
+    except ValueError:
+        return None
+    return (ip.ipv4_mapped or ip) if ip.version == 6 else ip
+
+
+def addr_matches(target, addr):
+    """중앙이 서명에 넣은 '요청이 닿은 주소'(ip:port, 중앙 쪽 소켓) 가 이 PC 가 찾아간 주소인가.
+
+    서명을 옮겨 주는 가짜 막기 — 같은 네트워크의 기기가 이 PC 의 nonce 로 진짜 중앙에 물어 그 서명을 건네면 서명 자체는 맞다.
+    하지만 진짜 중앙은 자기에게 닿은 주소(진짜 중앙의 주소)를 적어 서명하므로, 이 PC 가 찾아간 가짜의 주소와 다르다.
+    이름으로 찾아갔으면(localhost · PC 이름) 그 이름을 풀어 본다."""
+    if not addr:
+        return False
+    try:
+        t = urllib.parse.urlsplit(target)
+        want_host, want_port = (t.hostname or "").lower(), t.port or (443 if t.scheme == "https" else 80)
+        a = urllib.parse.urlsplit("//" + addr)
+        got_host, got_port = (a.hostname or "").lower(), a.port
+    except ValueError:
+        return False
+    if not want_host or not got_host or (got_port is not None and got_port != want_port):
+        return False
+    if want_host == got_host:
+        return True
+    got = _ip(got_host)
+    if got is None:
+        return False
+    want = _ip(want_host)
+    if want is not None:
+        return want == got
+    try:
+        infos = socket.getaddrinfo(want_host, want_port, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    return any(_ip(i[4][0]) == got for i in infos)
 
 
 def host_name_of(raw):
@@ -774,6 +816,7 @@ class CentralLink:
         self.base_host = host_name_of(config.get(KEY_HOST, "") or "") if config.get(KEY_HOST, "") else default_host()
         self.host = self.base_host
         self._bad_urls = set()          # 서명이 맞지 않은 중앙 주소 — 다시 찾을 때 고르지 않는다 (가짜 중앙)
+        self._signed_at = ""            # 마지막으로 본 서명의 '닿은 주소' (옮겨 온 서명 알림에)
         self.client = None
         self.state = "off"
         self.code = ""
@@ -1013,11 +1056,18 @@ class CentralLink:
                     if not self._current(gen):
                         break   # 그 사이 주소 · 키가 바뀌어 새 세대가 돈다 — 옛 연결로 덮지 않는다
                     self.client, self.central_id = client, central_id
-                if verdict == "fake":
-                    # 이 ID 의 중앙이라면서 키 · 토큰으로 서명하지 못한다 — 키 · 토큰을 보내지 않고 다른 곳을 찾는다
+                if verdict in ("fake", "unsigned", "elsewhere"):
+                    # 이 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 — 키 · 토큰을 보내지 않고 다른 곳을 찾는다
                     self._set_state("fake")
-                    self._warn_once(f"fake-{url}", f"{url} 의 중앙이 이 PC 의 연결 키 · 토큰으로 서명하지 못했습니다 — 가짜 중앙일 수 "
-                                                   "있어 키 · 토큰을 보내지 않고 같은 네트워크에서 다시 찾습니다")
+                    self._warn_once(f"fake-{url}", {
+                        "fake": f"{url} 의 중앙이 이 PC 의 연결 키 · 토큰으로 서명하지 못했습니다 — 가짜 중앙일 수 있어 키 · 토큰을 "
+                                "보내지 않고 같은 네트워크에서 다시 찾습니다",
+                        "unsigned": f"{url} 의 중앙이 연결 키의 ID 로 답하면서 서명을 하지 못합니다 — 같은 ID 를 흉내 내는 기기이거나 옛 판"
+                                    "(2.2.5 이하) 중앙입니다. 키를 보내지 않고 다시 찾습니다 (옛 판 중앙이면 중앙을 새 판으로 바꾸거나, "
+                                    "연결 키를 지우고 연결 번호로 붙으세요)",
+                        "elsewhere": f"{url} 에서 받은 서명이 다른 주소({self._signed_at}) 의 것입니다 — 진짜 중앙의 서명을 옮겨 주는 기기"
+                                     "(또는 공유기의 포트 넘기기)라 키 · 토큰을 보내지 않고 같은 네트워크에서 다시 찾습니다",
+                    }[verdict])
                     self._bad_urls.add(url)
                     self._rediscover = True
                     self._stop.wait(RETRY_SECONDS)
@@ -1049,8 +1099,17 @@ class CentralLink:
                     continue
                 self._unreachable_since = 0.0
                 self._warned.discard("unreachable")
-                if key and reachable and not self.central_id:
-                    self._warn_once("old-central", "이 중앙은 연결 키를 모르는 옛 판입니다 — 연결 번호로 붙습니다")
+                if key and not self.central_id:
+                    # 연결 키를 넣었는데 키를 모르는 중앙(ID 없음 — 아주 옛 판, 또는 그런 척하는 기기)이다. 키의 중앙이 아니다.
+                    # 예전엔 연결 번호로 붙었다 — 번호는 신청에 실려 가므로 그 '중앙' 이 같은 네트워크의 다른 기기면 스스로 승인하고
+                    # 이 PC 로 오는 손님 카드를 받아 갔다
+                    self._set_state("fake")
+                    self._warn_once(f"keyless-{url}", f"{url} 의 중앙은 연결 키를 모릅니다(아주 옛 판이거나 다른 기기) — 키의 중앙을 "
+                                                      "다시 찾습니다. 그 중앙에 붙으려면 연결 키를 지우고 연결 번호로 붙으세요")
+                    self._bad_urls.add(url)
+                    self._rediscover = True
+                    self._stop.wait(RETRY_SECONDS)
+                    continue
                 if key and self.central_id and self.central_id != key[:4]:
                     # 주소로 찾아간 중앙이 키의 중앙이 아니다 — 행사장을 옮겼는데 옛 주소가 저장돼 있는 경우
                     self._warn_once("other-central", f"{url} 의 중앙은 연결 키({key[:4]}…)의 중앙이 아닙니다 — "
@@ -1101,13 +1160,23 @@ class CentralLink:
         known = self._centrals().get(central_id) if central_id else None
         pinned = isinstance(known, dict) and bool(known.get("proof"))
         if "proof" not in info:
-            return central_id, True, ("fake" if pinned else "old")
+            if pinned:
+                return central_id, True, "fake"
+            if key and central_id and key[:4] == central_id:
+                # 키의 중앙이라면서 서명이 없다 — 처음 붙는 PC 는 옛 판과 흉내를 가를 수 없으니 키를 보내지 않는다 (B 전체 검증에서 찾음:
+                # 예전엔 '옛 판' 으로 보고 키를 보냈다)
+                return central_id, True, "unsigned"
+            return central_id, True, "old"
+        addr = str(info.get("addr") or "")
+        self._signed_at = addr
+        if not addr_matches(client.target, addr):
+            return central_id, True, "elsewhere"   # 서명은 이 PC 가 찾아간 주소의 것이 아니다 — 옮겨 온 서명
         key_ok = None
         if key and central_id and key[:4] == central_id:
-            key_ok = hmac.compare_digest(str(info.get("proof") or ""), central_proof(key, nonce))
+            key_ok = hmac.compare_digest(str(info.get("proof") or ""), central_proof(key, nonce, addr))
         if token:
             secret = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            expected = central_proof(secret, nonce, self._host_for(central_id))
+            expected = central_proof(secret, nonce, f"{self._host_for(central_id)}|{addr}")
             if hmac.compare_digest(str(info.get("token_proof") or ""), expected):
                 self._pin_proof(central_id)
                 if key_ok is False:

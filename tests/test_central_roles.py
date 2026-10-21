@@ -36,8 +36,8 @@ class RoleTest(unittest.TestCase):
         central.POLL_TIMEOUT = 0.05
         self.fake = None
 
-        def factory(target, api_key="", token=""):
-            self.fake = Central(target, api_key, token)
+        def factory(target, token=""):
+            self.fake = Central(target, token)
             return self.fake
         self.factory = factory
 

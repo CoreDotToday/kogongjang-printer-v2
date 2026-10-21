@@ -66,8 +66,8 @@ class JoinTest(unittest.TestCase):
         central.JOIN_WRONG_WAIT = 0.05
         self.fake = None
 
-        def factory(target, api_key="", token=""):
-            self.fake = KeyCentral(target, api_key, token)
+        def factory(target, token=""):
+            self.fake = KeyCentral(target, token)
             return self.fake
         self.factory = factory
 

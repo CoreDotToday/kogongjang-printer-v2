@@ -87,7 +87,6 @@ STATUS_TEXT = {
 KEY_ENABLED = "central_enabled"
 KEY_URL = "central_url"
 KEY_TOKEN = "central_token"
-KEY_API_KEY = "central_api_key"
 KEY_HOST = "central_host"
 KEY_ROLE = "central_role"
 KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (예: K7Q2-M9XA) — 넣으면 번호 없이 붙는다
@@ -314,11 +313,10 @@ def listen_for_central(timeout, stop=None, port=None):
 # ── 중앙과 이야기하기 ─────────────────────────
 
 class CentralClient:
-    """중앙 프린터앱을 부르는 손잡이. 토큰(X-Agent-Token)이 있으면 토큰, 없으면 API 키."""
+    """중앙 프린터앱을 부르는 손잡이 — 이 PC 의 토큰(X-Agent-Token)으로. API 키는 없앴다 (중앙도 받지 않는다)."""
 
-    def __init__(self, target, api_key="", token="", timeout=30.0):
+    def __init__(self, target, token="", timeout=30.0):
         self.target = normalize_url(target)
-        self.api_key = api_key or ""
         self.token = token or ""
         self.timeout = timeout
 
@@ -328,8 +326,6 @@ class CentralClient:
             req.add_header("Content-Type", content_type)
         if self.token:
             req.add_header("X-Agent-Token", self.token)
-        elif self.api_key:
-            req.add_header("X-API-Key", self.api_key)
         return urllib.request.urlopen(req, timeout=timeout or self.timeout)
 
     def post_json(self, path, payload, timeout=None):
@@ -847,8 +843,7 @@ class CentralLink:
                 url = self._find_url(gen)
                 if not url:
                     continue
-                api_key = self.config.get(KEY_API_KEY, "") or ""
-                client = self.client_factory(url, api_key=api_key, token="")
+                client = self.client_factory(url, token="")
                 central_id, reachable = self._central_id_of(client)
                 with self._lock:
                     if not self._current(gen):
@@ -879,7 +874,7 @@ class CentralLink:
                     self._stop.wait(RETRY_SECONDS)
                     continue
                 self.client.token = self._token_for(self.central_id)
-                if not self.client.token and not self.client.api_key:
+                if not self.client.token:
                     ok = self._join(gen) if key and self.central_id else self._pair(gen)
                     if not ok:
                         continue
@@ -1084,9 +1079,6 @@ class CentralLink:
             self._say("연결이 해제되었습니다 — 토큰을 버리고 " + ("연결 키로 다시 붙습니다" if self.join_key
                                                              else "새 연결 번호를 냅니다"), logging.WARNING)
             self._drop_token()
-            if self.client.api_key:
-                self._warn_once("api-key", "API 키가 중앙과 다릅니다 — config.json 의 central_api_key 를 확인하세요")
-                self._stop.wait(30.0)   # 사람이 고칠 때까지 천천히
 
     def _note(self, ok, why=""):
         if self._stale():
@@ -1768,6 +1760,6 @@ __all__ = [
     "CentralLink", "CentralClient", "CentralUnavailable", "CentralRefused", "LocalPrinters",
     "get_link", "set_link", "kind_for_request", "central_job_status", "encode_multipart",
     "parse_beacon", "new_pair_code", "host_name_of", "normalize_url", "STATUS_TEXT",
-    "KEY_ENABLED", "KEY_URL", "KEY_TOKEN", "KEY_API_KEY", "KEY_HOST", "KEY_ROLE", "ROLE_AGENT", "ROLE_FORWARD",
+    "KEY_ENABLED", "KEY_URL", "KEY_TOKEN", "KEY_HOST", "KEY_ROLE", "ROLE_AGENT", "ROLE_FORWARD",
     "KEY_JOIN", "KEY_DEVICE", "KEY_CENTRALS", "normalize_join_key", "pick_central", "find_centrals", "parse_beacon_info",
 ]

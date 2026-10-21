@@ -60,8 +60,8 @@ class StatesTest(unittest.TestCase):
         StateCentral.down = False
         self.fakes = []
 
-        def factory(target, api_key="", token=""):
-            fake = StateCentral(target, api_key, token)
+        def factory(target, token=""):
+            fake = StateCentral(target, token)
             self.fakes.append(fake)
             return fake
         self.factory = factory

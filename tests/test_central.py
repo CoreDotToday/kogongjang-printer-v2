@@ -56,8 +56,8 @@ def http_error(code, detail="nope"):
 class FakeCentral(CentralClient):
     """중앙 흉내 — 라우트 몇 개만. approve 를 부르면 다음 status 에 토큰을 준다."""
 
-    def __init__(self, target, api_key="", token="", timeout=30.0):
-        super().__init__(target, api_key, token, timeout)
+    def __init__(self, target, token="", timeout=30.0):
+        super().__init__(target, token, timeout)
         self.offers = []
         self.approved = None
         self.reachable = True
@@ -203,8 +203,8 @@ class CentralLinkTest(unittest.TestCase):
         self.printers = FakePrinters()
         self.fake = None
 
-        def factory(target, api_key="", token=""):
-            self.fake = FakeCentral(target, api_key, token)
+        def factory(target, token=""):
+            self.fake = FakeCentral(target, token)
             self.fake.forbidden = getattr(self, "forbidden", False)
             return self.fake
 
@@ -241,8 +241,8 @@ class CentralLinkTest(unittest.TestCase):
         paths = []
         base = self.factory
 
-        def factory(target, api_key="", token=""):
-            fake = base(target, api_key, token)
+        def factory(target, token=""):
+            fake = base(target, token)
             for name in ("get_json", "post_json"):
                 orig = getattr(fake, name)
 

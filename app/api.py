@@ -474,6 +474,9 @@ def _held_status(key):
     return {**base, "status": "queued"}
 
 
+_NO_PRINTER_WARNED = set()   # '중앙에 그 종류 프린터 없음' 으로 기다리는 장 — 알림은 한 번
+
+
 def _send_held(meta, image_path):
     """보낼 줄의 한 장 — 중앙에 다시 보내 보고, 프린터가 이 PC 에 있으면 오래 안 될 때 이 PC 에서 뽑는다."""
     link = central.get_link()
@@ -507,8 +510,15 @@ def _send_held(meta, image_path):
             if e.no_printer and not forward_only:
                 return _print_held_here(meta, image_path, link)
             if e.no_printer:
-                return {"state": "failed", "error": str(e)}
-            if e.maybe_received and not meta.get("maybe"):
+                # 넘기기만 하는 PC — 중앙에 그 종류 프린터가 (지금) 없다. 이 PC 에선 뽑을 수 없으니 들고 있다가 다시 보낸다.
+                # 예전엔 '실패' 로 접었다 — 사이트는 이미 받았다는 답을 받았으므로 조용히 사라졌다 (무선 시험 구성 ④: 운영자가 하나뿐인
+                # 프린터를 잠깐 '사용 안 함' 으로 둔 사이 31장). 그동안 중앙 대시보드엔 '보낼 줄 N장' 으로 보인다
+                if meta.get("key") not in _NO_PRINTER_WARNED:
+                    _NO_PRINTER_WARNED.add(meta.get("key"))
+                    logger.warning("[중앙제어] 중앙에 그 종류 프린터가 없어 보낼 줄에서 기다립니다 — 중앙 대시보드에서 프린터를 "
+                                   "지정하면 보냅니다 (%s)", e)
+                maybe_now = None
+            elif e.maybe_received and not meta.get("maybe"):
                 meta = {**meta, "maybe": True}
                 maybe_now = {"maybe": True}
             else:

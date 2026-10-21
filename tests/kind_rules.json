@@ -234,6 +234,15 @@
       "height_mm": "279.4",
       "expect": "a4",
       "warn": true
+    },
+    {
+      "say": "이름 없이 맞는 종류가 없는 크기 — 거절 (다른 용지에 찍지 않는다)",
+      "kind": "",
+      "width_mm": "300",
+      "height_mm": "400",
+      "image_px": null,
+      "expect": null,
+      "warn": false
     }
   ]
 }

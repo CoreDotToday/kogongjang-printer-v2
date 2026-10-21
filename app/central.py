@@ -1126,6 +1126,8 @@ class CentralLink:
         # 대기열보다 먼저 윈도우로 넘어갔다"가 참이 된다 (중앙은 이것으로 '나왔다'를 판단한다)
         after = list(self.finished)
         failed = list(self.failed)   # after 다음에 읽는다 — after 에 든 실패는 반드시 여기에도 있다
+        stages = dict(getattr(self.journal, "failed_stage", {}) or {})
+        failed_stage = {i: stages[i] for i in failed if stages.get(i)}
         spooling = list(self.journal.spooling)
         printers = []
         if not self.forward_only:   # 넘기기만 하는 PC 는 프린터를 알리지 않는다 — 중앙이 이 PC 의 프린터를 쓰지 않게
@@ -1137,7 +1139,8 @@ class CentralLink:
                 printers = None   # '없음' 이 아니라 '못 읽음' — 중앙은 지난 목록을 그대로 둔다 (빈 목록이면 후보가 0대)
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
-                   "after": after, "failed": failed, "spooling": spooling, "acks": True, "boot": self.boot,
+                   "after": after, "failed": failed, "failed_stage": failed_stage, "spooling": spooling, "acks": True,
+                   "boot": self.boot,
                    "journal_lost": bool(getattr(self.journal, "lost", False)),
                    "outbox": _outbox_stats(),
                    "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id,
@@ -1320,7 +1323,7 @@ class CentralLink:
                              name="central-spool-watch").start()
         elif cmd_id:
             # failed 를 finished 보다 먼저, 그리고 디스크에 — 다시 켜져도 '끝냈다 · 실패했다' 가 남는다
-            self.journal.finish(cmd_id, ok)
+            self.journal.finish(cmd_id, ok, stage)
         # 결과 알림은 따로 — 무선이 끊긴 동안 알림을 붙잡고 있으면 같은 프린터의 다음 지시가 '받았다' 를 못 보내
         # 중앙이 분실로 보고 다른 프린터로 돌렸다
         threading.Thread(target=self._report, args=(cmd_id, ok, str(result), error, stage), daemon=True,
@@ -1366,6 +1369,11 @@ class CentralLink:
                     return False
                 if e.code in (404, 405):
                     return True   # 확인을 모르는 중앙(판이 섞임) — 그 중앙은 확인을 기다리지 않는다
+                if 400 <= e.code < 500:
+                    # 다시 보내도 같은 답이다(400 · 422 …) — 예전엔 끝없이 다시 보내 이 프린터 줄이 막혔다. 뽑지 않는다:
+                    # 중앙은 확인이 없으니 분실로 보고 다른 프린터로 보낸다
+                    logger.warning("[중앙제어] 지시 %s 의 '받았다' 를 중앙이 거절했습니다 (%s) — 뽑지 않습니다", cmd_id, e.code)
+                    return False
             except Exception:
                 pass
             if self._stop.is_set():
@@ -1593,6 +1601,9 @@ class Journal:
                 data = {}
         self.finished = collections.deque([str(i) for i in data.get("finished", [])][-keep:], maxlen=keep)
         self.failed = collections.deque([str(i) for i in data.get("failed", [])][-keep:], maxlen=keep)
+        # 실패한 단계(download · queue · spool) — 결과를 끝내 못 보내도 신호로 알려 중앙이 다시 보낼지 정한다
+        stages = data.get("failed_stage") if isinstance(data.get("failed_stage"), dict) else {}
+        self.failed_stage = {str(k): str(v) for k, v in stages.items() if str(k) in self.failed}
         self.spooling = collections.deque([str(i) for i in data.get("spooling", [])][-keep:], maxlen=keep)
         # '빼 달라' 는 따로 넉넉히 — 끝낸 지시 수(50)로 자르면 오래 끊긴 동안 직접 뽑은 장의 열쇠가 소리 없이 빠졌다
         self.withdraw = collections.deque([str(i) for i in data.get("withdraw", [])][-WITHDRAW_KEEP:],
@@ -1607,6 +1618,7 @@ class Journal:
             fd, tmp = tempfile.mkstemp(dir=folder, prefix="journal.", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"finished": list(self.finished), "failed": list(self.failed),
+                           "failed_stage": {i: s for i, s in self.failed_stage.items() if i in self.failed},
                            "spooling": list(self.spooling), "withdraw": list(self.withdraw)}, f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -1625,11 +1637,16 @@ class Journal:
                 self.spooling.append(cmd_id)
                 self._save()
 
-    def finish(self, cmd_id, ok):
-        """끝 — 실패면 failed 를 finished 보다 **먼저** (신호가 그 사이에 만들어져도 '끝냄' 만 실리지 않게)."""
+    def finish(self, cmd_id, ok, stage=""):
+        """끝 — 실패면 failed 를 finished 보다 **먼저** (신호가 그 사이에 만들어져도 '끝냄' 만 실리지 않게).
+        stage: 실패한 단계 — 윈도우에 넘기기 전(download · queue)이면 중앙이 사람 없이 다시 보낸다."""
         with self._lock:
             if not ok:
+                if stage:
+                    self.failed_stage[cmd_id] = stage
                 self.failed.append(cmd_id)
+                for old in [i for i in self.failed_stage if i not in self.failed]:
+                    del self.failed_stage[old]   # failed 에서 밀려난 것
             self.finished.append(cmd_id)
             try:
                 self.spooling.remove(cmd_id)
@@ -1738,11 +1755,12 @@ def set_link(link):
 def kind_for_request(requested_printer, rows):
     """사이트가 보낸 `printer` 값(별칭)을 중앙의 종류로 — 별칭을 중앙의 종류 이름과 같게 두면 맞는다.
 
-    별칭이 아니면(프린터 이름·빈 값) 빈 문자열: 중앙은 자기 기본 종류로 받는다.
+    별칭이 아니라 윈도우 프린터 이름이면 그 프린터를 쓰는 맨 위 줄의 별칭 — 예전엔 빈 값이 가 중앙이 자기 기본 종류로
+    받아 다른 용지일 수 있었다. 어느 줄에도 없으면(빈 값 포함) 빈 문자열: 중앙이 크기 · 그림으로 정한다.
     """
     from . import aliases
 
-    row = aliases.find_alias(requested_printer, rows)
+    row = aliases.find_alias(requested_printer, rows) or aliases.first_row_for(str(requested_printer or ""), rows)
     return aliases.primary_alias(row) if row else ""
 
 

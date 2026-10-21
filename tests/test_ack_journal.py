@@ -77,6 +77,25 @@ class AckTest(unittest.TestCase):
         self.assertFalse(any(p.endswith("/result") for p in sent))   # 결과도 없다 — 중앙은 이미 다른 프린터로
         self.assertNotIn("cmd00001", link.finished)
 
+    def test_an_ack_refused_with_another_4xx_does_not_block_the_line(self):
+        """422 같은 거절은 다시 보내도 같다 — 예전엔 끝없이 다시 보내 그 프린터 줄이 막혔다. 뽑지 않고 넘어간다."""
+        acks = []
+
+        def posts(path, payload, timeout=None):
+            if path.endswith("/ack"):
+                acks.append(path)
+                if len(acks) > 3:
+                    link._stop.set()   # 고치기 전 — 끝없이 다시 보내는 것을 시험이 끊는다
+                raise http_error(422)
+            return {}
+
+        printers = Printers()
+        link = make(printers, self.tmp, posts)
+        link.ACK_RETRY_SECONDS = 0.01
+        link.handle({"id": "cmd00009", "type": "print", "print_no": 9, "printer": "P", "title": "card-0009", "ack": True})
+        self.assertEqual(printers.printed, [])
+        self.assertEqual(len(acks), 1)
+
     def test_an_acked_command_is_printed_and_recorded_on_disk(self):
         acks = []
 
@@ -111,6 +130,18 @@ class AckTest(unittest.TestCase):
         link.handle({"id": "cmd-download-1", "type": "print", "print_no": 4, "printer": "P", "title": "card-0004"})
         self.assertEqual([r["stage"] for r in results], ["queue", "spool", "download"])
         self.assertTrue(all(r["ok"] is False for r in results))
+
+    def test_the_failed_stage_rides_on_the_heartbeat_and_survives_a_restart(self):
+        """결과 알림을 끝내 못 보내도(무선) 신호에 실패 단계가 실려 중앙이 윈도우 전 실패면 다시 보낸다."""
+        beats = []
+        link = make(Printers(NotSpooled("큐가 막힘")), self.tmp,
+                    lambda path, payload, timeout=None: beats.append(payload) if path == "/agents/heartbeat" else {})
+        link.handle({"id": "cmd-q-1", "type": "print", "print_no": 3, "printer": "P", "title": "card-0003"})
+        link.heartbeat_once()
+        self.assertIn("cmd-q-1", beats[-1]["failed"])
+        self.assertEqual(beats[-1]["failed_stage"], {"cmd-q-1": "queue"})
+        again = Journal(os.path.join(self.tmp, "central_journal.json"))   # 다시 켜졌다 치자
+        self.assertEqual(again.failed_stage, {"cmd-q-1": "queue"})
 
     def test_the_heartbeat_tells_the_central_it_acks_and_its_boot(self):
         beats = []

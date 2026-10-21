@@ -144,24 +144,14 @@
     "code": 200
   },
   "5 용지 54×86 (맞는 줄 없음, 이름 없음)": {
-    "body": {
-      "chosen_by": "default",
-      "file": "card.png",
-      "job_id": "<uuid32>",
-      "printer": "PHOTO-A",
-      "status": "queued"
-    },
-    "code": 200
+    "code": 400,
+    "detail": "용지 54×86mm 인 프린터 줄이 없습니다 — 줄의 속성(용지)과 다릅니다. 그 용지의 프린터를 줄에 넣거나 별칭 뒤에 키오스크가 보내는 이름을 붙이세요",
+    "headers": {}
   },
   "5b 용지 54×86 + 2:3 그림": {
-    "body": {
-      "chosen_by": "image",
-      "file": "card.png",
-      "job_id": "<uuid32>",
-      "printer": "PHOTO-A",
-      "status": "queued"
-    },
-    "code": 200
+    "code": 400,
+    "detail": "용지 54×86mm 인 프린터 줄이 없습니다 — 줄의 속성(용지)과 다릅니다. 그 용지의 프린터를 줄에 넣거나 별칭 뒤에 키오스크가 보내는 이름을 붙이세요",
+    "headers": {}
   },
   "5c 용지 102×152 + kind 스티커 (엇갈림 → 이름)": {
     "body": {
@@ -245,18 +235,6 @@
       "doc_name": "card.png",
       "offset": null,
       "printer": "A4-B"
-    },
-    {
-      "devmode": "PHOTO",
-      "doc_name": "card.png",
-      "offset": null,
-      "printer": "PHOTO-A"
-    },
-    {
-      "devmode": "PHOTO",
-      "doc_name": "card.png",
-      "offset": null,
-      "printer": "PHOTO-A"
     },
     {
       "devmode": null,

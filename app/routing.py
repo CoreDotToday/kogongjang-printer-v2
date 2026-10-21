@@ -124,6 +124,12 @@ def choose_rows(rows, name="", width_mm=None, height_mm=None, image_px=None):
             return Choice(error=(
                 f"용지 {sent} 인 줄이 {', '.join(_label(r) for r in same)} 로 둘 이상입니다 — "
                 "키오스크가 보내는 이름(kind)을 그 줄 별칭 뒤에 붙여야 가를 수 있습니다 (예: '스티커, sticker')"))
+        if has_any_paper(usable):
+            # 그 크기의 줄이 없고 이름도 없다 — 첫 줄 · 그림 비율로 보내면 다른 용지에 찍힌다 (정한 규칙: 못 정하면 거절).
+            # 용지를 정해 둔 줄이 하나도 없으면 크기로 가를 근거가 없으니 예전처럼 아래로
+            return Choice(error=(
+                f"용지 {sent} 인 프린터 줄이 없습니다 — 줄의 속성(용지)과 다릅니다. 그 용지의 프린터를 줄에 넣거나 "
+                "별칭 뒤에 키오스크가 보내는 이름을 붙이세요"))
     elif named:
         warning = ""
         have = row_paper(named[0])

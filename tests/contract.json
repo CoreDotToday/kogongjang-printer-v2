@@ -344,6 +344,7 @@
     "boot",
     "device_id",
     "failed",
+    "failed_stage",
     "host",
     "ip",
     "journal_lost",

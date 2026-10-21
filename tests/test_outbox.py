@@ -246,6 +246,22 @@ class OutboxFolderFallbackTest(unittest.TestCase):
                 box = api._get_outbox()
                 self.assertEqual(box.folder, os.path.join(local, "CoreDotPrinter", "outbox"))
 
+    def test_orphans_from_a_crash_are_cleared_on_start(self):
+        """그림을 쓰고 상태를 쓰기 전에 꺼졌다 — 다시 켜면 짝 없는 그림 · 임시 파일을 지운다 (상태가 있는 장은 그대로)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "outbox")
+            box = outbox.Outbox(folder, lambda m, p: None)
+            box.put("kept", b"PNG", {"filename": "card.png", "tag": {"job_key": "kept"}})
+            for name in ("deadbeefdeadbeefdead.bin", "item.abc.tmp"):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(b"x")
+            again = outbox.Outbox(folder, lambda m, p: None)
+            left = sorted(os.listdir(folder))
+            self.assertEqual(again.get("kept")["state"], "waiting")
+            self.assertTrue(os.path.exists(again._paths("kept")[1]))
+            self.assertNotIn("deadbeefdeadbeefdead.bin", left)
+            self.assertNotIn("item.abc.tmp", left)
+
     def test_an_existing_folder_that_refuses_writes_is_passed_over(self):
         """폴더는 있는데 쓰기만 막힘(OneDrive 잠금) — 예전엔 그 폴더를 골라 줄에 넣을 때마다 503."""
         with tempfile.TemporaryDirectory() as tmp:

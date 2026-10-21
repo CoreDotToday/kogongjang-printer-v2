@@ -174,7 +174,9 @@ class PureLogicTest(unittest.TestCase):
         rows = [{"alias": "포토카드", "printer": "P1", "devmode": None, "paper": None},
                 {"alias": "", "printer": "P2", "devmode": None, "paper": None}]
         self.assertEqual(kind_for_request("포토카드", rows), "포토카드")
-        self.assertEqual(kind_for_request("P2", rows), "")     # 프린터 이름은 종류가 아니다
+        self.assertEqual(kind_for_request("P1", rows), "포토카드")   # 윈도우 프린터 이름이면 그 프린터를 쓰는 줄의 별칭
+        self.assertEqual(kind_for_request("P2", rows), "")           # 별칭 없는 줄 — 중앙이 크기 · 그림으로 정한다
+        self.assertEqual(kind_for_request("없는 프린터", rows), "")
         self.assertEqual(kind_for_request("", rows), "")
 
     def test_devmode_with_paper_patches_only_paper_fields(self):

@@ -141,7 +141,7 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
                                 detail=f"프린터를 찾을 수 없습니다: {row['printer']} (줄 '{aliases.row_name(row)}')")
         return row["printer"], devmode.decode(row["devmode"]) if row["devmode"] else None, choice.how
     sized = routing._pair(width_mm, height_mm) is not None
-    if choice.rows or not sized or not routing.has_any_paper(rows):
+    if not sized or not routing.has_any_paper(rows):
         if requested_error:
             raise HTTPException(status_code=400, detail=requested_error)
         if choice.error and (kind or sized):

@@ -49,7 +49,20 @@ class Outbox:
                         self._items[meta["key"]] = meta
                 except (OSError, ValueError):
                     continue
+        self._clear_orphans()
         self._forget_old()
+
+    def _clear_orphans(self):
+        """다시 켤 때 — 상태(.json) 없이 남은 그림(.bin)과 쓰다 만 임시 파일을 지운다. put() 은 그림을 먼저 쓰고 상태를
+        나중에 써서, 그 사이에 꺼지면 그림(스티커 20MB)만 남아 아무도 지우지 않았다. 켤 때는 쓰는 중인 장이 없다."""
+        known = {os.path.basename(self._paths(key)[1]) for key in self._items}
+        for fname in os.listdir(self.folder):
+            orphan = (fname.endswith(".bin") and fname not in known) or (fname.startswith("item.") and fname.endswith(".tmp"))
+            if orphan:
+                try:
+                    os.remove(os.path.join(self.folder, fname))
+                except OSError:
+                    pass
 
     # -- 파일 ------------------------------------------------------------------
     def _paths(self, key):

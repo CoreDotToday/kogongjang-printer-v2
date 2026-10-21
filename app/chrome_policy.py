@@ -13,8 +13,9 @@
 import logging
 import os
 import tempfile
-import time
 import urllib.parse
+
+from . import elevate
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,7 @@ def write_machine(wanted, path=POLICY_PATH, run_elevated=None):
     try:
         with os.fdopen(fd, "w", encoding="utf-16") as f:
             f.write(reg_file_text(values, path))
-        code = (run_elevated or _run_elevated)(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+        code = (run_elevated or elevate.run_elevated)(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
                                                              "reg.exe"), f'import "{reg_path}"')
     finally:
         try:
@@ -115,40 +116,6 @@ def write_machine(wanted, path=POLICY_PATH, run_elevated=None):
     if code != 0:
         return False, f"이 PC 전체에 넣지 못했습니다 (reg.exe 종료 코드 {code})"
     return all(v in read(True, path) for v in wanted), "이 PC 전체에 넣었습니다"
-
-
-def _run_elevated(exe, params, timeout=60.0):
-    """관리자로 한 번 실행하고 끝날 때까지 기다린다 — 종료 코드, 사람이 [아니요] 를 누르면 None."""
-    import ctypes
-    from ctypes import wintypes
-
-    class SHELLEXECUTEINFOW(ctypes.Structure):
-        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
-                    ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
-                    ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
-                    ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
-                    ("dwHotKey", wintypes.DWORD), ("hIconOrMonitor", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
-
-    info = SHELLEXECUTEINFOW()
-    info.cbSize = ctypes.sizeof(info)
-    info.fMask = 0x00000040          # SEE_MASK_NOCLOSEPROCESS — 끝날 때까지 기다리려고
-    info.lpVerb = "runas"
-    info.lpFile = exe
-    info.lpParameters = params
-    info.nShow = 0                   # SW_HIDE
-    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(info)):
-        logger.info("관리자 실행이 취소됐거나 실패했습니다 (오류 %s)", ctypes.GetLastError())
-        return None
-    try:
-        deadline = time.monotonic() + timeout
-        while ctypes.windll.kernel32.WaitForSingleObject(info.hProcess, 200) == 0x102:   # WAIT_TIMEOUT
-            if time.monotonic() > deadline:
-                return -1
-        code = wintypes.DWORD()
-        ctypes.windll.kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
-        return int(code.value)
-    finally:
-        ctypes.windll.kernel32.CloseHandle(info.hProcess)
 
 
 def describe():

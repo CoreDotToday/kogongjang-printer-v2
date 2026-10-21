@@ -20,7 +20,8 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, fake_printers, infopage, kiosk, touch
+from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, fake_printers, firewall, infopage
+from . import kiosk, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
@@ -642,6 +643,16 @@ class PrinterAPILauncher:
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left')
         self.central_here_hint.pack(padx=10, pady=(0, 6), anchor='w')
 
+        # 방화벽 — 처음 뜨는 '액세스 허용' 에서 [취소] 를 누르면 다른 키오스크 PC 가 조용히 못 붙는다. 버튼 + [예] 한 번으로 (B6)
+        row_fw = ctk.CTkFrame(frame, fg_color="transparent")
+        row_fw.pack(fill='x', padx=10, pady=(0, 6))
+        ctk.CTkButton(row_fw, text="방화벽 허용", command=self._allow_firewall, font=font,
+                      fg_color="#2196F3", hover_color="#42A5F5", width=110, corner_radius=6).pack(side='left')
+        self.firewall_label = ctk.CTkLabel(row_fw, text="방화벽 확인 중…", font=ctk.CTkFont(family="맑은 고딕", size=11),
+                                           text_color="gray", wraplength=460, justify='left')
+        self.firewall_label.pack(side='left', padx=(8, 0))
+        self._refresh_firewall_status()
+
         row1 = ctk.CTkFrame(frame, fg_color="transparent")
         row1.pack(fill='x', padx=10, pady=(0, 4))
         self.central_check = ctk.CTkCheckBox(
@@ -758,6 +769,50 @@ class PrinterAPILauncher:
         self.config.set(KEY_FAKE, on)
         self._apply_fake_printers()
         self._append_log("가짜 프린터를 켰습니다 — 이 PC 는 인쇄하지 않습니다\n" if on else "가짜 프린터를 껐습니다 — 진짜로 인쇄합니다\n")
+
+    def _firewall_ports(self):
+        return [self.config.port, central_host.CENTRAL_PORT], [central.DISCOVERY_PORT]
+
+    def _refresh_firewall_status(self):
+        """방화벽 상태를 뒤에서 읽어 버튼 옆에 (관리자 권한 없이 읽는다 · 1~2초)."""
+        folder = os.path.dirname(os.path.abspath(self.config.path))
+
+        def work():
+            state = firewall.status(folder)
+            self._post_central_event("firewall", state)
+
+        threading.Thread(target=work, daemon=True, name="firewall-status").start()
+
+    def _show_firewall_status(self, state):
+        if state is None:
+            text, color = "방화벽 상태를 읽지 못했습니다 — 다른 PC 가 이 PC 에 붙지 못하면 [방화벽 허용] 을 누르세요", "gray"
+        elif state["block"]:
+            text, color = (f"막는 규칙 {state['block']}개 — 처음 뜬 '액세스 허용' 에서 [취소] 를 누른 흔적입니다. [방화벽 허용] 을 "
+                           "눌러 [예] 하세요 (안 하면 다른 키오스크 PC 가 이 PC 에 붙지 못합니다)"), "#f44336"
+        elif state["allow"]:
+            text, color = "방화벽 허용됨 — 다른 키오스크 PC 가 이 PC(이 프로그램 · 중앙)에 닿습니다", "#4CAF50"
+        else:
+            text, color = ("이 PC 를 중앙으로 쓰거나 다른 PC 가 이 PC 에 붙어야 하면 [방화벽 허용] 을 눌러 [예] 하세요 "
+                           "(윈도우가 처음 물을 때 [허용] 을 눌렀다면 이미 됩니다)"), "gray"
+        try:
+            self.firewall_label.configure(text=text, text_color=color)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _allow_firewall(self):
+        tcp, udp = self._firewall_ports()
+        if not messagebox.askyesno(
+                "방화벽 허용",
+                "다른 키오스크 PC 가 이 PC 의 중앙 · 이 프로그램에 닿게 윈도우 방화벽을 엽니다 "
+                f"(TCP {', '.join(map(str, tcp))} · UDP {', '.join(map(str, udp))}, 모든 네트워크).\n"
+                "처음 뜬 '액세스 허용' 에서 [취소] 를 눌러 생긴 막는 규칙도 지웁니다.\n\n"
+                "다음에 윈도우가 '이 앱이 디바이스를 변경하도록 허용하시겠어요?' 를 물으면 [예] 를 누르세요."):
+            return
+        folder = os.path.dirname(os.path.abspath(self.config.path))
+        ok, message = firewall.allow(folder, tcp, udp)
+        self._append_log(f"방화벽 허용: {message}\n")
+        (messagebox.showinfo if ok else messagebox.showwarning)("방화벽 허용", message)
+        self._refresh_firewall_status()
 
     def _open_central_dashboard(self):
         webbrowser.open(self.central_host.dashboard_url if self.central_host else
@@ -971,6 +1026,8 @@ class PrinterAPILauncher:
             self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)
         elif kind == "host":
             self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름
+        elif kind == "firewall":
+            self._show_firewall_status(value)
         elif kind == "here":
             state, message = value
             colors = {"running": "#4CAF50", "failed": "#f44336", "restarting": "#FFC107", "off": "gray"}

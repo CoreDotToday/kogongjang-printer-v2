@@ -11,7 +11,8 @@
   중앙의 방송으로 포트까지 알아낸다.
 - 이미 그 포트에서 중앙이 돌고 있으면(코어닷프린트만 다시 켠 경우) 새로 띄우지 않고 그것을 지켜본다.
 - 중앙이 죽으면 다시 띄운다 (2초 → 30초까지 늘려 가며). 켜자마자 죽기를 5번 되풀이하면 멈추고 알린다.
-- 끄기: `POST /admin/shutdown?force=true` (바꾸기 전 점검은 화면이 먼저 보여 준다) → 기다렸다가 안 꺼지면 끝낸다.
+- 끄기: `POST /admin/shutdown?force=true` (바꾸기 전 점검은 화면이 먼저 보여 준다) → 기다렸다가 안 꺼지면 프로세스 나무째 끝낸다
+  (central.exe 는 한 파일 exe 라 바깥만 끝내면 안쪽 서버 · Redis 가 포트를 쥔 채 남는다).
 - 코어닷프린트가 죽어도 중앙은 살아 있다 (키오스크 PC 들의 큐다) — 다시 켜면 위처럼 이어서 지켜본다.
 """
 import hashlib
@@ -41,6 +42,7 @@ ADOPTED_MISSES = 3         # 지켜보기만 하는 중앙이 이만큼 연달�
 QUICK_DEATH = 60.0         # 이보다 빨리 죽으면 '켜자마자 죽음'
 MAX_QUICK_DEATHS = 5
 STOP_WAIT = 25.0           # 끄기를 부탁한 뒤 기다리는 시간 (Redis 저장 포함)
+GONE_WAIT = 10.0           # 프로세스 나무째 끝낸 뒤 정말 꺼졌는지 기다리는 시간
 CHUNK = 256 * 1024
 
 STATE_TEXT = {
@@ -91,7 +93,7 @@ class CentralHost:
     """이 PC 의 중앙 하나. folder = 코어닷프린트가 있는 폴더 (config.json 옆)."""
 
     def __init__(self, folder, version=CENTRAL_VERSION, port=CENTRAL_PORT, fetch=http_fetch,
-                 popen=subprocess.Popen, on_state=None, base_url=None, api=None):
+                 popen=subprocess.Popen, on_state=None, base_url=None, api=None, kill_tree=None):
         self.folder = folder
         self.version = version
         self.port = port
@@ -100,6 +102,7 @@ class CentralHost:
         self.on_state = on_state or (lambda state, message: None)
         self.base_url = base_url or (lambda name: release_url(self.version, name))   # 시험 · 다른 곳에서 받기
         self.api = api or (lambda: api_url(self.version))
+        self.kill_tree = kill_tree or _kill_tree
         self.state = "off"
         self.message = ""
         self.proc = None
@@ -366,17 +369,38 @@ class CentralHost:
                 break
             time.sleep(0.3)
         if not done and self.proc is not None:
-            logger.warning("[이 PC 를 중앙으로] %d초 안에 꺼지지 않아 끝냅니다", int(timeout))
-            try:
-                self.proc.kill()
-                done = True
-            except Exception:
-                pass
+            logger.warning("[이 PC 를 중앙으로] %d초 안에 꺼지지 않아 프로세스 나무째 끝냅니다", int(timeout))
+            self.kill_tree(self.proc)
+            deadline = time.monotonic() + GONE_WAIT
+            while time.monotonic() < deadline and not done:
+                done = self.proc.poll() is not None and not self.info()
+                if not done:
+                    time.sleep(0.3)
+            if not done:
+                logger.warning("[이 PC 를 중앙으로] 중앙을 끝내지 못했습니다 — 포트 %d 를 쥔 프로그램을 작업 관리자에서 끝내세요", self.port)
         if self._thread:
             self._thread.join(2.0)
         self.proc = None
         self._set("off")
         return done
+
+
+def _kill_tree(proc):
+    """그 프로세스와 그 아래(안쪽 서버 · Redis)를 모두 끝낸다 — 윈도우 taskkill /T. 됐으면 True.
+
+    central.exe 는 한 파일 exe 라 바깥(풀어 주는 쪽)만 끝내면 안쪽 서버가 살아남아 포트를 쥐었다 (B 전체 검증에서 실제 exe 로 찾음)."""
+    try:
+        done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=15,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+    except Exception as e:
+        logger.warning("[이 PC 를 중앙으로] taskkill 을 쓰지 못했습니다 — %s", e)
+        done = False
+    if not done:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return done
 
 
 def _port_busy(port):

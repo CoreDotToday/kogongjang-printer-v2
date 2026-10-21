@@ -145,6 +145,7 @@ class FakeCentral:
     def __init__(self):
         self.up = False
         self.shutdowns = 0
+        self.stubborn = False      # True 면 끄기 요청을 받고도 꺼지지 않는다 (멈춘 중앙)
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -173,7 +174,7 @@ class FakeCentral:
             def do_POST(self):
                 if self.path.startswith("/admin/shutdown"):
                     outer.shutdowns += 1
-                    outer.up = False
+                    outer.up = outer.stubborn
                     return self._json({"status": "stopping"}, 202)
                 return self._json({}, 404)
 
@@ -198,7 +199,8 @@ class FakeProc:
         self.returncode = 1
 
     def kill(self):
-        self.die()
+        # central.exe 는 한 파일 exe — 바깥(풀어 주는 쪽)만 끝내면 안쪽 서버는 살아남아 포트를 쥔다 (B 전체 검증에서 실제 exe 로 확인)
+        self.returncode = 1
 
 
 class LifecycleTest(unittest.TestCase):
@@ -278,6 +280,42 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(host.state, "off")
         time.sleep(0.2)
         self.assertEqual(len(self.procs), 1)   # 끈 뒤에 다시 띄우지 않는다
+
+    def test_a_central_that_does_not_quit_is_ended_with_everything_under_it(self):
+        """끄기 요청을 받고도 안 꺼진다(멈춤) — 마지막 수단은 프로세스 나무째(taskkill /T). 예전엔 바깥만 끝내 '꺼짐' 이라 하고
+        안쪽 서버 · Redis 가 포트를 쥔 채 남았다."""
+        self.central.stubborn = True
+        trees = []
+
+        def kill_tree(proc):
+            trees.append(proc)
+            proc.die()
+            return True
+
+        host = self.host()
+        host.kill_tree = kill_tree
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+        self.assertTrue(host.stop(timeout=0.5))
+        self.assertEqual(trees, self.procs)
+        self.assertIsNone(host.info())
+
+    def test_if_even_that_fails_stop_says_so(self):
+        self.central.stubborn = True
+        host = self.host()
+        host.kill_tree = lambda proc: proc.kill() or False      # 바깥만 끝남 — 안쪽은 그대로
+        with mock.patch.object(central_host, "_port_busy", return_value=False), mock.patch.object(central_host, "GONE_WAIT", 0.3):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+            self.assertFalse(host.stop(timeout=0.3))
+
+    def test_the_tree_kill_is_taskkill_t(self):
+        proc = mock.Mock(pid=4321)
+        with mock.patch.object(central_host.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertTrue(central_host._kill_tree(proc))
+        self.assertEqual(run.call_args.args[0], ["taskkill", "/PID", "4321", "/T", "/F"])
+        proc.kill.assert_not_called()
 
     def test_a_port_taken_by_something_else_is_reported(self):
         host = self.host()

@@ -1,0 +1,310 @@
+# -*- coding: utf-8 -*-
+"""이 PC 를 중앙으로 (central_host) — 받기(크기 · 해시 확인) · 띄우기 · 지켜보기 · 다시 띄우기 · 끄기.
+
+진짜 central.exe · GitHub 없이: 받기는 가짜 fetch 와 이 PC 안의 작은 HTTP 서버, 중앙은 /central/info · /admin/shutdown 만
+답하는 작은 서버와 가짜 프로세스로 흉내 낸다. 게시(Releases 에 올리기)는 하지 않는다.
+"""
+import hashlib
+import io
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer, SimpleHTTPRequestHandler
+from unittest import mock
+
+from app import central, central_host
+from app.central_host import CentralBadFile, CentralHost, CentralMissing
+
+EXE = b"MZ fake central " * 1000
+
+
+def manifest(data=EXE, version=central_host.CENTRAL_VERSION):
+    return json.dumps({"version": version, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}).encode()
+
+
+class Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def fake_fetch(files):
+    """{이름 끝: bytes 또는 예외} — url 이 그 이름으로 끝나면 그것."""
+    calls = []
+
+    def fetch(url, timeout=30.0):
+        calls.append(url)
+        for name, value in files.items():
+            if url.endswith(name):
+                if isinstance(value, Exception):
+                    raise value
+                return Resp(value)
+        raise urllib.error.HTTPError(url, 404, "not found", {}, io.BytesIO(b""))
+    fetch.calls = calls
+    return fetch
+
+
+def not_found(url="x"):
+    return urllib.error.HTTPError(url, 404, "not found", {}, io.BytesIO(b""))
+
+
+class DownloadTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def host(self, files):
+        return CentralHost(self.tmp, fetch=fake_fetch(files), port=1)
+
+    def test_a_verified_download_lands_next_to_the_program(self):
+        host = self.host({"central.json": manifest(), "central.exe": EXE})
+        self.assertEqual(host.ensure_exe(), os.path.join(self.tmp, "central.exe"))
+        with open(host.exe_path, "rb") as f:
+            self.assertEqual(f.read(), EXE)
+        with open(os.path.join(self.tmp, central_host.MARKER_NAME), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["version"], central_host.CENTRAL_VERSION)
+        # 확인한 그 판이 있으면 다시 받지 않는다
+        again = self.host({})
+        self.assertEqual(again.ensure_exe(), host.exe_path)
+        self.assertEqual(again.fetch.calls, [])
+
+    def test_a_wrong_hash_or_size_is_never_used(self):
+        for files in ({"central.json": manifest(), "central.exe": EXE + b"!"},                       # 크기
+                      {"central.json": manifest(EXE[:-1] + b"?"), "central.exe": EXE}):                # 해시
+            host = self.host(files)
+            with self.assertRaises(CentralBadFile):
+                host.ensure_exe()
+            self.assertFalse(os.path.exists(host.exe_path))
+            self.assertFalse(os.path.exists(host.exe_path + ".part"))
+
+    def test_without_central_json_the_github_digest_is_used(self):
+        release = {"assets": [{"name": "central.exe", "size": len(EXE),
+                               "digest": "sha256:" + hashlib.sha256(EXE).hexdigest()}]}
+        host = self.host({"central.json": not_found(), f"tags/{central_host.CENTRAL_VERSION}": json.dumps(release).encode(),
+                          "central.exe": EXE})
+        host.ensure_exe()
+        self.assertTrue(os.path.exists(host.exe_path))
+
+    def test_no_hash_anywhere_means_no_file(self):
+        host = self.host({"central.json": not_found(),
+                          f"tags/{central_host.CENTRAL_VERSION}": json.dumps({"assets": [{"name": "central.exe"}]}).encode(),
+                          "central.exe": EXE})
+        with self.assertRaises(CentralBadFile):
+            host.ensure_exe()
+
+    def test_offline_without_a_file_says_where_to_put_it(self):
+        host = self.host({"central.json": OSError("인터넷 없음")})
+        with self.assertRaises(CentralMissing) as caught:
+            host.ensure_exe()
+        self.assertIn(self.tmp, str(caught.exception))
+        self.assertIn("central.exe", str(caught.exception))
+
+    def test_offline_with_a_file_put_there_by_hand_uses_it(self):
+        with open(os.path.join(self.tmp, "central.exe"), "wb") as f:
+            f.write(EXE)
+        host = self.host({"central.json": OSError("인터넷 없음")})
+        with self.assertLogs("app.central_host", "WARNING"):
+            self.assertEqual(host.ensure_exe(), host.exe_path)
+
+    def test_a_real_http_download(self):
+        """urllib 길 그대로 — 이 PC 안의 HTTP 서버에서 받는다 (게시하지 않고)."""
+        served = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, served, True)
+        for name, data in (("central.exe", EXE), ("central.json", manifest())):
+            with open(os.path.join(served, name), "wb") as f:
+                f.write(data)
+
+        class Quiet(SimpleHTTPRequestHandler):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, directory=served, **kw)
+
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Quiet)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}/"
+        host = CentralHost(self.tmp, port=1, base_url=lambda name: base + name)
+        host.ensure_exe()
+        with open(host.exe_path, "rb") as f:
+            self.assertEqual(f.read(), EXE)
+
+
+class FakeCentral:
+    """/central/info · /central/join-key · /admin/handover · /admin/shutdown 만 답하는 중앙 흉내."""
+
+    def __init__(self):
+        self.up = False
+        self.shutdowns = 0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, data, code=200):
+                body = json.dumps(data).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if not outer.up:
+                    return self._json({"detail": "down"}, 503)
+                if self.path == "/central/info":
+                    return self._json({"id": "ABCD", "name": "here", "version": "2.2.5"})
+                if self.path == "/central/join-key":
+                    return self._json({"key": "ABCD-EFGH", "id": "ABCD"})
+                if self.path == "/admin/handover":
+                    return self._json({"clear": False, "summary": "대기 1장"})
+                return self._json({}, 404)
+
+            def do_POST(self):
+                if self.path.startswith("/admin/shutdown"):
+                    outer.shutdowns += 1
+                    outer.up = False
+                    return self._json({"status": "stopping"}, 202)
+                return self._json({}, 404)
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+class FakeProc:
+    def __init__(self, central):
+        self.central = central
+        self.returncode = None
+        central.up = True
+
+    def poll(self):
+        if self.returncode is None and not self.central.up:
+            self.returncode = 0
+        return self.returncode
+
+    def die(self):
+        self.central.up = False
+        self.returncode = 1
+
+    def kill(self):
+        self.die()
+
+
+class LifecycleTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        with open(os.path.join(self.tmp, "central.exe"), "wb") as f:
+            f.write(EXE)
+        with open(os.path.join(self.tmp, central_host.MARKER_NAME), "w", encoding="utf-8") as f:
+            json.dump({"version": central_host.CENTRAL_VERSION}, f)
+        self.central = FakeCentral()
+        self.addCleanup(self.central.server.server_close)
+        self.addCleanup(self.central.server.shutdown)
+        self.procs = []
+        for name, value in (("WATCH_EVERY", 0.05), ("START_WAIT", 5.0)):
+            patcher = mock.patch.object(central_host, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.states = []
+
+    def popen(self, args, **kw):
+        self.args = args
+        proc = FakeProc(self.central)
+        self.procs.append(proc)
+        return proc
+
+    def host(self):
+        host = CentralHost(self.tmp, port=self.central.port, popen=self.popen, fetch=fake_fetch({}),
+                           on_state=lambda s, m: self.states.append(s))
+        self.addCleanup(lambda: host._stop.set())
+        return host
+
+    def wait(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
+    def test_start_runs_central_with_its_own_data_and_port(self):
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+        self.assertEqual(self.args, [host.exe_path, "--data", os.path.join(self.tmp, "중앙데이터"),
+                                     "--port", str(self.central.port), "--no-browser", "--behind-coredot"])
+        self.assertTrue(os.path.isdir(host.data_dir))
+        self.assertEqual(host.join_key(), "ABCD-EFGH")
+        self.assertEqual(host.handover()["summary"], "대기 1장")
+
+    def test_a_central_that_dies_is_started_again(self):
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+            self.procs[0].die()
+            self.assertTrue(self.wait(lambda: len(self.procs) == 2 and host.running, timeout=8))
+        self.assertIn("restarting", self.states)
+
+    def test_one_already_running_is_watched_not_started_twice(self):
+        """코어닷프린트만 다시 켰다 — 중앙은 그대로 돌고 있다 (키오스크 PC 들의 큐)."""
+        self.central.up = True
+        host = self.host()
+        host.start()
+        self.assertTrue(self.wait(lambda: host.running))
+        self.assertTrue(host.adopted)
+        self.assertEqual(self.procs, [])
+
+    def test_stop_asks_the_central_to_save_and_quit(self):
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+        self.assertTrue(host.stop(timeout=3))
+        self.assertEqual(self.central.shutdowns, 1)
+        self.assertEqual(host.state, "off")
+        time.sleep(0.2)
+        self.assertEqual(len(self.procs), 1)   # 끈 뒤에 다시 띄우지 않는다
+
+    def test_a_port_taken_by_something_else_is_reported(self):
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=True):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.state == "failed"))
+        self.assertIn("다른 프로그램", host.message)
+
+
+class LinkTest(unittest.TestCase):
+    """이 PC 를 중앙으로 — 코어닷프린트는 저장된 주소 · 키 대신 이 PC 의 중앙에 그 키로 붙는다."""
+
+    def test_the_link_goes_to_this_pcs_central_with_its_key(self):
+        config = mock.Mock(get=lambda k, d=None: {central.KEY_URL: "http://192.168.0.9:8000",
+                                                  central.KEY_JOIN: "WXYZ-2345"}.get(k, d))
+        link = central.CentralLink(config, mock.Mock())
+        local = mock.Mock(url="http://127.0.0.1:8100")
+        local.join_key.return_value = "ABCD-EFGH"
+        self.assertEqual(link.join_key, "WXYZ-2345")
+        link.local = local
+        self.assertEqual(link._find_url(), "http://127.0.0.1:8100")
+        self.assertEqual(link.join_key, "ABCD-EFGH")
+        link.join_key
+        self.assertEqual(local.join_key.call_count, 1)   # 30초 동안은 다시 묻지 않는다
+        link.local = None
+        self.assertEqual(link.join_key, "WXYZ-2345")
+
+
+if __name__ == "__main__":
+    unittest.main()

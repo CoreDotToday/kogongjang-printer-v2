@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, devmode, diag, infopage, kiosk, touch
+from . import aliases, autostart, central, central_host, devmode, diag, infopage, kiosk, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
@@ -169,6 +169,9 @@ class PrinterAPILauncher:
         self.central_url_var = tk.StringVar()
         self.central_host_var = tk.StringVar()
         self.central_link = None
+        # 이 PC 를 중앙으로 — 중앙(central.exe)을 이 PC 에서 함께 켠다 (central_host)
+        self.central_here_var = tk.BooleanVar(value=False)
+        self.central_host = None
 
         # 키오스크 관련 변수
         self.kiosk_url_var = tk.StringVar()
@@ -231,6 +234,13 @@ class PrinterAPILauncher:
             on_event=self._post_central_event,
         )
         central.set_link(self.central_link)
+        # 이 PC 를 중앙으로 — 켜 두었으면 중앙부터 켜고(이미 돌고 있으면 이어서 지켜보고) 그 중앙에 붙는다
+        self.central_host = central_host.CentralHost(
+            os.path.dirname(os.path.abspath(self.config.path)),
+            on_state=lambda state, message: self._post_central_event("here", (state, message)))
+        if self.central_here_var.get():
+            self.central_link.local = self.central_host
+            self.central_host.start()
         # 중앙의 [줄로 만들기] — 줄 목록은 화면이 쥐고 있어(저장할 때 통째로 쓴다) 화면이 더한다
         self.central_link.make_row = lambda printer, alias: self._post_central_event("make_row", (printer, alias))
         self.central_host_var.set(self.central_link.host)
@@ -610,6 +620,25 @@ class PrinterAPILauncher:
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left'
         ).pack(padx=10, pady=(6, 4), anchor='w')
 
+        # 이 PC 를 중앙으로 — 미니 PC 는 어느 것이든 중앙도 키오스크도 될 수 있다
+        row_here = ctk.CTkFrame(frame, fg_color="transparent")
+        row_here.pack(fill='x', padx=10, pady=(0, 2))
+        ctk.CTkCheckBox(
+            row_here, text="이 PC 를 중앙으로", variable=self.central_here_var,
+            command=self._on_central_here_changed, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold")
+        ).pack(side='left')
+        self.central_here_dot = ctk.CTkLabel(row_here, text="●", font=ctk.CTkFont(size=18), text_color="gray")
+        self.central_here_dot.pack(side='left', padx=(20, 4))
+        self.central_here_text = ctk.CTkLabel(row_here, text="꺼짐", font=font)
+        self.central_here_text.pack(side='left')
+        ctk.CTkButton(row_here, text="대시보드 열기", command=self._open_central_dashboard, font=font,
+                      fg_color="#2196F3", hover_color="#42A5F5", width=110, corner_radius=6).pack(side='right')
+        self.central_here_hint = ctk.CTkLabel(
+            frame, text=f"켜면 이 PC 에서 중앙을 함께 켭니다 (처음이면 중앙 프로그램을 받습니다). 대시보드: "
+                        f"http://localhost:{central_host.CENTRAL_PORT} — 다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.",
+            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left')
+        self.central_here_hint.pack(padx=10, pady=(0, 6), anchor='w')
+
         row1 = ctk.CTkFrame(frame, fg_color="transparent")
         row1.pack(fill='x', padx=10, pady=(0, 4))
         self.central_check = ctk.CTkCheckBox(
@@ -686,6 +715,48 @@ class PrinterAPILauncher:
                  "[속성]에서 용지를 정해 두면 중앙에서 그 종류로 저절로 지정됩니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
         ).pack(side='left', padx=(12, 0))
+
+    def _open_central_dashboard(self):
+        webbrowser.open(self.central_host.dashboard_url if self.central_host else
+                        f"http://localhost:{central_host.CENTRAL_PORT}")
+
+    def _handover_text(self):
+        """바꾸기 전 점검 — 이 PC 중앙의 남은 장 · 키오스크 PC 들의 보낼 줄을 한 줄로. 남은 것이 없거나 못 물으면 빈칸."""
+        check = self.central_host.handover() if self.central_host else None
+        if not check or check.get("clear"):
+            return ""
+        return str(check.get("summary") or "")
+
+    def _on_central_here_changed(self):
+        here = self.central_here_var.get()
+        if not self.central_host or not self.central_link:
+            return
+        if here:
+            self.config.set(central.KEY_HERE, True)
+            self._append_log("이 PC 를 중앙으로 — 중앙을 켭니다 (처음이면 중앙 프로그램을 받습니다)\n")
+            self.central_link.local = self.central_host
+            self.central_host.start()
+            # 이 PC 의 코어닷프린트도 그 중앙에 붙는다 — 이 PC 의 프린터 · 키오스크 사이트도 중앙이 맡게
+            self.central_enabled_var.set(True)
+            self.config.set(central.KEY_ENABLED, True)
+            self.central_link.stop(timeout=1.0)
+            self.central_link.start()
+            return
+        left = self._handover_text()
+        question = ("이 PC 의 중앙을 끕니다.\n키오스크 PC 들은 각자 인쇄로 넘어가고, 남은 장은 다시 켜면 이어집니다.")
+        if left:
+            question += (f"\n\n아직 남은 것이 있습니다 — {left}\n다른 PC 를 중앙으로 바꿀 거면 이 장들은 이 PC 에 남아 새 중앙으로 "
+                         "가지 않습니다. 다 나온 뒤 바꾸세요.")
+        if not messagebox.askyesno("이 PC 를 중앙으로 — 끄기", question + "\n\n끌까요?", icon="warning" if left else "question"):
+            self.central_here_var.set(True)
+            return
+        self.config.set(central.KEY_HERE, False)
+        self.central_link.local = None
+        self._append_log("이 PC 의 중앙을 끕니다…\n")
+        threading.Thread(target=self.central_host.stop, daemon=True, name="central-host-stop").start()
+        if self.central_enabled_var.get():
+            self.central_link.stop(timeout=1.0)
+            self.central_link.start()   # 이제 저장된 주소 · 키의 중앙으로
 
     def _refresh_outbox_count(self):
         """중앙으로 보낼 줄에 남은 카드 수 — 중앙에 닿지 않는 동안 쌓인다. 5초마다."""
@@ -857,6 +928,21 @@ class PrinterAPILauncher:
             self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)
         elif kind == "host":
             self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름
+        elif kind == "here":
+            state, message = value
+            colors = {"running": "#4CAF50", "failed": "#f44336", "restarting": "#FFC107", "off": "gray"}
+            self.central_here_dot.configure(text_color=colors.get(state, "#FFC107"))
+            text = central_host.STATE_TEXT.get(state, state)
+            if state == "downloading" and self.central_host:
+                got, total = self.central_host.progress
+                text += f" ({got // 1048576}/{total // 1048576}MB)" if total else ""
+            self.central_here_text.configure(text=text)
+            if message and state in ("failed", "restarting"):
+                self.central_here_hint.configure(text=message, text_color="#f44336" if state == "failed" else "#FFA726")
+            elif state == "running":
+                self.central_here_hint.configure(
+                    text=f"중앙이 켜져 있습니다 — 대시보드 http://localhost:{central_host.CENTRAL_PORT}. "
+                         "다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.", text_color="gray")
         elif kind == "rows":
             for row in self._printer_rows:    # 중앙이 줄에 적어 준 종류를 줄 옆에 보인다
                 self._refresh_row_summary(row)
@@ -1263,6 +1349,7 @@ class PrinterAPILauncher:
 
         # 중앙제어 설정 복원 (연결 자체는 CentralLink 가 만들어진 뒤 __init__ 에서)
         self.central_enabled_var.set(bool(self.config.get(central.KEY_ENABLED, False)))
+        self.central_here_var.set(bool(self.config.get(central.KEY_HERE, False)))
         self.central_url_var.set(central.normalize_url(self.config.get(central.KEY_URL, "")))
 
         # 키오스크 설정 로드
@@ -2482,8 +2569,48 @@ class PrinterAPILauncher:
             width=100, corner_radius=6
         ).pack(side='right')
 
+    def _confirm_close_with_central(self):
+        """이 PC 의 중앙이 돌고 있다 — 같이 끌지, 창만 내릴지 묻는다. 'stop' / 'minimize' / None(취소)."""
+        left = self._handover_text()
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title("닫기 — 이 PC 의 중앙")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        font = ctk.CTkFont(family="맑은 고딕", size=12)
+        text = "중앙도 꺼집니다. 키오스크 PC 들은 각자 인쇄로 넘어가고, 남은 장은 다시 켜면 이어집니다."
+        if left:
+            text += f"\n\n아직 남은 것이 있습니다 — {left}"
+        ctk.CTkLabel(dialog, text=text, font=font, wraplength=420, justify='left').pack(padx=20, pady=(18, 12))
+        choice = {"value": None}
+
+        def pick(value):
+            choice["value"] = value
+            dialog.destroy()
+
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(padx=20, pady=(0, 16), fill='x')
+        ctk.CTkButton(buttons, text="끄기", command=lambda: pick("stop"), font=font, fg_color="#f44336",
+                      hover_color="#e57373", width=110).pack(side='left', padx=4)
+        ctk.CTkButton(buttons, text="창만 내리기", command=lambda: pick("minimize"), font=font, width=110).pack(side='left', padx=4)
+        ctk.CTkButton(buttons, text="취소", command=lambda: pick(None), font=font, fg_color="gray40",
+                      hover_color="gray50", width=80).pack(side='right', padx=4)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: pick(None))
+        self.root.wait_window(dialog)
+        return choice["value"]
+
     def on_closing(self):
         """프로그램 종료 시 처리"""
+        if self.central_host and self.central_host.state not in ("off", "failed"):
+            # 이 PC 의 중앙이 돌고 있다 — 같이 끈다 (뒤에서 몰래 도는 프로그램이 없게). 창만 내릴 수도 있다
+            choice = self._confirm_close_with_central()
+            if choice is None:
+                return
+            if choice == "minimize":
+                self.root.iconify()
+                return
+            self._append_log("중앙을 끄는 중… (저장하고 끕니다)\n")
+            self.root.update()
+            self.central_host.stop()
         if self.is_running:
             if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?"):
                 return

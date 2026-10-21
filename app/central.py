@@ -99,6 +99,8 @@ KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, u
 # 중앙이 프린터 줄마다 적어 준 설정 {프린터 이름: {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}}.
 # 중앙을 다른 PC 로 바꾸면 새 중앙이 신호의 printers[].row_settings 로 이것을 받아 같은 설정으로 시작한다 (B4)
 KEY_ROW_SETTINGS = "central_rows"
+KEY_HERE = "central_here"          # 이 PC 를 중앙으로 — 켜면 이 PC 에서 중앙(central.exe)을 함께 켜고 그 중앙에 붙는다
+LOCAL_KEY_SECONDS = 30.0           # 이 PC 중앙의 연결 키를 이만큼마다 다시 묻는다 (키 바꾸기를 따라가게)
 ROW_ASK_AGAIN = 30.0   # 중앙이 [줄로 만들기] 를 되풀이해 보내도 이만큼 안에는 한 번만 만든다 (화면이 줄을 쓰는 사이)
 
 #: 연결 키 글자 — 중앙과 같다 (헷갈리는 0/O · 1/I/L 은 뺀다)
@@ -746,6 +748,9 @@ class CentralLink:
         # 중앙의 [줄로 만들기] — 화면이 있으면 화면이 줄을 더한다(화면이 줄 목록의 주인). 없으면(시험 · 화면 없이) 설정에 바로
         self.make_row = None            # make_row(printer, alias)
         self._rows_asked = {}           # 프린터 → 마지막으로 만들려 한 때 (되풀이 막기)
+        # 이 PC 를 중앙으로 — 켜져 있으면 저장된 주소 · 키 대신 이 PC 의 중앙(central_host.CentralHost)에 그 키로 붙는다
+        self.local = None
+        self._local_key = ("", -LOCAL_KEY_SECONDS)
         self.device_id = self._ensure_device_id()
         self.central_id = ""            # 지금 붙은 중앙의 ID (연결 키의 앞 4자리, 옛 중앙은 빈칸)
         self._rediscover = False        # 저장된 주소 대신 한 번 방송으로 찾기
@@ -773,6 +778,13 @@ class CentralLink:
 
     @property
     def join_key(self):
+        if self.local is not None:
+            # 이 PC 의 중앙 — 루프백이라 키가 보인다. 사람이 키를 옮겨 적지 않아도 된다
+            key, at = self._local_key
+            if not key or time.monotonic() - at > LOCAL_KEY_SECONDS:
+                key = normalize_join_key(self.local.join_key()) or key
+                self._local_key = (key, time.monotonic())
+            return key
         return normalize_join_key(self.config.get(KEY_JOIN, "") or "")
 
     def _ensure_device_id(self):
@@ -962,6 +974,8 @@ class CentralLink:
         키가 없으면 예전에 붙었던 중앙, 그래도 없으면 하나만 들릴 때만 붙는다 (아무 데나 붙지 않게).
         """
         gen = self._gen if gen is None else gen
+        if self.local is not None:
+            return self.local.url   # 이 PC 를 중앙으로 — 찾을 것 없이 이 PC 의 중앙
         saved = normalize_url(self.config.get(KEY_URL, ""))
         rediscover, self._rediscover = self._rediscover, False
         if saved and not rediscover:

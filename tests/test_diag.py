@@ -192,5 +192,51 @@ class SplashTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class LongTclPathTest(unittest.TestCase):
+    """짧은 이름(8.3)이 같은 폴더 안에서 겹치는 PC — B 전체 검증의 개발 PC 에서 %LOCALAPPDATA% 의 CoreDotPrinter 와
+    CoreDotCentral(중앙이 만드는 폴더)이 둘 다 COREDO~2 였다. Nuitka 가 넣는 TCL_LIBRARY 는 짧은 이름 경로이고, Tcl 은 그것을
+    긴 이름으로 풀 때 먼저 찾은 CoreDotCentral 로 풀어 init.tcl 을 못 찾았다 — 빌드한 exe 의 창이 뜨지 않았다."""
+
+    def setUp(self):
+        here = os.path.dirname(os.path.abspath(__file__))     # 경로에 ~ 가 없는 곳 (임시 폴더는 짧은 사용자 이름일 수 있다)
+        self.root = tempfile.mkdtemp(dir=here)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        os.makedirs(os.path.join(self.root, "CoreDotCentral"))
+        os.makedirs(os.path.join(self.root, "CoreDotPrinter", "2.10.6.0", "tcl"))
+        os.makedirs(os.path.join(self.root, "CoreDotPrinter", "2.10.6.0", "tk"))
+        shorts = {"CoreDotCentral": "COREDO~2", "CoreDotPrinter": "COREDO~2", "2.10.6.0": "2106~1.0"}
+        patcher = mock.patch.object(diag, "_short_name", side_effect=lambda path: shorts.get(os.path.basename(path),
+                                                                                          os.path.basename(path)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def short(self, *rest):
+        return os.path.join(self.root, "COREDO~2", "2106~1.0", *rest)
+
+    def test_a_shared_short_name_resolves_to_the_folder_that_has_the_rest(self):
+        self.assertEqual(diag.long_path(self.short("tcl")), os.path.join(self.root, "CoreDotPrinter", "2.10.6.0", "tcl"))
+
+    def test_the_tcl_and_tk_variables_are_rewritten_before_tk_starts(self):
+        with mock.patch.dict(os.environ, {"TCL_LIBRARY": self.short("tcl"), "TK_LIBRARY": self.short("tk")}):
+            diag.fix_tcl_paths()
+            self.assertEqual(os.environ["TCL_LIBRARY"], os.path.join(self.root, "CoreDotPrinter", "2.10.6.0", "tcl"))
+            self.assertEqual(os.environ["TK_LIBRARY"], os.path.join(self.root, "CoreDotPrinter", "2.10.6.0", "tk"))
+
+    def test_nothing_changes_without_a_short_name_or_when_it_cannot_be_found(self):
+        long = os.path.join(self.root, "CoreDotPrinter", "2.10.6.0", "tcl")
+        self.assertEqual(diag.long_path(long), long)
+        missing = os.path.join(self.root, "COREDO~2", "9999~1.0", "tcl")
+        self.assertEqual(diag.long_path(missing), missing)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TCL_LIBRARY", None)
+            os.environ.pop("TK_LIBRARY", None)
+            diag.fix_tcl_paths()                                # 변수가 없으면 그대로 (소스로 돌릴 때)
+            self.assertNotIn("TCL_LIBRARY", os.environ)
+
+    def test_the_real_short_name_of_a_folder(self):
+        mock.patch.stopall()
+        self.assertTrue(diag._short_name(self.root))
+
+
 if __name__ == "__main__":
     unittest.main()

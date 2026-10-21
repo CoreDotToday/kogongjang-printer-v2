@@ -47,6 +47,11 @@ def show_startup_error(title, message):
     try:
         import tkinter as tk
         from tkinter import messagebox as mb
+        try:
+            from app import diag
+            diag.fix_tcl_paths()
+        except Exception:
+            pass
         root = tk.Tk()
         root.withdraw()
         mb.showerror(title, message)
@@ -131,6 +136,7 @@ if __name__ == "__main__":
         from app import VERSION
         from app.config import get_config
         from app.gui import PrinterAPILauncher
+        diag.fix_tcl_paths()   # '이미 실행 중' 알림 창도 Tk 를 쓴다
         diag.mark("imports ok", f"version={VERSION}")
 
         port = get_config().port

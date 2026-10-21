@@ -32,6 +32,63 @@ def fallback_dir():
     return os.path.join(root, APP_DIR_NAME)
 
 
+def _short_name(path):
+    """그 파일 · 폴더의 짧은 이름(8.3) — 없거나 못 읽으면 긴 이름 그대로."""
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf)):
+            return os.path.basename(buf.value.rstrip("\\")) or os.path.basename(path)
+    except Exception:
+        pass
+    return os.path.basename(path)
+
+
+def _resolve(current, parts):
+    if not parts:
+        return current if os.path.exists(current) else None
+    part, rest = parts[0], parts[1:]
+    if "~" not in part:
+        return _resolve(os.path.join(current, part), rest)
+    try:
+        names = os.listdir(current)
+    except OSError:
+        return None
+    for name in names:
+        full = os.path.join(current, name)
+        if name.lower() == part.lower() or _short_name(full).lower() == part.lower():
+            found = _resolve(full, rest)
+            if found:
+                return found   # 짧은 이름이 겹치면 그 아래에 나머지가 실제로 있는 쪽
+    return None
+
+
+def long_path(path):
+    """짧은 이름(8.3) 경로를 긴 이름으로. 같은 폴더 안에서 짧은 이름이 겹쳐도 나머지 경로가 실제로 있는 쪽으로 푼다
+    (윈도우의 GetLongPathName · Tcl 은 먼저 찾은 쪽으로 풀어 버린다). 못 풀면 그대로."""
+    if "~" not in (path or ""):
+        return path
+    drive, rest = os.path.splitdrive(os.path.normpath(path))
+    found = _resolve(drive + os.sep, [p for p in rest.split(os.sep) if p])
+    return found or path
+
+
+def fix_tcl_paths():
+    """Nuitka 가 넣은 TCL_LIBRARY · TK_LIBRARY(짧은 이름 경로)를 긴 이름으로 — Tk 를 만들기 바로 전에 부른다.
+
+    짧은 이름이 같은 폴더 안에서 겹치는 PC 가 있다 (B 전체 검증의 개발 PC: %LOCALAPPDATA% 의 CoreDotPrinter 와 중앙이 만드는
+    CoreDotCentral 이 둘 다 COREDO~2). Tcl 은 그 경로를 먼저 찾은 CoreDotCentral 로 풀어 init.tcl 을 못 찾았고 창이 뜨지
+    않았다. tkinter 관련 모듈을 import 할 때마다 Nuitka 가 다시 짧은 경로로 넣으므로 Tk 직전에 부른다."""
+    for var in ("TCL_LIBRARY", "TK_LIBRARY"):
+        value = os.environ.get(var, "")
+        if "~" in value:
+            fixed = long_path(value)
+            if fixed != value:
+                os.environ[var] = fixed
+                mark("tcl path", f"{var}: {value} → {fixed}")
+
+
 def is_writable_dir(path):
     """폴더를 만들고 작은 파일을 써봐서 실제 쓰기 가능 여부를 판정."""
     try:

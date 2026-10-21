@@ -128,6 +128,7 @@ class PrinterAPILauncher:
 
         self.config = get_config()
 
+        diag.fix_tcl_paths()   # 짧은 이름이 겹치는 PC 에서 Tcl 이 init.tcl 을 못 찾지 않게 — Tk 를 만들기 바로 전에
         self.root = ctk.CTk()
         self.root.title(f"{APP_NAME}  v{VERSION}")
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")

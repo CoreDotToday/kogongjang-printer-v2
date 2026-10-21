@@ -64,6 +64,11 @@ class ContractTest(unittest.TestCase):
             with self.subTest(status=status):
                 self.assertEqual(central.central_job_status(status), seen)
 
+    def test_the_caps_this_program_reports_are_the_contract(self):
+        """판 · 기능 목록 — 약속 파일의 coredotprinter 가운데 since 가 있는 것(만든 것) 전부, 계획(planned)은 빼고."""
+        want = {name for name, info in CONTRACT["capabilities"]["coredotprinter"].items() if "since" in info}
+        self.assertEqual(set(central.CAPS), want)
+
     def test_heartbeat_fields_are_the_contract(self):
         body = re.search(r"payload = \{(.*?)\}\n", source("app/central.py"), re.S).group(1)
         self.assertEqual(sorted(set(re.findall(r'"([a-z_]+)":', body))), sorted(CONTRACT["heartbeat_fields"]))

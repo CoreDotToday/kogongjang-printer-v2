@@ -46,6 +46,10 @@ from . import VERSION, aliases
 logger = logging.getLogger(__name__)
 
 AGENT_VERSION = f"coredot-{VERSION}"
+#: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
+#: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
+CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost",
+        "failed-stage", "clock", "caps")
 HEARTBEAT_SECONDS = 3.0
 RETRY_SECONDS = 3.0
 POLL_TIMEOUT = 25.0            # 중앙의 긴 폴링 상한과 같다 — 응답 대기는 이보다 조금 길게
@@ -685,6 +689,7 @@ class CentralLink:
         # 중앙에 보냈다가 답을 못 받고 이 PC 에서 직접 뽑은 장의 열쇠 — 다시 붙으면 중앙에서 빼게 한다
         self.withdraw = self.journal.withdraw
         self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
+        self.central_caps = None        # 중앙이 알려 온 기능 (/session 의 caps) — 옛 중앙은 None
         self._session_at = 0.0
         self._tls = threading.local()   # 스레드마다 그 스레드의 세대
         self.device_id = self._ensure_device_id()
@@ -1137,7 +1142,9 @@ class CentralLink:
                    "outbox": _outbox_stats(),
                    "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id,
                    # 이 PC 의 시계 — 중앙이 자기 시계와 견줘 틀리면 대시보드에 알린다 (보낼 줄 나이 · 사이트 대장이 이 시계로 잰다)
-                   "now": time.time()}
+                   "now": time.time(),
+                   # 판 · 기능 목록 — 중앙이 모르는 지시를 보내지 않게 (판 번호는 개편 동안 그대로라 그것으로는 못 가린다)
+                   "caps": list(CAPS)}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
@@ -1165,6 +1172,8 @@ class CentralLink:
             info = self.client.get_json("/session", timeout=5) or {}
         except Exception:
             return
+        if isinstance(info.get("caps"), list):
+            self.central_caps = {str(c) for c in info["caps"]}
         via = str(info.get("print_via") or "")
         if not via or via == self.central_print_via:
             return
@@ -1183,7 +1192,17 @@ class CentralLink:
         if job_key:
             self.journal.note_withdraw(job_key)
 
+    def central_has(self, cap):
+        """중앙이 그 기능을 하는지 — 모르면(옛 중앙 · 아직 못 물음) True: 예전처럼 불러 보고 404 로 가린다."""
+        return self.central_caps is None or cap in self.central_caps
+
     def _send_withdrawals(self):
+        if self.withdraw and not self.central_has("withdraw"):
+            # 판 · 기능 목록으로 이미 안다 — 부르지 않고 옛 중앙과 같은 길로
+            self._warn_once("withdraw", "중앙이 옛 판이라 직접 뽑은 장을 중앙에서 빼지 못합니다 — 두 장 나갔는지 확인하세요")
+            for k in list(self.withdraw):
+                self.journal.drop_withdraw(k)
+            return
         while self.withdraw:
             key = self.withdraw[0]
             try:

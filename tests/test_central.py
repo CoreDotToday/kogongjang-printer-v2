@@ -235,6 +235,18 @@ class CentralLinkTest(unittest.TestCase):
         link.stop()
         self.assertEqual(link.state, "off")
 
+    def test_a_central_that_says_it_cannot_withdraw_is_not_asked(self):
+        """판 · 기능 목록 — 중앙이 /session 의 caps 로 '빼기' 를 안 한다고 알렸으면 부르지 않는다 (부르면 404 를 받아야 알던 것)."""
+        cfg, link = self.make(central_token="tok-1")
+        link.client = self.factory("http://127.0.0.1:8000")
+        link.central_caps = {"by-key"}
+        link.journal.note_withdraw("k-1")
+        link._send_withdrawals()                      # FakeCentral 은 모르는 길이면 AssertionError — 부르면 줄에 남는다
+        self.assertEqual(list(link.withdraw), [])
+        self.assertTrue(link.central_has("by-key") and not link.central_has("withdraw"))
+        link.central_caps = None                      # 옛 중앙 (caps 를 모름) — 예전처럼 불러 본다
+        self.assertTrue(link.central_has("withdraw"))
+
     def test_a_korean_pc_name_still_gets_commands(self):
         """PC 이름이 한글이어도 지시를 받는다 — 예전엔 주소에 한글이 그대로 들어가 보내기 전에 깨져(UnicodeEncodeError)
         신호만 가고 지시는 영영 못 받았다. 아무 기록도 없이."""

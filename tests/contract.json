@@ -342,6 +342,7 @@
     "acks",
     "after",
     "boot",
+    "caps",
     "device_id",
     "failed",
     "failed_stage",
@@ -358,7 +359,7 @@
     "version"
   ],
   "capabilities": {
-    "about": "판·기능 목록 — 신호(heartbeat)의 caps 와 중앙 /session 의 caps 로 서로 알린다 (B 단계에서 구현). 상대가 모르는 기능의 지시는 보내지 않고, 그 기능의 버튼은 화면에서 숨긴다. 상태 값은 새로 만들지 않는다 (옛 코어닷프린트는 모르는 상태를 'queued' 로 읽는다). since = 처음 들어간 판, planned = 개편에서 넣을 것.",
+    "about": "판·기능 목록 — 신호(heartbeat)의 caps 와 중앙 /session 의 caps 로 서로 알린다 (B2 에서 구현). 상대가 모르는 기능의 지시는 보내지 않고, 그 기능의 버튼은 화면에서 숨긴다. 상태 값은 새로 만들지 않는다 (옛 코어닷프린트는 모르는 상태를 'queued' 로 읽는다). since = 처음 들어간 판, planned = 개편에서 넣을 것. 개편 동안 판 번호를 올리지 않으므로 since 가 '개편 …' 인 것은 판 번호로 짐작할 수 없다 — caps 를 실어야 안다.",
     "coredotprinter": {
       "ack": {
         "since": "2.10.5",
@@ -417,8 +418,16 @@
         "meaning": "윈도우 작업 ID 를 보고에 싣는다"
       },
       "caps": {
-        "planned": "B",
-        "meaning": "이 목록 자체 — caps 를 싣는 판"
+        "since": "개편 B2",
+        "meaning": "이 목록 자체 — 신호에 caps 를 싣는다 (없으면 중앙이 판 번호로 짐작)"
+      },
+      "failed-stage": {
+        "since": "개편 작은 판",
+        "meaning": "신호의 failed_stage — 결과를 끝내 못 보내도 실패 단계를 알린다"
+      },
+      "clock": {
+        "since": "개편 작은 판",
+        "meaning": "신호의 now — 이 PC 의 시계 (중앙이 시계 차이를 알린다)"
       }
     },
     "central": {
@@ -439,7 +448,7 @@
         "meaning": "사이트 [다시 인쇄]의 replaces — 두 곳 재출력 막기"
       },
       "timeline": {
-        "since": "2.2.6",
+        "since": "개편 A5",
         "meaning": "GET /timeline — 단계 시각 (지연 측정)"
       },
       "lanes": {
@@ -451,7 +460,7 @@
         "meaning": "PC 의 '그만 씀' 을 받아 돌려주기"
       },
       "caps": {
-        "planned": "B",
+        "since": "개편 B2",
         "meaning": "/session 에 caps"
       }
     }

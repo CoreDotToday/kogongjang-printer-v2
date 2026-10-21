@@ -377,7 +377,8 @@ class CentralHost:
                 if not done:
                     time.sleep(0.3)
             if not done:
-                logger.warning("[이 PC 를 중앙으로] 중앙을 끝내지 못했습니다 — 포트 %d 를 쥔 프로그램을 작업 관리자에서 끝내세요", self.port)
+                logger.warning("[이 PC 를 중앙으로] 중앙을 끝내지 못했습니다 — 포트 %d 를 쥔 프로그램을 작업 관리자에서 "
+                               "끝내세요", self.port)
         if self._thread:
             self._thread.join(2.0)
         self.proc = None

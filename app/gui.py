@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, devmode, diag, infopage, kiosk, touch
+from . import aliases, autostart, central, central_host, devmode, diag, fake_printers, infopage, kiosk, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, set_selected_printer
@@ -48,6 +48,7 @@ DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안
 WINDOW_WIDTH = 680
 WINDOW_HEIGHT = 840           # 처음 열 때의 창 높이
 WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼과 하단 정보 줄이 보인다 (로그 창만 줄어든다)
+KEY_FAKE = "fake_printers"      # 가짜 프린터 (부하 시험) — 켜 두면 다시 켜도 가짜로
 MAX_PRINTER_ROWS = aliases.MAX_ROWS   # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
@@ -172,6 +173,8 @@ class PrinterAPILauncher:
         # 이 PC 를 중앙으로 — 중앙(central.exe)을 이 PC 에서 함께 켠다 (central_host)
         self.central_here_var = tk.BooleanVar(value=False)
         self.central_host = None
+        # 가짜 프린터 (부하 시험) — 켜면 아무것도 인쇄하지 않는다 (fake_printers)
+        self.fake_printers_var = tk.BooleanVar(value=False)
 
         # 키오스크 관련 변수
         self.kiosk_url_var = tk.StringVar()
@@ -715,6 +718,46 @@ class PrinterAPILauncher:
                  "[속성]에서 용지를 정해 두면 중앙에서 그 종류로 저절로 지정됩니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
         ).pack(side='left', padx=(12, 0))
+
+        # 가짜 프린터 (부하 시험) — 행사 중에는 끈다. 켜면 중앙 대시보드에도 빨간 띠가 뜬다
+        row_fake = ctk.CTkFrame(frame, fg_color="transparent")
+        row_fake.pack(fill='x', padx=10, pady=(0, 8))
+        self.fake_printers_check = ctk.CTkCheckBox(
+            row_fake, text="가짜 프린터 (부하 시험)", variable=self.fake_printers_var,
+            command=self._on_fake_printers_changed, font=font)
+        self.fake_printers_check.pack(side='left')
+        ctk.CTkLabel(
+            row_fake,
+            text="켜면 이 PC 는 아무것도 인쇄하지 않고, 한 장에 20~25초 걸리는 것처럼 흉내 냅니다 (가끔 '용지 없음'). "
+                 "행사 중에는 끄세요 — 카드가 '완료' 인데 나오지 않습니다.",
+            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
+        ).pack(side='left', padx=(12, 0))
+
+    def _apply_fake_printers(self, announce=True):
+        """가짜 프린터를 켜고 끈다 — 인쇄 큐 · 프린터 보고가 그 자리에서 바뀐다. 창 제목에도 표시한다."""
+        on = self.fake_printers_var.get()
+        if on:
+            fake_printers.enable(self.config.get("fake_print_seconds", "20-25"),
+                                 self.config.get("fake_fault_rate", 0.05))
+        else:
+            fake_printers.disable()
+        self.root.title(f"{APP_NAME}  v{VERSION}" + ("   ⚠ 가짜 프린터 — 인쇄하지 않음" if on else ""))
+        if hasattr(self, "fake_printers_check"):
+            self.fake_printers_check.configure(text_color="#f44336" if on else ("gray10", "gray90"))
+        if on and announce:
+            logging.getLogger("app.fake_printers").warning(
+                "가짜 프린터를 켰습니다 — 이 PC 는 아무것도 인쇄하지 않습니다 (부하 시험). 행사 중에는 끄세요")
+
+    def _on_fake_printers_changed(self):
+        on = self.fake_printers_var.get()
+        if on and not messagebox.askyesno(
+                "가짜 프린터", "가짜 프린터를 켜면 이 PC 는 아무것도 인쇄하지 않습니다 (부하 시험용).\n"
+                              "행사 중이면 손님 카드가 '완료' 인데 나오지 않습니다.\n\n켤까요?", icon="warning"):
+            self.fake_printers_var.set(False)
+            return
+        self.config.set(KEY_FAKE, on)
+        self._apply_fake_printers()
+        self._append_log("가짜 프린터를 켰습니다 — 이 PC 는 인쇄하지 않습니다\n" if on else "가짜 프린터를 껐습니다 — 진짜로 인쇄합니다\n")
 
     def _open_central_dashboard(self):
         webbrowser.open(self.central_host.dashboard_url if self.central_host else
@@ -1350,6 +1393,8 @@ class PrinterAPILauncher:
         # 중앙제어 설정 복원 (연결 자체는 CentralLink 가 만들어진 뒤 __init__ 에서)
         self.central_enabled_var.set(bool(self.config.get(central.KEY_ENABLED, False)))
         self.central_here_var.set(bool(self.config.get(central.KEY_HERE, False)))
+        self.fake_printers_var.set(bool(self.config.get(KEY_FAKE, False)))
+        self._apply_fake_printers(announce=False)
         self.central_url_var.set(central.normalize_url(self.config.get(central.KEY_URL, "")))
 
         # 키오스크 설정 로드

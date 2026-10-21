@@ -262,6 +262,12 @@ def find_centrals(timeout, stop=None, port=None, want_id="", settle=2.5):
         sock.close()
 
 
+def _fake_on():
+    from . import fake_printers
+
+    return fake_printers.active() is not None
+
+
 def clean_row_settings(value):
     """중앙이 보낸 줄 설정을 아는 칸 · 아는 모양만 남겨 저장할 꼴로. 모양이 틀리면 None."""
     if not isinstance(value, dict):
@@ -472,8 +478,21 @@ class LocalPrinters:
 
     # -- 보고 --------------------------------------------------------------
     def report(self):
-        from . import aliases, devmode, printing, usbport
+        from . import aliases, devmode, fake_printers, printing, usbport
 
+        spool = fake_printers.active()
+        if spool is not None:
+            # 가짜 프린터(부하 시험) — 상태 · 대기열은 가짜 대기열에서. 프린터가 없는 PC 에서도 되게 '가짜 프린터 1 · 2' 를 더한다
+            names = [e["name"] for e in printing.get_available_printers()]
+            names += [n for n in fake_printers.NAMES if n not in names]
+            out = [{"name": n, "status": spool.status(n), "jobs": spool.jobs(n),
+                    "paper": dict(fake_printers.PAPER) if n in fake_printers.NAMES else self._current_paper(n, devmode),
+                    "papers": self.papers(n)} for n in names]
+            out = mark_configured(out, aliases.load_rows(self.config_get))
+            for e in out:
+                if e["name"] in fake_printers.NAMES:
+                    e["configured"], e["alias"] = True, e["name"]
+            return out
         presence = usbport.usb_port_presence()
         out = []
         for entry in printing.get_available_printers():
@@ -545,6 +564,10 @@ class LocalPrinters:
 
     def papers(self, name):
         """드라이버가 아는 용지들 `[{name, id, width_mm, height_mm}]` (60초 캐시). 못 읽으면 빈 목록."""
+        from . import fake_printers
+
+        if fake_printers.active() is not None and name in fake_printers.NAMES:
+            return [dict(p) for p in fake_printers.PAPERS]
         hit = self._papers_cache.get(name)
         if hit and time.monotonic() - hit[0] < 60:
             return hit[1]
@@ -582,8 +605,12 @@ class LocalPrinters:
         같은 프린터로 줄을 여러 개 둔 경우(용지만 다르게) 중앙이 고른 용지와 같은 용지를 가진 줄의 속성을
         쓴다 — 맨 위 줄만 보면 둘째 줄의 속성(품질·여백 등)은 중앙 지시 인쇄에서 영영 안 쓰였다.
         """
-        from . import aliases, devmode
+        from . import aliases, devmode, fake_printers
 
+        if fake_printers.active() is not None and printer in fake_printers.NAMES:
+            if paper and paper not in {p["name"] for p in fake_printers.PAPERS}:
+                raise ValueError(f"가짜 프린터에 {paper!r} 용지가 없습니다")
+            return None   # 가짜 프린터 — 드라이버가 없다
         rows = [r for r in aliases.load_rows(self.config_get) if r["printer"] == printer]
         row = next((r for r in rows if paper and r.get("devmode") and (r.get("paper") or {}).get("name") == paper),
                    rows[0] if rows else None)
@@ -602,6 +629,11 @@ class LocalPrinters:
 
     def cancel_document(self, printer, title):
         """그 프린터의 윈도우 대기열에서 문서 이름이 title 인 작업을 지운다. 지운 수."""
+        from . import fake_printers
+
+        spool = fake_printers.active()
+        if spool is not None:
+            return spool.cancel(printer, title)
         import win32print
 
         n = 0
@@ -1215,7 +1247,9 @@ class CentralLink:
                    "boot": self.boot,
                    "journal_lost": bool(getattr(self.journal, "lost", False)),
                    "outbox": _outbox_stats(),
-                   "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id,
+                   # 가짜 프린터(부하 시험)면 simulate — 중앙 대시보드에 빨간 띠 (이 PC 로 간 카드는 '완료' 인데 안 나온다)
+                   "mode": "simulate" if _fake_on() else "real",
+                   "logs": logs, "role": self.role, "device_id": self.device_id,
                    # 이 PC 의 시계 — 중앙이 자기 시계와 견줘 틀리면 대시보드에 알린다 (보낼 줄 나이 · 사이트 대장이 이 시계로 잰다)
                    "now": time.time(),
                    # 판 · 기능 목록 — 중앙이 모르는 지시를 보내지 않게 (판 번호는 개편 동안 그대로라 그것으로는 못 가린다)

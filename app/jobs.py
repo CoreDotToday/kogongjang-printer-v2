@@ -147,7 +147,10 @@ class PrintJobQueue:
                 extra["devmode_blob"] = devmode_blob
             if offset:
                 extra["offset"] = offset
-            self._print_func(path, printer, filename or None, **extra)
+            from . import fake_printers
+
+            spool = fake_printers.active()   # 가짜 프린터(부하 시험)면 윈도우 대신 가짜 대기열로
+            (spool.print_file if spool else self._print_func)(path, printer, filename or None, **extra)
             self._set_status(job_id, DONE)
         except Exception as e:
             logger.warning("인쇄 실패 (job %s, printer %s): %s", job_id, printer, e)

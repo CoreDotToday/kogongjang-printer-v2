@@ -1140,7 +1140,9 @@ class CentralLink:
                    "after": after, "failed": failed, "spooling": spooling, "acks": True, "boot": self.boot,
                    "journal_lost": bool(getattr(self.journal, "lost", False)),
                    "outbox": _outbox_stats(),
-                   "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id}
+                   "mode": "real", "logs": logs, "role": self.role, "device_id": self.device_id,
+                   # 이 PC 의 시계 — 중앙이 자기 시계와 견줘 틀리면 대시보드에 알린다 (보낼 줄 나이 · 사이트 대장이 이 시계로 잰다)
+                   "now": time.time()}
         try:
             self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)

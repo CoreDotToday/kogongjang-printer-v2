@@ -162,7 +162,13 @@ api.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Print-Reason"],   # 사이트가 '같은 열쇠를 아직 처리 중'(409)을 가려 읽게 — 다른 출처라 열어 줘야 보인다
+    # 배포된 HTTPS 키오스크 사이트가 이 PC(localhost)를 부를 때 크롬이 먼저 묻는 사전 요청에 '사설망 허용' 으로 답한다
+    # (예전 중계기 kiosk.exe 가 하던 일, B6). 예전엔 이 요청을 400 'Disallowed CORS private-network' 로 막았다.
+    # 사전 요청에만 붙는다 — 부하 시험 도구는 /health 응답의 이 헤더로 중계기를 가린다.
+    # 크롬 142 부터는 이 헤더 대신 '로컬 네트워크 기기 연결' 허용 창을 띄운다 (한 번 허용하면 그 크롬 프로필에 남는다)
+    allow_private_network=True,
 )
+
 
 
 def _describe_aliases():
@@ -392,6 +398,14 @@ def _get_outbox():
                     _probe_write(folder)
                     _gather_outbox(folder, folders)
                     _outbox = outbox.Outbox(folder, _send_held)
+                    if i == len(folders) - 1 and len(folders) > 1:
+                        # 임시 폴더 — 윈도우 정리 · 디스크 정리로 지워질 수 있다. 중앙에 못 보낸 손님 카드가 사라진다 (B6)
+                        logger.warning("중앙으로 보낼 줄을 임시 폴더(%s)에 둡니다 — 이 프로그램 폴더와 LOCALAPPDATA 에 쓸 수 "
+                                       "없습니다. 윈도우 정리로 지워질 수 있으니 프로그램을 쓸 수 있는 폴더(OneDrive 밖)로 옮기세요",
+                                       folder)
+                    elif "onedrive" in folder.lower():
+                        logger.warning("중앙으로 보낼 줄이 OneDrive 안(%s)에 있습니다 — 동기화가 파일을 잠그면 보낼 줄 쓰기가 "
+                                       "실패할 수 있습니다. 프로그램을 OneDrive 밖(예: C:\\행사)에 두세요", folder)
                     break
                 except OSError as exc:
                     if i == len(folders) - 1:

@@ -8,8 +8,23 @@ import tempfile
 import threading
 
 from . import DEFAULT_PORT, PORT_MIN, PORT_MAX
+from . import secret
 
 logger = logging.getLogger(__name__)
+
+# 감추는 값 — 윈도우 DPAPI(이 PC 범위, app/secret.py). 다른 PC 로 옮긴 config.json 에서는 빈칸으로 읽힌다
+SECRET_KEYS = ("central_token", "central_join_key")
+SECRET_MAPS = {"central_tokens": "token"}   # 중앙마다 {id: {token, host, url}} — 그 안의 token
+
+
+def _conceal(key, value, fn):
+    if key in SECRET_KEYS:
+        return fn(value)
+    if key in SECRET_MAPS and isinstance(value, dict):
+        field = SECRET_MAPS[key]
+        return {k: ({**v, field: fn(v.get(field))} if isinstance(v, dict) and field in v else v)
+                for k, v in value.items()}
+    return value
 
 
 def default_config_path():
@@ -22,6 +37,22 @@ class Config:
         self.path = path or default_config_path()
         self._lock = threading.Lock()
         self._data = self._load()
+        self._conceal_plain()
+
+    def _conceal_plain(self):
+        """옛 평문 비밀을 감춰 다시 저장한다 (한 번)."""
+        if not secret.available():
+            return
+        with self._lock:
+            changed = False
+            for key in (*SECRET_KEYS, *SECRET_MAPS):
+                if key in self._data:
+                    hidden = _conceal(key, self._data[key], secret.protect)
+                    if hidden != self._data[key]:
+                        self._data[key] = hidden
+                        changed = True
+            if changed:
+                self._save_locked()
 
     def _load(self):
         try:
@@ -45,12 +76,14 @@ class Config:
 
     def get(self, key, default=None):
         with self._lock:
-            return self._data.get(key, default)
+            if key not in self._data:
+                return default
+            return _conceal(key, self._data[key], secret.unprotect)
 
     def set(self, key, value):
-        """값을 설정하고 즉시 디스크에 저장한다."""
+        """값을 설정하고 즉시 디스크에 저장한다. 비밀(SECRET_KEYS · SECRET_MAPS)은 감춰서."""
         with self._lock:
-            self._data[key] = value
+            self._data[key] = _conceal(key, value, secret.protect)
             self._save_locked()
 
     def _save_locked(self):

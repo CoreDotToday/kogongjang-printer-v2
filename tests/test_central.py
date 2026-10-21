@@ -96,6 +96,8 @@ class FakeCentral(CentralClient):
     def get_json(self, path, timeout=None):
         if not self.reachable:
             raise OSError("unreachable")
+        if path.startswith("/central/info"):
+            raise http_error(404, "Not Found")   # 연결 키 · 서명을 모르는 옛 중앙 — 연결 번호로 붙는다
         if path.startswith("/agents/pair/status?"):
             if self.approved and f"code={self.approved}" in path:
                 self.approved = None

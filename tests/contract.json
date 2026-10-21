@@ -474,6 +474,10 @@
       "handover": {
         "since": "개편 B4",
         "meaning": "GET /admin/handover — 바꾸기 전 점검 (남은 장 · 키오스크 PC 보낼 줄). 끄기는 남은 것이 있으면 force 가 있어야"
+      },
+      "central-proof": {
+        "since": "개편 B6",
+        "meaning": "GET /central/info?nonce=&host= 에 proof(연결 키로 서명) · token_proof(그 PC 토큰으로 서명) — PC 는 맞는지 본 뒤에만 키 · 토큰을 보낸다 (가짜 중앙 막기)"
       }
     }
   }

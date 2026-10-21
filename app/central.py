@@ -26,6 +26,8 @@ win32 를 늦게 import 하므로, 나머지(연결·페어링·명령 처리·�
 """
 import collections
 import datetime
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -85,6 +87,7 @@ STATUS_TEXT = {
     "pairing": "연결 번호 대기",
     "connected": "연결됨",
     "disconnected": "연결 끊김",
+    "fake": "중앙 확인 실패 — 가짜일 수 있어 다시 찾는 중",
 }
 
 # config.json 키
@@ -95,6 +98,7 @@ KEY_HOST = "central_host"
 KEY_ROLE = "central_role"
 KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (예: K7Q2-M9XA) — 넣으면 번호 없이 붙는다
 KEY_DEVICE = "device_id"           # 이 PC 의 기기 ID — 같은 이름의 PC 가 둘이어도 중앙이 가린다
+KEY_DEVICE_MACHINE = "device_machine"   # 그 기기 ID 를 만든 PC 의 지문 — 설정째 다른 PC 로 옮기면 다르다 (B6)
 KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, url}} — 행사장을 오가도 다시 붙이지 않게
 # 중앙이 프린터 줄마다 적어 준 설정 {프린터 이름: {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}}.
 # 중앙을 다른 PC 로 바꾸면 새 중앙이 신호의 printers[].row_settings 로 이것을 받아 같은 설정으로 시작한다 (B4)
@@ -150,6 +154,30 @@ class StillSpooling(str):
 
 
 # ── 순수 로직 ──────────────────────────────────
+
+def machine_fingerprint():
+    """이 PC 의 지문 — 윈도우 MachineGuid + PC 이름. 모르면 빈칸 (윈도우가 아님 · 읽지 못함 — 그때는 비교하지 않는다).
+
+    config.json 이나 프로그램 폴더째 다른 PC 로 옮기면 기기 ID 가 따라가, 중앙이 두 PC 를 한 기기로 보고 이름 · 프린터
+    지정을 넘겨줬다. 디스크 복제(sysprep 없이)는 MachineGuid 가 같지만 보통 PC 이름을 바꾸므로 이름도 섞는다."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                            winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)) as k:
+            guid = str(winreg.QueryValueEx(k, "MachineGuid")[0] or "")
+    except Exception:
+        return ""
+    if not guid:
+        return ""
+    return hashlib.sha256(f"{guid}|{socket.gethostname()}".lower().encode("utf-8")).hexdigest()[:16]
+
+
+def central_proof(secret, nonce, extra=""):
+    """중앙의 서명 — HMAC-SHA256(secret, nonce[|extra]) (중앙 agents.proofs 와 같은 규칙)."""
+    msg = f"{nonce}|{extra}" if extra else nonce
+    return hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
 
 def host_name_of(raw):
     """PC 이름을 중앙이 쓰는 모양으로 — 영문·숫자·-·_ 만, 32자 (중앙의 host_name_of 와 같은 규칙)."""
@@ -742,7 +770,10 @@ class CentralLink:
         self.printers = printers
         self.on_event = on_event or (lambda kind, value: None)
         self.client_factory = client_factory
-        self.host = host_name_of(config.get(KEY_HOST, "") or "") if config.get(KEY_HOST, "") else default_host()
+        # 이 PC 의 이름 — 설정에 적어 둔 것(KEY_HOST), 없으면 윈도우 이름. 중앙이 '-2' 를 붙여 준 이름은 그 중앙에서만 쓴다
+        self.base_host = host_name_of(config.get(KEY_HOST, "") or "") if config.get(KEY_HOST, "") else default_host()
+        self.host = self.base_host
+        self._bad_urls = set()          # 서명이 맞지 않은 중앙 주소 — 다시 찾을 때 고르지 않는다 (가짜 중앙)
         self.client = None
         self.state = "off"
         self.code = ""
@@ -821,9 +852,23 @@ class CentralLink:
 
     def _ensure_device_id(self):
         device = str(self.config.get(KEY_DEVICE, "") or "")
+        mine = machine_fingerprint()
+        made_on = str(self.config.get(KEY_DEVICE_MACHINE, "") or "")
+        if mine and made_on and made_on != mine:
+            # 다른 PC 에서 만든 기기 ID · 토큰 — 설정(또는 폴더)째 옮겨 왔거나 PC 이름을 바꿨다. 새 기기로 다시 붙는다
+            self._say("다른 PC(또는 이름을 바꾸기 전)의 설정입니다 — 기기 ID · 중앙 토큰을 새로 합니다. 연결 키가 있으면 저절로, "
+                      "없으면 연결 번호로 다시 붙습니다", logging.WARNING)
+            device = ""
+            self.config.set(KEY_TOKEN, "")
+            self.config.set(KEY_CENTRALS, {})
+            if self.config.get(KEY_HOST, ""):
+                self.config.set(KEY_HOST, "")
+                self.base_host = self.host = default_host()
         if len(device) < 8:
             device = uuid.uuid4().hex[:16]
             self.config.set(KEY_DEVICE, device)
+        if mine and made_on != mine:
+            self.config.set(KEY_DEVICE_MACHINE, mine)
         return device
 
     # -- 중앙마다 기억하는 토큰 ------------------------------------------------
@@ -832,18 +877,34 @@ class CentralLink:
         return dict(value) if isinstance(value, dict) else {}
 
     def _token_for(self, central_id):
-        """이 중앙에 붙었던 토큰. 모르는 중앙(또는 ID 없는 옛 중앙)이면 마지막 토큰 — 틀리면 401 을 받고 다시 붙는다."""
+        """이 중앙에 붙었던 토큰. ID 없는 옛 중앙이면 마지막 토큰. **모르는 중앙에는 빈칸** — 예전엔 마지막 토큰(다른 중앙의
+        것)을 보냈다. 그 중앙이 가짜면 그 토큰으로 진짜 중앙에 이 PC 인 척 붙을 수 있었다 (B6)."""
+        if not central_id:
+            return self.config.get(KEY_TOKEN, "") or ""
+        known = self._centrals().get(central_id)
+        return known["token"] if isinstance(known, dict) and known.get("token") else ""
+
+    def _host_for(self, central_id):
+        """그 중앙에서 쓰는 이 PC 의 이름 — 그 중앙이 '-2' 를 붙여 줬으면 그것, 아니면 이 PC 의 이름."""
         known = self._centrals().get(central_id) if central_id else None
-        if isinstance(known, dict) and known.get("token"):
-            return known["token"]
-        return self.config.get(KEY_TOKEN, "") or ""
+        host = host_name_of(known.get("host") or "") if isinstance(known, dict) and known.get("host") else ""
+        return host or self.base_host
 
     def _remember(self, token, host=None):
         self.config.set(KEY_TOKEN, token)
         if self.central_id:
             centrals = self._centrals()
-            centrals[self.central_id] = {"token": token, "host": host or self.host,
+            before = centrals.get(self.central_id) if isinstance(centrals.get(self.central_id), dict) else {}
+            centrals[self.central_id] = {**before, "token": token, "host": host or self.host,
                                          "url": self.client.target if self.client else ""}
+            self.config.set(KEY_CENTRALS, centrals)
+
+    def _pin_proof(self, central_id):
+        """그 중앙이 서명을 할 줄 안다고 적어 둔다 — 다음부터 서명 없이 답하는 그 ID 의 중앙은 가짜로 본다."""
+        centrals = self._centrals()
+        known = centrals.get(central_id) if isinstance(centrals.get(central_id), dict) else {}
+        if not known.get("proof"):
+            centrals[central_id] = {**known, "proof": True}
             self.config.set(KEY_CENTRALS, centrals)
 
     def _drop_token(self):
@@ -856,12 +917,12 @@ class CentralLink:
             self.client.token = ""
 
     def _adopt_host(self, host):
-        """중앙이 정해 준 이름 — 같은 이름의 다른 PC 가 있으면 -2 · -3."""
+        """중앙이 정해 준 이름 — 같은 이름의 다른 PC 가 있으면 -2 · -3. **그 중앙에서만** 쓴다 (_remember 가 중앙마다 적는다).
+        예전엔 전역 이름(KEY_HOST)으로 저장해, 다른 중앙으로 옮겨도 '-2' 로 붙었다."""
         host = host_name_of(host or "")
         if host and host != self.host:
             self._say(f"같은 이름의 PC 가 있어 중앙이 이 PC 를 '{host}' 로 부릅니다 (원래 {self.host})")
             self.host = host
-            self.config.set(KEY_HOST, host)
             self.on_event("host", host)
 
     @property
@@ -947,14 +1008,35 @@ class CentralLink:
                 if not url:
                     continue
                 client = self.client_factory(url, token="")
-                central_id, reachable = self._central_id_of(client)
+                central_id, reachable, verdict = self._probe_central(client)
                 with self._lock:
                     if not self._current(gen):
                         break   # 그 사이 주소 · 키가 바뀌어 새 세대가 돈다 — 옛 연결로 덮지 않는다
                     self.client, self.central_id = client, central_id
+                if verdict == "fake":
+                    # 이 ID 의 중앙이라면서 키 · 토큰으로 서명하지 못한다 — 키 · 토큰을 보내지 않고 다른 곳을 찾는다
+                    self._set_state("fake")
+                    self._warn_once(f"fake-{url}", f"{url} 의 중앙이 이 PC 의 연결 키 · 토큰으로 서명하지 못했습니다 — 가짜 중앙일 수 "
+                                                   "있어 키 · 토큰을 보내지 않고 같은 네트워크에서 다시 찾습니다")
+                    self._bad_urls.add(url)
+                    self._rediscover = True
+                    self._stop.wait(RETRY_SECONDS)
+                    continue
+                if verdict == "key-mismatch":
+                    # 키의 서명이 맞지 않는다 — 대부분 키를 잘못 넣었거나 옛 키다. 키를 보내지 않고 새 키를 기다린다
+                    # (예전엔 틀린 키를 중앙에 보내 403 을 받았다 — 그 주소가 가짜면 맞는 키도 그렇게 넘어갔다)
+                    self._set_state("key")
+                    self._say(f"연결 키가 {url} 의 중앙과 맞지 않습니다 — 중앙 PC 대시보드 설정 탭의 키를 넣고 [저장] 하세요 "
+                              "(맞게 넣었는데도 그러면 같은 ID 로 방송하는 다른 기기일 수 있습니다 — 키를 보내지 않았습니다)",
+                              logging.WARNING)
+                    while self._current(gen):
+                        self._stop.wait(1.0)
+                    continue
+                self.host = self._host_for(central_id)
                 key = self.join_key
-                if not reachable and key:
-                    # 주소에 닿지 않는다 — 저장된 주소면 행사장을 옮겼을 수 있다. 오래 안 되면 방송으로 키의 중앙을 찾는다
+                if not reachable:
+                    # 주소에 닿지 않는다 — 저장된 주소면 행사장을 옮겼을 수 있다. 오래 안 되면 방송으로 그 중앙을 찾는다
+                    # (키가 없어도 — 예전엔 연결 번호로 붙은 PC 는 저장된 주소만 붙들고 다시 찾지 않았다)
                     if not self._unreachable_since:
                         self._unreachable_since = time.monotonic()
                     self._set_state("unreachable")
@@ -976,7 +1058,7 @@ class CentralLink:
                     self._rediscover = True
                     self._stop.wait(RETRY_SECONDS)
                     continue
-                self.client.token = self._token_for(self.central_id)
+                self.client.token = self._token_for(self.central_id) if verdict != "token-unproven" else ""
                 if not self.client.token:
                     ok = self._join(gen) if key and self.central_id else self._pair(gen)
                     if not ok:
@@ -988,16 +1070,57 @@ class CentralLink:
                 self._set_state("off")
             self._say("꺼짐")
 
-    def _central_id_of(self, client):
-        """(그 주소의 중앙 ID, 닿았는지). ID 는 연결 키의 앞 4자리 — 옛 중앙은 빈칸(404 지만 닿기는 했다)."""
+    def _probe_central(self, client):
+        """(그 주소의 중앙 ID, 닿았는지, 판정) — 키 · 토큰을 보내기 전에 그 중앙이 진짜인지 본다 (B6, 중앙 /central/info 의 서명).
+
+        판정 — ok: 서명 확인(또는 보낼 비밀이 없음) / old: 서명을 모르는 옛 중앙(처음 보는 ID) /
+        fake: 서명할 줄 알던 ID 가 서명 없이 답함 — 가짜가 확실하다 /
+        key-mismatch: 키의 서명이 맞지 않음 — 키를 잘못 넣었거나(대부분) 같은 ID 로 방송하는 다른 기기. 키를 보내지 않는다 /
+        token-unproven: 토큰 서명이 맞지 않음 (해제됐거나 다른 기기) — 토큰을 보내지 않고 키로, 없으면 연결 번호로 붙는다.
+        서명이 틀린 것만으로는 '키가 틀림' 과 '가짜' 를 가를 수 없다 — 그래서 어느 쪽이든 비밀은 보내지 않는다."""
+        nonce = secrets.token_hex(16)
         try:
-            info = client.get_json("/central/info", timeout=5) or {}
+            info = client.get_json(f"/central/info?nonce={nonce}&host={self._host_q}", timeout=5) or {}
         except urllib.error.HTTPError as e:
-            # 404 만 '옛 판 중앙' — 5xx(막 켜지는 중 등)를 옛 판으로 보면 키가 있어도 연결 번호로 빠졌다
-            return "", e.code == 404
+            return "", e.code == 404, "old"   # 404 = 옛 판 중앙 (ID 없음)
         except Exception:
-            return "", False
-        return (str(info.get("id") or "") if isinstance(info, dict) else ""), True
+            return "", False, "old"
+        if not isinstance(info, dict):
+            return "", True, "old"
+        central_id = str(info.get("id") or "")
+        if central_id and self._host_for(central_id) != self.host and self._token_for(central_id):
+            # 그 중앙에서는 다른 이름('-2')으로 붙어 있다 — 그 이름으로 다시 묻는다
+            host = self._host_for(central_id)
+            try:
+                again = client.get_json(f"/central/info?nonce={nonce}&host={urllib.parse.quote(host, safe='')}", timeout=5)
+                info = again if isinstance(again, dict) else info
+            except Exception:
+                pass
+        key = self.join_key
+        token = self._token_for(central_id)
+        known = self._centrals().get(central_id) if central_id else None
+        pinned = isinstance(known, dict) and bool(known.get("proof"))
+        if "proof" not in info:
+            return central_id, True, ("fake" if pinned else "old")
+        key_ok = None
+        if key and central_id and key[:4] == central_id:
+            key_ok = hmac.compare_digest(str(info.get("proof") or ""), central_proof(key, nonce))
+        if token:
+            secret = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            expected = central_proof(secret, nonce, self._host_for(central_id))
+            if hmac.compare_digest(str(info.get("token_proof") or ""), expected):
+                self._pin_proof(central_id)
+                if key_ok is False:
+                    self._warn_once(f"key-old-{central_id}", "이 PC 의 연결 키가 중앙의 지금 키와 다릅니다 (중앙에서 키를 바꿨나 봅니다) — "
+                                                             "토큰으로 붙어 있어 그대로 되지만, 새 키를 넣어 두세요")
+                return central_id, True, "ok"
+            if key_ok is None:
+                return central_id, True, "token-unproven"
+        if key_ok is False:
+            return central_id, True, "key-mismatch"
+        if key_ok:
+            self._pin_proof(central_id)
+        return central_id, True, "token-unproven" if token else "ok"
 
     def _find_url(self, gen=None):
         """저장된 주소, 없으면(또는 그 주소에 오래 닿지 않으면) 방송을 듣는다. stop 이 서면 빈 문자열.
@@ -1020,6 +1143,7 @@ class CentralLink:
                       + f" 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초씩 계속)")
         started = time.monotonic()
         heard = find_centrals(DISCOVERY_WAIT_SECONDS, self._stop, want_id=key[:4] if key else "")
+        heard = [h for h in heard if h.get("url") not in self._bad_urls]   # 서명이 틀렸던 주소(가짜 중앙)는 고르지 않는다
         pick = pick_central(heard, key[:4] if key else "", set(self._centrals()))
         if not pick and len(heard) > 1 and self._current(gen):
             names = ", ".join(f"{h.get('name') or '?'}({h['url']})" for h in heard)

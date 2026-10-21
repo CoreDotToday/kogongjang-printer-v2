@@ -996,6 +996,13 @@ class PrinterAPILauncher:
         # 키오스크 설정 프레임
         kiosk_frame = create_labeled_frame(parent, "키오스크 설정")
         kiosk_frame.pack(fill='x', padx=10, pady=5)
+        # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 허용 창을 띄운다 — 키오스크 프로필에서 처음 한 번
+        ctk.CTkLabel(
+            kiosk_frame,
+            text="처음 키오스크를 열면 크롬이 '로컬 네트워크의 기기 찾기 · 연결' 을 허용할지 물을 수 있습니다 — [허용] 을 누르세요. "
+                 "한 번 누르면 이 PC 의 키오스크 크롬에 남습니다 (안 누르면 사이트가 이 프로그램으로 인쇄를 보내지 못합니다).",
+            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=600, justify='left'
+        ).pack(fill='x', padx=10, pady=(6, 0), anchor='w')
 
         kiosk_url_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
         kiosk_url_frame.pack(fill='x', padx=10, pady=8)

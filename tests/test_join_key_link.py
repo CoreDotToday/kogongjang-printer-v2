@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """중앙제어 연결 키 (2.10.5) — 키를 넣으면 번호 없이 붙고, 키의 중앙만 고르고, 겹치는 이름은 중앙이 정해 준다."""
+import hashlib
 import json
 import time
 import unittest
 import urllib.error
+import urllib.parse
 
 from app import central
 from app.central import (CentralLink, KEY_CENTRALS, KEY_HOST, KEY_JOIN, KEY_TOKEN, normalize_join_key,
@@ -19,13 +21,25 @@ class KeyCentral(FakeCentral):
     central_id = "K7Q2"
     assign = "KIOSK1-2"
 
+    secret = KEY          # 서명에 쓰는 연결 키 — 가짜 중앙 시험은 다른 값으로
+    signs = True          # False 면 서명을 모르는 옛 중앙처럼 (proof 없음)
+
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.joins = []
+        self.host_tokens = {}
 
     def get_json(self, path, timeout=None):
-        if path == "/central/info":
-            return {"id": self.central_id, "name": "CENTRAL"}
+        if path.startswith("/central/info"):
+            info = {"id": self.central_id, "name": "CENTRAL"}
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
+            if self.signs and query.get("nonce"):
+                info["proof"] = central.central_proof(self.secret, query["nonce"])
+                token = self.host_tokens.get(query.get("host", ""))
+                if token:
+                    secret = hashlib.sha256(token.encode()).hexdigest()
+                    info["token_proof"] = central.central_proof(secret, query["nonce"], query["host"])
+            return info
         if path == "/session":
             return {"print_via": "agents"}
         return super().get_json(path, timeout)
@@ -36,6 +50,7 @@ class KeyCentral(FakeCentral):
             if normalize_join_key(payload["key"]) != KEY:
                 raise http_error(403, "연결 키가 맞지 않습니다")
             self.valid_tokens.add("tok-key")
+            self.host_tokens[self.assign] = "tok-key"
             return {"token": "tok-key", "host": self.assign}
         return super().post_json(path, payload, timeout)
 
@@ -87,8 +102,10 @@ class JoinTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         self.assertEqual(self.fake.offers, [])                              # 번호를 내지 않았다
         self.assertEqual(self.fake.joins[0]["device_id"], link.device_id)
-        self.assertEqual((link.host, cfg.get(KEY_HOST), cfg.get(KEY_TOKEN)), ("KIOSK1-2", "KIOSK1-2", "tok-key"))
+        # 중앙이 붙여 준 '-2' 는 그 중앙에서만 (B6) — 이 PC 의 이름(KEY_HOST)은 그대로, 다른 중앙에는 원래 이름으로
+        self.assertEqual((link.host, cfg.get(KEY_HOST), cfg.get(KEY_TOKEN)), ("KIOSK1-2", "KIOSK1", "tok-key"))
         self.assertEqual(cfg.get(KEY_CENTRALS)["K7Q2"]["token"], "tok-key")
+        self.assertEqual(cfg.get(KEY_CENTRALS)["K7Q2"]["host"], "KIOSK1-2")
         self.assertIn(("host", "KIOSK1-2"), events)
         self.assertTrue(wait_until(lambda: self.fake.heartbeats and self.fake.heartbeats[-1].get("device_id") == link.device_id))
         link.stop()
@@ -100,6 +117,7 @@ class JoinTest(unittest.TestCase):
         time.sleep(0.2)
         self.assertFalse(link.connected)
         self.assertEqual(cfg.get(KEY_TOKEN, ""), "")
+        self.assertEqual(self.fake.joins, [])          # 서명이 맞지 않는 중앙에는 키를 보내지 않는다 (B6)
         link.stop()
 
     def test_a_saved_address_of_another_central_is_not_joined(self):

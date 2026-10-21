@@ -1,0 +1,181 @@
+# -*- coding: utf-8 -*-
+"""키오스크 PC 신원 (B6) — 설정째 옮겨도 다른 PC 가 이 PC 인 척 못 하고, 가짜 중앙에 키 · 토큰을 넘기지 않는다.
+
+- config.json 의 토큰 · 연결 키는 윈도우 DPAPI(이 PC 범위)로 감춘다 — 다른 PC 에서는 빈칸
+- 기기 ID 는 이 PC 의 지문(MachineGuid + PC 이름)과 함께 둔다 — 다른 PC 의 설정이면 새로 만들고 토큰을 버린다
+- 모르는 중앙에는 다른 중앙의 토큰을 보내지 않는다, 중앙이 붙여 준 '-2' 는 그 중앙에서만
+- 서명할 줄 알던 중앙 ID 가 서명 없이 답하면 가짜 — 키 · 토큰을 보내지 않고 그 주소는 다시 고르지 않는다
+- 크롬의 사설망 사전 요청에 허용 헤더 (예전 중계기가 하던 일)
+"""
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from app import central, secret
+from app.central import KEY_CENTRALS, KEY_DEVICE, KEY_DEVICE_MACHINE, KEY_HOST, KEY_JOIN, KEY_TOKEN, CentralLink
+from app.config import Config
+from tests.test_central import FakeConfig, FakePrinters, wait_until
+from tests.test_join_key_link import KEY, KeyCentral
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class SecretTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "config.json")
+
+    @unittest.skipUnless(secret.available(), "윈도우 DPAPI 없음")
+    def test_tokens_and_the_key_are_hidden_on_disk_and_read_back(self):
+        cfg = Config(self.path)
+        cfg.set(KEY_TOKEN, "tok-123")
+        cfg.set(KEY_JOIN, KEY)
+        cfg.set(KEY_CENTRALS, {"K7Q2": {"token": "tok-abc", "host": "KIOSK1"}})
+        raw = read(self.path)
+        for plain in ("tok-123", "M9XA", "tok-abc"):
+            self.assertNotIn(plain, raw)
+        again = Config(self.path)
+        self.assertEqual((again.get(KEY_TOKEN), again.get(KEY_JOIN)), ("tok-123", KEY))
+        self.assertEqual(again.get(KEY_CENTRALS), {"K7Q2": {"token": "tok-abc", "host": "KIOSK1"}})
+
+    @unittest.skipUnless(secret.available(), "윈도우 DPAPI 없음")
+    def test_old_plain_secrets_are_hidden_once_and_a_copied_one_reads_empty(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({KEY_TOKEN: "tok-plain", "central_tokens": {"X": {"token": "dpapi:QUJD"}}}, f)
+        cfg = Config(self.path)
+        self.assertNotIn("tok-plain", read(self.path))   # 켤 때 감췄다
+        self.assertEqual(cfg.get(KEY_TOKEN), "tok-plain")
+        with self.assertLogs("app.secret", "WARNING"):
+            secret._warned.clear()
+            self.assertEqual(cfg.get(KEY_CENTRALS)["X"]["token"], "")              # 다른 PC 에서 감춘 것 — 빈칸
+
+
+class DeviceTest(unittest.TestCase):
+    def test_a_config_from_another_pc_gets_a_new_device_and_drops_its_tokens(self):
+        cfg = FakeConfig(**{KEY_DEVICE: "dev-from-other-pc", KEY_DEVICE_MACHINE: "otherpc000000000",
+                            KEY_TOKEN: "tok-other", KEY_CENTRALS: {"K7Q2": {"token": "tok-other"}}, KEY_HOST: "OTHER-PC"})
+        with mock.patch.object(central, "machine_fingerprint", return_value="thispc0000000000"), \
+                self.assertLogs("app.central", "WARNING"):
+            link = CentralLink(cfg, FakePrinters())
+        self.assertNotEqual(link.device_id, "dev-from-other-pc")
+        self.assertEqual((cfg.get(KEY_TOKEN), cfg.get(KEY_CENTRALS), cfg.get(KEY_HOST)), ("", {}, ""))
+        self.assertEqual(cfg.get(KEY_DEVICE_MACHINE), "thispc0000000000")
+
+    def test_the_same_pc_keeps_its_device(self):
+        cfg = FakeConfig(**{KEY_DEVICE: "dev-mine-1234567", KEY_DEVICE_MACHINE: "thispc0000000000", KEY_TOKEN: "tok"})
+        with mock.patch.object(central, "machine_fingerprint", return_value="thispc0000000000"):
+            link = CentralLink(cfg, FakePrinters())
+        self.assertEqual((link.device_id, cfg.get(KEY_TOKEN)), ("dev-mine-1234567", "tok"))
+
+    def test_another_centrals_token_is_never_sent_and_its_name_stays_there(self):
+        cfg = FakeConfig(**{KEY_TOKEN: "tok-old", KEY_CENTRALS: {"AAAA": {"token": "tok-a", "host": "KIOSK1-2"}}})
+        link = CentralLink(cfg, FakePrinters())
+        self.assertEqual(link._token_for("AAAA"), "tok-a")
+        self.assertEqual(link._token_for("BBBB"), "")          # 모르는 중앙 — 예전엔 마지막 토큰
+        self.assertEqual(link._token_for(""), "tok-old")       # ID 없는 옛 중앙
+        self.assertEqual((link._host_for("AAAA"), link._host_for("BBBB")), ("KIOSK1-2", link.base_host))
+
+
+class FakeCentralTest(unittest.TestCase):
+    def setUp(self):
+        central.HEARTBEAT_SECONDS = 0.05
+        central.RETRY_SECONDS = 0.02
+        central.POLL_TIMEOUT = 0.05
+        KeyCentral.central_id = "K7Q2"
+        KeyCentral.secret = KEY
+        KeyCentral.signs = True
+        self.addCleanup(lambda: setattr(KeyCentral, "signs", True))
+        self.addCleanup(lambda: setattr(KeyCentral, "secret", KEY))
+        self.fakes = []
+
+    def factory(self, url, token=""):
+        fake = KeyCentral(url, token)
+        self.fakes.append(fake)
+        return fake
+
+    def joins(self):
+        return sum(len(f.joins) for f in self.fakes)
+
+    def test_a_central_that_used_to_sign_and_now_does_not_is_a_fake(self):
+        """서명할 줄 알던 ID 로 서명 없이 답한다 — 같은 ID 로 방송하는 다른 기기. 키도 토큰도 보내지 않는다."""
+        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://fake",
+                            KEY_CENTRALS: {"K7Q2": {"token": "tok-key", "host": "KIOSK1", "proof": True}}})
+        KeyCentral.signs = False
+        link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
+        with mock.patch.object(central, "find_centrals", return_value=[]), self.assertLogs("app.central", "WARNING") as logs:
+            link.start()
+            self.assertTrue(wait_until(lambda: link.state == "fake" or "http://fake" in link._bad_urls))
+            link.stop()
+        self.assertEqual(self.joins(), 0)
+        self.assertTrue(all(not f.heartbeats for f in self.fakes))   # 토큰을 실은 신호도 보내지 않았다
+        self.assertIn("http://fake", link._bad_urls)
+        self.assertTrue(any("가짜" in line for line in logs.output))
+
+    def test_a_signed_central_is_remembered_and_its_token_proof_lets_an_old_key_still_connect(self):
+        """중앙에서 키를 바꿨다 — PC 의 키는 옛것이지만 토큰 서명이 맞으니 진짜 중앙이다. 토큰으로 붙고 새 키를 넣으라고 알린다."""
+        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://real"})
+        link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.stop()
+        self.assertTrue(cfg.get(KEY_CENTRALS)["K7Q2"].get("proof"))
+        KeyCentral.secret = "K7Q2-ZZZZ"          # 중앙이 키를 바꿨다
+        link2 = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
+        joined_before = self.joins()
+        self.fakes[-1].host_tokens["KIOSK1-2"] = "tok-key"
+
+        def factory(url, token=""):
+            fake = self.factory(url, token)
+            fake.host_tokens["KIOSK1-2"] = "tok-key"
+            fake.valid_tokens.add("tok-key")
+            return fake
+
+        link2.client_factory = factory
+        with self.assertLogs("app.central", "WARNING") as logs:
+            link2.start()
+            self.assertTrue(wait_until(lambda: link2.state == "connected"))
+            link2.stop()
+        self.assertEqual(self.joins(), joined_before)      # 키를 다시 보내지 않았다 — 토큰으로
+        self.assertTrue(any("새 키" in line for line in logs.output))
+
+
+class PrivateNetworkTest(unittest.TestCase):
+    def call(self, method, path, headers):
+        from app import api
+
+        scope = {"type": "http", "method": method, "path": path, "raw_path": path.encode(), "query_string": b"",
+                 "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()], "http_version": "1.1",
+                 "scheme": "http", "server": ("127.0.0.1", 8000), "client": ("127.0.0.1", 5000), "root_path": ""}
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        asyncio.run(api.api(scope, receive, send))
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        return start["status"], {k.decode().lower(): v.decode() for k, v in start["headers"]}
+
+    def test_a_chrome_preflight_from_a_public_site_is_allowed(self):
+        status, headers = self.call("OPTIONS", "/print-image", {
+            "Origin": "https://photo.example", "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Private-Network": "true"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("access-control-allow-private-network"), "true")
+
+    def test_ordinary_answers_do_not_carry_it_so_loadtest_still_tells_this_from_the_relay(self):
+        _, headers = self.call("OPTIONS", "/print-image", {"Origin": "https://photo.example",
+                                                           "Access-Control-Request-Method": "POST"})
+        self.assertNotIn("access-control-allow-private-network", headers)
+
+
+if __name__ == "__main__":
+    unittest.main()

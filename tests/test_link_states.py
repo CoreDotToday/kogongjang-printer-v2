@@ -35,7 +35,7 @@ class StateCentral(KeyCentral):
     def get_json(self, path, timeout=None):
         if StateCentral.down:
             raise OSError("unreachable")
-        if path == "/central/info" and StateCentral.info_error:
+        if path.startswith("/central/info") and StateCentral.info_error:
             raise refused(StateCentral.info_error)
         return super().get_json(path, timeout)
 
@@ -85,7 +85,7 @@ class StatesTest(unittest.TestCase):
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "key"))
         time.sleep(0.4)                       # 30초마다 다시 묻던 것 — 여기서는 0.05초마다였을 것
-        self.assertEqual(self.joins(), 1)
+        self.assertEqual(self.joins(), 0)     # 서명이 맞지 않으면 키를 아예 보내지 않는다 (B6 — 예전엔 한 번 보내 403)
         cfg.set(KEY_JOIN, KEY)                # 새 키를 넣고 [저장] → 연결을 다시 시작
         link.stop()
         link.start()

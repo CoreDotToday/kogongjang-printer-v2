@@ -183,6 +183,11 @@ class FakeCentralTest(unittest.TestCase):
         self.assertTrue(match("http://10.0.0.5", "10.0.0.5:80"))                # 기본 포트
         self.assertTrue(match("http://localhost:8100", "127.0.0.1:8100"))       # 이 PC 를 중앙으로
         self.assertTrue(match("http://[::1]:8100", "[::1]:8100"))
+        # 같은 PC 안의 중계(무선 시험의 고장 넣기 등)는 포트가 달라도 — 이 PC 의 프로그램은 이 PC 의 비밀(DPAPI, PC 범위)을 어차피 읽는다
+        self.assertTrue(match("http://127.0.0.1:9101", "127.0.0.1:8020"))
+        self.assertTrue(match("http://localhost:9101", "[::1]:8020"))
+        self.assertFalse(match("http://10.0.0.5:9101", "127.0.0.1:8020"))       # 다른 기기로 찾아갔는데 루프백 서명
+        self.assertFalse(match("http://127.0.0.1:9101", "10.0.0.5:8020"))       # 이 PC 로 찾아갔는데 다른 기기의 서명
         self.assertTrue(match("http://real", "real"))                           # 시험 흉내(이름 그대로)
         self.assertFalse(match("http://10.0.0.5:8000", ""))                     # 주소를 안 적은 서명
         self.assertFalse(match("http://10.0.0.5:8000", "garbage::x"))

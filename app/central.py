@@ -194,7 +194,10 @@ def addr_matches(target, addr):
 
     서명을 옮겨 주는 가짜 막기 — 같은 네트워크의 기기가 이 PC 의 nonce 로 진짜 중앙에 물어 그 서명을 건네면 서명 자체는 맞다.
     하지만 진짜 중앙은 자기에게 닿은 주소(진짜 중앙의 주소)를 적어 서명하므로, 이 PC 가 찾아간 가짜의 주소와 다르다.
-    이름으로 찾아갔으면(localhost · PC 이름) 그 이름을 풀어 본다."""
+    이름으로 찾아갔으면(localhost · PC 이름) 그 이름을 풀어 본다.
+
+    같은 PC 안(루프백 ↔ 루프백)은 포트가 달라도 된다 — 무선 시험의 고장 넣는 중계처럼 이 PC 안의 중계일 뿐이고, 이 PC 의 프로그램은
+    이 PC 의 비밀(DPAPI, PC 범위)을 어차피 읽을 수 있어 막아 얻는 것이 없다."""
     if not addr:
         return False
     try:
@@ -204,21 +207,25 @@ def addr_matches(target, addr):
         got_host, got_port = (a.hostname or "").lower(), a.port
     except ValueError:
         return False
-    if not want_host or not got_host or (got_port is not None and got_port != want_port):
+    if not want_host or not got_host:
         return False
-    if want_host == got_host:
+    port_ok = got_port is None or got_port == want_port
+    if want_host == got_host and port_ok:
         return True
     got = _ip(got_host)
     if got is None:
         return False
     want = _ip(want_host)
     if want is not None:
-        return want == got
-    try:
-        infos = socket.getaddrinfo(want_host, want_port, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return False
-    return any(_ip(i[4][0]) == got for i in infos)
+        wanted = {want}
+    else:
+        try:
+            wanted = {_ip(i[4][0]) for i in socket.getaddrinfo(want_host, want_port, proto=socket.IPPROTO_TCP)} - {None}
+        except OSError:
+            return False
+    if got.is_loopback and wanted and all(w.is_loopback for w in wanted):
+        return True
+    return port_ok and got in wanted
 
 
 def host_name_of(raw):

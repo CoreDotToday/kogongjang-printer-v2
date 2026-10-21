@@ -29,7 +29,6 @@ import datetime
 import io
 import json
 import logging
-import mimetypes
 import os
 import queue
 import secrets
@@ -697,6 +696,7 @@ class CentralLink:
         self._rediscover = False        # 저장된 주소 대신 한 번 방송으로 찾기
         self._last_ok = 0.0
         self._unreachable_since = 0.0   # 중앙 주소에 처음 닿지 않은 때 (붙기 전)
+        self._poll_error_said = False   # 지시 받기 실패를 이미 알렸는지 (되풀이를 한 번만)
 
     # -- 상태 ---------------------------------------------------------------
     @property
@@ -768,6 +768,12 @@ class CentralLink:
     @property
     def target(self):
         return self.client.target if self.client else ""
+
+    @property
+    def _host_q(self):
+        """주소에 넣는 PC 이름 — 퍼센트 인코딩. PC 이름이 한글이면(host_name_of 는 한글을 남긴다) 그대로 넣은 주소는
+        보내기 전에 UnicodeEncodeError 라, 신호(이름이 본문에 실림)만 가고 지시를 영영 못 받았다 — 아무 기록 없이."""
+        return urllib.parse.quote(self.host, safe="")
 
     def _stale(self):
         """이 스레드가 옛 세대(주소 · 키를 바꾸기 전)의 것인가 — 늦게 끝나며 새 연결의 상태를 덮지 않게."""
@@ -1023,7 +1029,7 @@ class CentralLink:
                 self._set_code(code)
                 reachable = True
             try:
-                info = self.client.get_json(f"/agents/pair/status?host={self.host}&code={code}", timeout=10)
+                info = self.client.get_json(f"/agents/pair/status?host={self._host_q}&code={code}", timeout=10)
             except Exception:
                 info = None
             token = info.get("token") if isinstance(info, dict) and info.get("paired") else None
@@ -1071,7 +1077,7 @@ class CentralLink:
             # "나 간다" — 중앙이 TTL 을 기다리지 않고 바로 '끊김'으로. 신호 스레드가 끝난 뒤라 뒤늦은 신호가
             # 다시 살려 놓을 일이 없다. 못 보내도 그만이다
             try:
-                self.client.post_json(f"/agents/{self.host}/bye", {}, timeout=3)
+                self.client.post_json(f"/agents/{self._host_q}/bye", {}, timeout=3)
             except Exception:
                 pass
         if self._unauthorized.is_set() and self._current(gen):
@@ -1221,13 +1227,19 @@ class CentralLink:
         while self._current(gen) and not self._unauthorized.is_set() and not session.is_set():
             failed = False
             try:
-                command = self.client.get_json(f"/agents/{self.host}/poll", timeout=POLL_TIMEOUT + 10)
+                command = self.client.get_json(f"/agents/{self._host_q}/poll", timeout=POLL_TIMEOUT + 10)
             except urllib.error.HTTPError as e:
                 if e.code in (401, 403):
                     self._unauthorized.set()
                 command, failed = None, True
-            except Exception:
+            except Exception as e:
+                if not self._poll_error_said:
+                    # 3초마다 되풀이되는 실패를 조용히 삼키면 '연결됨' 인데 인쇄만 안 되는 까닭을 아무도 모른다 — 한 번은 남긴다
+                    self._poll_error_said = True
+                    self._say(f"중앙에서 인쇄 지시를 받지 못합니다 ({type(e).__name__}: {e})", logging.WARNING)
                 command, failed = None, True
+            else:
+                self._poll_error_said = False
             if command is None:
                 # 실패했으면 쉬었다가 — 바로 다시 두드리면 연결 거부·403 에서 중앙을 태운다
                 if failed or self._connected is False:
@@ -1345,7 +1357,7 @@ class CentralLink:
         중앙은 확인이 없으면 다른 프린터로 보내므로, 받았는지 모르는 채로 뽑으면 두 장이 될 수 있다."""
         while True:
             try:
-                self.client.post_json(f"/agents/{self.host}/ack", {"id": cmd_id, "boot": self.boot}, timeout=10)
+                self.client.post_json(f"/agents/{self._host_q}/ack", {"id": cmd_id, "boot": self.boot}, timeout=10)
                 return True
             except urllib.error.HTTPError as e:
                 if e.code in (409, 401, 403):
@@ -1368,7 +1380,7 @@ class CentralLink:
         while True:
             attempt += 1
             try:
-                self.client.post_json(f"/agents/{self.host}/result",
+                self.client.post_json(f"/agents/{self._host_q}/result",
                                       {"id": cmd_id, "ok": ok, "result": result, "error": error, "stage": stage},
                                       timeout=10)
                 return
@@ -1565,7 +1577,7 @@ class Journal:
         self.lost = False   # 일지를 읽지 못했다 — 끝낸 기록이 없으니 중앙은 다시 켜진 장을 사람에게 맡긴다
         if path:
             try:
-                with open(path, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8-sig") as f:   # BOM 이 붙어도 (메모장)
                     data = json.load(f) or {}
             except FileNotFoundError:
                 data = {}

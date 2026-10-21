@@ -13,3 +13,8 @@ error.log.1
 startup.log*
 outbox/
 central_journal.json
+
+# 옛 판 견본(tests/fixtures)은 위 규칙에 걸려도 넣는다 — 빠지면 새로 받은 곳에서 견본 시험이 깨지거나 아무것도 안 본다
+!tests/fixtures/**/config.json
+!tests/fixtures/**/central_journal.json
+!tests/fixtures/**/outbox/

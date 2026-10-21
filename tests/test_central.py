@@ -233,6 +233,31 @@ class CentralLinkTest(unittest.TestCase):
         link.stop()
         self.assertEqual(link.state, "off")
 
+    def test_a_korean_pc_name_still_gets_commands(self):
+        """PC 이름이 한글이어도 지시를 받는다 — 예전엔 주소에 한글이 그대로 들어가 보내기 전에 깨져(UnicodeEncodeError)
+        신호만 가고 지시는 영영 못 받았다. 아무 기록도 없이."""
+        paths = []
+        base = self.factory
+
+        def factory(target, api_key="", token=""):
+            fake = base(target, api_key, token)
+            for name in ("get_json", "post_json"):
+                orig = getattr(fake, name)
+
+                def wrapped(path, *a, _orig=orig, **k):
+                    paths.append(path)
+                    path.encode("ascii")   # 진짜 urllib 도 여기서 깨진다
+                    return _orig(path, *a, **k)
+                setattr(fake, name, wrapped)
+            return fake
+
+        self.factory = factory
+        cfg, link = self.make(central_token="tok-1", central_host="키오스크1")
+        link.start()
+        self.assertTrue(wait_until(lambda: any(p.endswith("/poll") for p in paths)))
+        link.stop()
+        self.assertIn("/agents/%ED%82%A4%EC%98%A4%EC%8A%A4%ED%81%AC1/poll", paths)
+
     def test_saved_token_skips_pairing_and_stop_says_bye(self):
         cfg, link = self.make(central_token="tok-1")
         link.start()

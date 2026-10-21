@@ -25,7 +25,9 @@ class Config:
 
     def _load(self):
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
+            # utf-8-sig — 메모장으로 고쳐 저장하면 BOM 이 붙는다. 예전엔 json 이 그걸 '깨진 파일' 로 보고 .bad 로 옮겨
+            # 프린터 줄 · 용지 · 토큰 · 기기 ID 를 통째로 잃었다 (중앙은 새 PC '-2' 로 받아 프린터 지정이 풀림)
+            with open(self.path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 return data

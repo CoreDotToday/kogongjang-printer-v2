@@ -339,6 +339,42 @@ OUTBOX_MAX_AGE = 15 * 60.0
 _STARTED = time.monotonic()
 
 
+def _probe_write(folder):
+    """정말 쓸 수 있는지 — 폴더가 이미 있는데 쓰기만 막힌 경우(OneDrive 잠금 · 제어된 폴더 액세스)는 만들기 · 읽기는
+    되므로 예전엔 그 폴더를 골라 줄에 넣을 때마다 503 이 났다."""
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="probe.", suffix=".tmp")
+    os.close(fd)
+    os.remove(tmp)
+
+
+def _gather_outbox(folder, candidates):
+    """다른 실행이 다른 후보 폴더에 남긴 장을 이 폴더로 옮긴다 — 실행마다 고르는 폴더가 달라지면(처음엔 막혀
+    LOCALAPPDATA, 허용한 뒤엔 exe 옆) 그쪽의 '보낼 차례' 장은 다시 보내지 않아 빠지고, '보냄 · 직접 뽑음' 기록이
+    없어져 같은 열쇠를 다시 뽑았다. 그림(.bin)을 먼저, 상태(.json)를 나중에 — 상태만 오고 그림이 없는 장이 없게."""
+    import shutil
+
+    here = os.path.normcase(os.path.abspath(folder))
+    for other in candidates:
+        if os.path.normcase(os.path.abspath(other)) == here or not os.path.isdir(other):
+            continue
+        try:
+            names = os.listdir(other)
+        except OSError:
+            continue
+        for stem in sorted({n[:-5] for n in names if n.endswith(".json") and not n.startswith("item.")}):
+            if os.path.exists(os.path.join(folder, stem + ".json")):
+                continue   # 이 폴더에 이미 같은 열쇠 — 이쪽 기록을 둔다
+            try:
+                for ext in (".bin", ".json"):
+                    src = os.path.join(other, stem + ext)
+                    if os.path.exists(src):
+                        shutil.move(src, os.path.join(folder, stem + ext))
+                logger.warning("다른 폴더(%s)에 남아 있던 보낼 줄 기록 %s 을 옮겼습니다", other, stem)
+            except OSError as exc:
+                logger.warning("다른 폴더(%s)의 보낼 줄 기록 %s 을 옮기지 못했습니다: %s", other, stem, exc)
+
+
 def _get_outbox():
     global _outbox
     with _outbox_lock:
@@ -350,13 +386,15 @@ def _get_outbox():
             if os.environ.get("LOCALAPPDATA"):
                 places.append(os.path.join(os.environ["LOCALAPPDATA"], "CoreDotPrinter"))
             places.append(tempfile.gettempdir())
-            for i, base in enumerate(places):
-                folder = os.path.join(base, "outbox")
+            folders = [os.path.join(base, "outbox") for base in places]
+            for i, folder in enumerate(folders):
                 try:
+                    _probe_write(folder)
+                    _gather_outbox(folder, folders)
                     _outbox = outbox.Outbox(folder, _send_held)
                     break
                 except OSError as exc:
-                    if i == len(places) - 1:
+                    if i == len(folders) - 1:
                         raise
                     logger.warning("보낼 줄 폴더를 쓸 수 없습니다 (%s: %s) — 다른 곳에 둡니다", folder, exc)
             central.outbox_stats = _outbox.stats   # 신호에 실어 중앙 대시보드가 '못 보낸 카드 N장' 을 알린다

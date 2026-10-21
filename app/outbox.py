@@ -43,7 +43,7 @@ class Outbox:
         for fname in os.listdir(folder):
             if fname.endswith(".json"):
                 try:
-                    with open(os.path.join(folder, fname), "r", encoding="utf-8") as f:
+                    with open(os.path.join(folder, fname), "r", encoding="utf-8-sig") as f:
                         meta = json.load(f)
                     if isinstance(meta, dict) and meta.get("key"):
                         self._items[meta["key"]] = meta

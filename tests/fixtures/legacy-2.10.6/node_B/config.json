@@ -1,0 +1,29 @@
+{
+  "central_host": "KIOSK-B",
+  "central_enabled": true,
+  "central_url": "http://127.0.0.1:9102",
+  "central_role": "agent",
+  "central_join_key": "SAMP-LEKY",
+  "printer": "PHOTO-B",
+  "printer_rows": [
+    {
+      "alias": "포토카드, card",
+      "printer": "PHOTO-B",
+      "devmode": "AAAA",
+      "paper": {
+        "name": "4x6",
+        "width_mm": 101.6,
+        "height_mm": 152.4
+      }
+    }
+  ],
+  "device_id": "c5f4076993e04548",
+  "central_token": "SAMPLE-TOKEN",
+  "central_tokens": {
+    "68CJ": {
+      "token": "SAMPLE-TOKEN",
+      "host": "KIOSK-B",
+      "url": "http://127.0.0.1:9102"
+    }
+  }
+}

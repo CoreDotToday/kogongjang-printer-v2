@@ -37,6 +37,15 @@ class ConfigTest(unittest.TestCase):
         config = Config(self.path)
         self.assertIsNone(config.get("printer"))
 
+    def test_a_file_saved_with_a_bom_is_read_not_thrown_away(self):
+        """메모장으로 고쳐 저장하면 BOM 이 붙는다 — 예전엔 '깨진 파일' 로 .bad 로 옮겨 프린터 줄 · 토큰 · 기기 ID 를 잃었다."""
+        with open(self.path, "w", encoding="utf-8-sig") as f:
+            json.dump({"printer": "TestPrinter", "device_id": "d-1"}, f)
+        config = Config(self.path)
+        self.assertEqual(config.get("printer"), "TestPrinter")
+        self.assertEqual(config.get("device_id"), "d-1")
+        self.assertFalse(os.path.exists(self.path + ".bad"))
+
     def test_non_dict_json_treated_as_empty(self):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write('["list"]')

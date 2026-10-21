@@ -34,10 +34,16 @@ class LegacyFilesTest(unittest.TestCase):
     def test_the_outbox_records_are_read(self):
         for node in ("node_A", "node_B", "node_F"):
             folder = os.path.join(self.root, node, "outbox")
-            box = outbox.Outbox(folder, lambda m, p: None)
-            for path in glob.glob(os.path.join(folder, "*.json")):
+            # 견본을 먼저 읽는다 — Outbox() 는 열 때 하루 지난 기록을 지운다. 시계도 견본 때로 맞춘다
+            # (지금 시각이면 하루 뒤부터 모두 지워져 아무것도 안 보고 통과했다)
+            metas = []
+            for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
                 with open(path, encoding="utf-8") as f:
-                    meta = json.load(f)
+                    metas.append(json.load(f))
+            self.assertTrue(metas, f"{node}: 견본 기록이 없습니다 (.gitignore 에 걸려 빠졌는지)")
+            then = max(max(float(m.get("created") or 0), float(m.get("done_at") or 0)) for m in metas) + 1
+            box = outbox.Outbox(folder, lambda m, p: None, clock=lambda t=then: t)
+            for meta in metas:
                 got = box.get(meta["key"])
                 self.assertIsNotNone(got, (node, meta["key"]))
                 self.assertEqual(got.get("state"), meta.get("state"))

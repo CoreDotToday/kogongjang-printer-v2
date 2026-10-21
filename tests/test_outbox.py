@@ -245,3 +245,38 @@ class OutboxFolderFallbackTest(unittest.TestCase):
                     mock.patch.object(outbox.Outbox, "start"):
                 box = api._get_outbox()
                 self.assertEqual(box.folder, os.path.join(local, "CoreDotPrinter", "outbox"))
+
+    def test_an_existing_folder_that_refuses_writes_is_passed_over(self):
+        """폴더는 있는데 쓰기만 막힘(OneDrive 잠금) — 예전엔 그 폴더를 골라 줄에 넣을 때마다 503."""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_dir = os.path.join(tmp, "exe")
+            locked = os.path.join(exe_dir, "outbox")
+            os.makedirs(locked)
+            local = os.path.join(tmp, "local")
+            cfg = mock.Mock(path=os.path.join(exe_dir, "config.json"))
+            real = tempfile.mkstemp
+
+            def mkstemp(*a, **kw):
+                if os.path.abspath(kw.get("dir", "")) == os.path.abspath(locked):
+                    raise PermissionError(13, "잠김")
+                return real(*a, **kw)
+
+            with mock.patch.object(api, "_outbox", None), mock.patch.object(api, "get_config", return_value=cfg),                     mock.patch.dict(os.environ, {"LOCALAPPDATA": local}),                     mock.patch.object(api.tempfile, "mkstemp", side_effect=mkstemp),                     mock.patch.object(outbox.Outbox, "start"):
+                box = api._get_outbox()
+                self.assertEqual(box.folder, os.path.join(local, "CoreDotPrinter", "outbox"))
+
+    def test_cards_left_in_another_candidate_folder_are_picked_up(self):
+        """지난 실행이 LOCALAPPDATA 에 남긴 '보낼 차례' 장 — 이번 실행이 exe 옆을 골라도 다시 보낸다 (예전엔 조용히 빠짐)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_dir = os.path.join(tmp, "exe")
+            os.makedirs(exe_dir)
+            local = os.path.join(tmp, "local")
+            old = outbox.Outbox(os.path.join(local, "CoreDotPrinter", "outbox"), lambda m, p: None)
+            old.put("site-key-1", b"PNG", {"filename": "card.png", "tag": {"job_key": "site-key-1"}})
+            cfg = mock.Mock(path=os.path.join(exe_dir, "config.json"))
+            with mock.patch.object(api, "_outbox", None), mock.patch.object(api, "get_config", return_value=cfg),                     mock.patch.dict(os.environ, {"LOCALAPPDATA": local}),                     mock.patch.object(outbox.Outbox, "start"):
+                box = api._get_outbox()
+                self.assertEqual(box.folder, os.path.join(exe_dir, "outbox"))
+                got = box.get("site-key-1")
+                self.assertEqual((got or {}).get("state"), "waiting")
+                self.assertTrue(os.path.exists(box._paths("site-key-1")[1]), "그림도 같이 옮겨야 한다")

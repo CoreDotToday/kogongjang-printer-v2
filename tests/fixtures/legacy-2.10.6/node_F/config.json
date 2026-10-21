@@ -1,0 +1,18 @@
+{
+  "central_host": "KIOSK-F",
+  "central_enabled": true,
+  "central_url": "http://127.0.0.1:9103",
+  "central_role": "forward",
+  "central_join_key": "SAMP-LEKY",
+  "printer": "",
+  "printer_rows": [],
+  "device_id": "0cbd26dbd03047f0",
+  "central_token": "SAMPLE-TOKEN",
+  "central_tokens": {
+    "68CJ": {
+      "token": "SAMPLE-TOKEN",
+      "host": "KIOSK-F",
+      "url": "http://127.0.0.1:9103"
+    }
+  }
+}

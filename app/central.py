@@ -59,6 +59,8 @@ HEARTBEAT_SECONDS = 3.0
 BEAT_POLL = 0.5
 #: 이만큼(초) 지나도 빠지지 않는 문서는 더 지켜보지 않는다 (걸림 · 꺼짐 — 3초 신호가 알린다)
 WATCH_DOC_SECONDS = 600.0
+#: 용지 목록은 바뀔 때 · 이만큼(초)마다만 신호에 싣는다 — 중앙(기능 papers-kept)이 지난 목록을 이어 쓴다 (중앙 개편 D1-9)
+PAPERS_EVERY = 60.0
 RETRY_SECONDS = 3.0
 POLL_TIMEOUT = 25.0            # 중앙의 긴 폴링 상한과 같다 — 응답 대기는 이보다 조금 길게
 PAIR_POLL_SECONDS = 3.0
@@ -422,8 +424,10 @@ def central_job_status(status):
     return "queued"
 
 
-def encode_multipart(fields, file_field, filename, data, content_type="image/png"):
-    """multipart/form-data 본문 (stdlib 만으로). (content_type 헤더 값, 본문 bytes) 반환."""
+def multipart_parts(fields, file_field, filename, data, content_type="image/png"):
+    """multipart/form-data 본문을 조각으로 — (content_type 헤더 값, [앞, 그림, 뒤], 길이).
+
+    그림은 받은 그대로 한 조각이다 — 본문을 이어 붙이면 그림만큼(스티커 20MB+) 메모리를 한 번 더 쓴다 (중앙 개편 D1-9)."""
     boundary = "----coredot" + uuid.uuid4().hex
     out = io.BytesIO()
     for key, value in fields.items():
@@ -435,9 +439,15 @@ def encode_multipart(fields, file_field, filename, data, content_type="image/png
     safe_name = "".join(ch for ch in (filename or "card.png") if ch >= " " and ch != '"') or "card.png"
     out.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
               f"filename=\"{safe_name}\"\r\nContent-Type: {content_type}\r\n\r\n".encode("utf-8"))
-    out.write(data)
-    out.write(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-    return f"multipart/form-data; boundary={boundary}", out.getvalue()
+    head = out.getvalue()
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return f"multipart/form-data; boundary={boundary}", [head, data, tail], len(head) + len(data) + len(tail)
+
+
+def encode_multipart(fields, file_field, filename, data, content_type="image/png"):
+    """multipart/form-data 본문 (stdlib 만으로). (content_type 헤더 값, 본문 bytes) 반환."""
+    header, parts, _ = multipart_parts(fields, file_field, filename, data, content_type)
+    return header, b"".join(parts)
 
 
 def listen_for_central(timeout, stop=None, port=None):
@@ -479,10 +489,12 @@ class CentralClient:
         self.token = token or ""
         self.timeout = timeout
 
-    def _request(self, method, path, body=None, content_type="application/json", timeout=None):
+    def _request(self, method, path, body=None, content_type="application/json", timeout=None, length=None):
         req = urllib.request.Request(self.target + path, data=body, method=method)
         if body is not None:
             req.add_header("Content-Type", content_type)
+        if length is not None:
+            req.add_header("Content-Length", str(length))   # 조각 본문 — 길이를 주지 않으면 chunked 로 간다
         if self.token:
             req.add_header("X-Agent-Token", self.token)
         return urllib.request.urlopen(req, timeout=timeout or self.timeout)
@@ -505,8 +517,8 @@ class CentralClient:
             return r.read()
 
     def post_multipart(self, path, fields, file_field, filename, data, content_type="image/png", timeout=None):
-        header, body = encode_multipart(fields, file_field, filename, data, content_type)
-        with self._request("POST", path, body, content_type=header, timeout=timeout) as r:
+        header, parts, length = multipart_parts(fields, file_field, filename, data, content_type)
+        with self._request("POST", path, parts, content_type=header, timeout=timeout, length=length) as r:
             raw = r.read()
         return json.loads(raw) if raw else {}
 
@@ -896,6 +908,8 @@ class CentralLink:
         self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
         self.central_caps = None        # 중앙이 알려 온 기능 (/session 의 caps) — 옛 중앙은 None
         self.images = ImageCache()      # 중앙에 넘긴 장의 그림 — 그 장의 지시가 오면 내려받지 않고 뽑는다 (D1-8)
+        self._papers_sent = {}          # 프린터 이름 → (실어 보낸 용지 목록, 때) — 지금 중앙에 (D1-9)
+        self._papers_for = None
         self._session_at = 0.0
         self._tls = threading.local()   # 스레드마다 그 스레드의 세대
         # 중앙의 [줄로 만들기] — 화면이 있으면 화면이 줄을 더한다(화면이 줄 목록의 주인). 없으면(시험 · 화면 없이) 설정에 바로
@@ -1533,6 +1547,7 @@ class CentralLink:
                 for p in printers:
                     if isinstance(p, dict) and p.get("configured") and isinstance(stored.get(p.get("name")), dict):
                         p["row_settings"] = stored[p["name"]]
+        printers, papers = self._trim_papers(printers)
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
                    "after": after, "failed": failed, "failed_stage": failed_stage, "spooling": spooling, "acks": True,
@@ -1550,6 +1565,9 @@ class CentralLink:
         try:
             reply = self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
+            self._papers_sent.update(papers)
+            if isinstance(reply, dict) and reply.get("need_papers"):
+                self._papers_sent = {}   # 그 중앙에 용지 목록이 없다 (새로 띄움) — 다음 신호에 다 싣는다
             try:
                 self.apply_central_rows(reply)
             except Exception:   # 줄 적기가 틀어져도 신호 · 인쇄는 계속
@@ -1568,6 +1586,32 @@ class CentralLink:
             OUTBOX.put_back(logs)
             self._note(False, f"{type(e).__name__}: {e}")
         return False
+
+    def _trim_papers(self, printers):
+        """바뀌지 않은 용지 목록은 빼고 보낸다 (드라이버마다 수십 개, 신호는 0.5초마다도 간다). (보낼 목록, 실은 것) 을 돌려준다.
+
+        지난 목록을 이어 쓰는 중앙(papers-kept)에만 — 옛 중앙은 빠진 목록을 '용지 없음' 으로 읽는다.
+        중앙이 바뀌면 처음부터, 같아도 PAPERS_EVERY 마다 한 번은 싣는다."""
+        if not printers or not self.central_caps or "papers-kept" not in self.central_caps:
+            return printers, {}
+        target = (getattr(self.client, "target", ""), self.central_id)
+        if self._papers_for != target:
+            self._papers_for, self._papers_sent = target, {}
+        now = time.monotonic()
+        out, carried = [], {}
+        for p in printers:
+            if not isinstance(p, dict) or "papers" not in p:
+                out.append(p)
+                continue
+            name = str(p.get("name"))
+            sig = json.dumps(p["papers"], sort_keys=True, ensure_ascii=False, default=str)
+            last = self._papers_sent.get(name)
+            if last and last[0] == sig and now - last[1] < PAPERS_EVERY:
+                out.append({k: v for k, v in p.items() if k != "papers"})
+            else:
+                out.append(p)
+                carried[name] = (sig, now)
+        return out, carried
 
     def apply_central_rows(self, reply):
         """신호의 답 — 중앙이 프린터 줄마다 적어 준 설정(rows)을 저장하고, [줄로 만들기](make_rows) 를 한다 (B4).

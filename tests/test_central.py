@@ -173,6 +173,45 @@ class PureLogicTest(unittest.TestCase):
         self.assertNotIn(b'name="name"', body)                     # 빈 값은 보내지 않는다
         self.assertIn(b'filename="a.png"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n', body)
 
+    def test_the_multipart_goes_in_pieces_without_copying_the_picture(self):
+        """그림은 받은 그대로 한 조각 — 길이를 주어 chunked 가 아니고, 받는 쪽에는 이어 붙인 본문과 같다 (중앙 개편 D1-9)."""
+        import http.server
+
+        from app.central import multipart_parts
+
+        got = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                got["length"] = self.headers.get("Content-Length")
+                got["chunked"] = self.headers.get("Transfer-Encoding")
+                got["type"] = self.headers.get("Content-Type")
+                got["body"] = self.rfile.read(int(got["length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"print_no": 7}')
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        picture = b"\x89PNG" + bytes(range(256)) * 4000
+        client = CentralClient(f"http://127.0.0.1:{server.server_address[1]}")
+        try:
+            answer = client.post_multipart("/print-image", {"kind": "sticker", "host": "K1"}, "file", "a.png", picture)
+        finally:
+            server.server_close()
+        header, parts, length = multipart_parts({"kind": "sticker", "host": "K1"}, "file", "a.png", picture)
+        self.assertIs(parts[1], picture)                                    # 복사하지 않은 그 바이트
+        self.assertEqual(answer, {"print_no": 7})
+        self.assertIsNone(got["chunked"])
+        self.assertEqual(int(got["length"]), length)
+        boundary = got["type"].split("boundary=")[1]
+        expected = b"".join(parts).replace(header.split("boundary=")[1].encode(), boundary.encode())
+        self.assertEqual(got["body"], expected)
+
     def test_kind_comes_from_alias_only(self):
         rows = [{"alias": "포토카드", "printer": "P1", "devmode": None, "paper": None},
                 {"alias": "", "printer": "P2", "devmode": None, "paper": None}]

@@ -493,6 +493,10 @@
         "since": "개편 D1",
         "meaning": "인쇄 지시에 그림 지문(sha256, 받을 때 적은 fields.sha256)을 싣고, GET /jobs/{번호}/image?cmd=&probe=true 는 지시 대조만 하고 204 (X-Card-Sha256) — 그 장을 보낸 PC 가 들고 있는 그림으로 뽑는다"
       },
+      "papers-kept": {
+        "since": "개편 D1",
+        "meaning": "신호에 papers 를 싣지 않은 프린터는 지난 용지 목록을 그대로 쓴다 — 코어닷프린트는 바뀔 때 · 1분마다만 싣는다. 지난 목록이 없으면 답에 need_papers: true (다음 신호에 다 싣는다)"
+      },
       "leave": {
         "planned": "C",
         "meaning": "PC 의 '그만 씀' 을 받아 돌려주기"

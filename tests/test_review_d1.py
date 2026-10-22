@@ -74,6 +74,25 @@ class JournalMoveTest(unittest.TestCase):
         self.assertEqual(list(again.withdraw).count("k-old"), 1)   # 두 번 합치지 않는다
         self.assertIn("k-run1", again.withdraw)
 
+    def test_an_old_journal_that_cannot_be_moved_is_not_merged_again(self):
+        """옛 일지를 .bak 으로 못 바꿨다 — 다시 켤 때 또 합치면, 그 사이 보내서 지운 '빼 달라' 가 되살아나 같은 장을 또 빼 달라고
+        한다 (변이 C2 가 살아남았다 — 합집합이라 두 번 합쳐도 같아 보였다)."""
+        write(self.old, {"withdraw": ["k-old"]})
+        real_replace = os.replace
+
+        def no_bak(src, dst):
+            if dst.endswith(".bak"):
+                raise PermissionError("잠김")
+            return real_replace(src, dst)
+
+        with mock.patch.object(ledger.os, "replace", side_effect=no_bak):
+            link = CentralLink(Cfg(self.cfg_path), mock.Mock())
+            self.assertIn("k-old", link.withdraw)
+            link.journal.drop_withdraw("k-old")                                   # 중앙에 보냈다
+            ledger.forget_folders()
+            again = CentralLink(Cfg(self.cfg_path), mock.Mock())
+        self.assertNotIn("k-old", again.withdraw)
+
     def test_both_journals_are_merged_and_spooling_drops_what_finished(self):
         write(self.old, {"finished": ["a"], "spooling": ["b"], "failed": ["x"], "failed_stage": {"x": "queue"}})
         folder = ledger.folder_for(self.cfg_path)
@@ -121,6 +140,19 @@ class LinkTest(unittest.TestCase):
         self.link.central_print_via = ""
         self.link._check_central_mode()
         self.assertIsNone(self.link.central_caps)
+
+    def test_switching_to_another_central_forgets_what_the_last_one_said(self):
+        """다른 중앙(주소 · ID)으로 옮기면 기능 목록 · 실어 보낸 용지 목록을 잊는다. 같은 중앙에 다시 붙으면 그대로 (변이 C6 이
+        살아남았다 — 옮겨 가는 길을 시험이 안 봤다)."""
+        self.link.client = mock.Mock(target="http://c1")
+        self.link.central_id = "C1"
+        self.link.central_caps = {"papers-kept"}
+        self.link._papers_sent = {"P1": ("[]", 1.0)}
+        self.link._adopt_central(mock.Mock(target="http://c1"), "C1")
+        self.assertEqual(self.link.central_caps, {"papers-kept"})               # 같은 중앙 — 그대로
+        self.link._adopt_central(mock.Mock(target="http://c2"), "C2")
+        self.assertIsNone(self.link.central_caps)
+        self.assertEqual(self.link._papers_sent, {})
 
     def test_a_card_still_being_drawn_here_is_not_watched_in_the_windows_queue(self):
         watched = []

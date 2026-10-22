@@ -1129,14 +1129,7 @@ class CentralLink:
                 with self._lock:
                     if not self._current(gen):
                         break   # 그 사이 주소 · 키가 바뀌어 새 세대가 돈다 — 옛 연결로 덮지 않는다
-                    before = (getattr(self.client, "target", None), self.central_id)
-                    self.client, self.central_id = client, central_id
-                    if before != (client.target, central_id):
-                        # 다른 중앙 — 앞 중앙의 기능 목록을 들고 가면 옛 중앙(2.2.5)에도 용지 목록을 빼고 보냈다 (D1 끝 검토)
-                        self.central_caps = None
-                        self.central_print_via = ""
-                        self._session_at = 0.0
-                        self._papers_sent, self._papers_for = {}, None
+                    self._adopt_central(client, central_id)
                 if verdict in ("fake", "elsewhere"):
                     # 서명하던 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 — 토큰을 보내지 않고 다른 곳을 찾는다
                     self._set_state("fake")
@@ -1660,6 +1653,17 @@ class CentralLink:
             return
         self.config.set("printer_rows", rows)
         self._say(f"중앙의 요청으로 프린터 줄을 만들었습니다 — {rows[-1]['alias'] or printer} → {printer}")
+
+    def _adopt_central(self, client, central_id):
+        """찾은 중앙을 쓴다. 다른 중앙(주소나 ID 가 다름)이면 앞 중앙에서 들은 것(기능 목록 · 구성 · 실어 보낸 용지 목록)을 잊는다 —
+        들고 가면 옛 중앙(2.2.5)에도 용지 목록을 빼고 보냈다 (D1 끝 검토). 같은 중앙에 다시 붙은 것이면 그대로 둔다."""
+        before = (getattr(self.client, "target", None), self.central_id)
+        self.client, self.central_id = client, central_id
+        if before != (client.target, central_id):
+            self.central_caps = None
+            self.central_print_via = ""
+            self._session_at = 0.0
+            self._papers_sent, self._papers_for = {}, None
 
     def _check_central_mode(self):
         """중앙의 구성(프린터가 어디 있나)을 가끔 묻고, 이 PC 의 선택과 안 맞으면 알린다. 옛 중앙은 답하지 않는다."""

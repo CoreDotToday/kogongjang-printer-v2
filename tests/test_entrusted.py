@@ -109,6 +109,11 @@ class EntrustedTest(unittest.TestCase):
 
     def test_printing_here_marks_it_direct_and_asks_the_central_to_withdraw_it_later(self):
         self.sent("k1", 1, data=b"pic-1")
+        self.link.config.set("central_enabled", True)
+        self.link.state = "connected"
+        self.assertEqual(entrusted.print_here(self.box, self.link, ["k1"]), 0)    # 그 사이 중앙에 다시 닿았다 — 뽑지 않는다
+        self.link.state = "disconnected"
+        self.link._last_ok = time.monotonic() - entrusted.OUTAGE - 1
         self.assertEqual(entrusted.print_here(self.box, self.link, ["k1", "nope"]), 1)
         self.assertEqual(self.printed, [(1, b"pic-1")])
         meta = self.box.get("k1")
@@ -119,6 +124,21 @@ class EntrustedTest(unittest.TestCase):
         with mock.patch.object(api, "_outbox", self.box), mock.patch.object(api.central, "get_link", return_value=self.link), \
                 mock.patch.object(api.jobs, "get_job", return_value={"id": "local-1", "status": "done"}):
             self.assertEqual(api.get_print_job("central-1")["status"], "done")
+
+    def test_processing_counts_as_handed_and_only_a_down_central_offers_its_own_cards(self):
+        self.sent("k1", 1, last_status="processing")
+        self.sent("k2", 2, central_id="OTHER")                                 # 다른 중앙에 맡긴 장
+        self.sent("k3", 3)
+        self.box.update("k1", last_status="processing")
+        self.link.handled_print_nos.add(("C1", 3))                              # 이 PC 가 그 지시를 받았다
+        self.link.config.set("central_enabled", True)
+        self.link._last_ok = time.monotonic() - entrusted.OUTAGE - 1
+        self.link.state = "key"                                                 # 키 확인 — 중앙은 살아 있을 수 있다
+        self.assertEqual(entrusted.offer(self.box, self.link), [])
+        self.link.state = "disconnected"
+        cards = {c["print_no"]: c for c in entrusted.offer(self.box, self.link)}
+        self.assertEqual(sorted(cards), [1, 3])
+        self.assertTrue(cards[1]["handed"] and cards[3]["handed"])             # 처리 중 · 이 PC 가 받은 장 — '나왔을 수 있음'
 
     def test_a_returning_cards_picture_is_left_alone(self):
         self.sent("k1", 1)

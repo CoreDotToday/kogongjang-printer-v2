@@ -29,8 +29,8 @@ logger = logging.getLogger(__name__)
 KEEP_DONE_SECONDS = 24 * 3600
 #: 맡긴 장(중앙에 보낸 장)의 그림을 남기는 상한 — 넘으면 오래된 것부터 지운다 (안전망일 뿐이다 — 보낼 줄의 자리를 먹지 않게)
 KEPT_MAX_BYTES = 512 * 1024 * 1024
-#: 돌려받기 중인 상태 — 끝을 보기 전에는 지우지 않는다
-RETURNING = ("back", "taking", "taken")
+#: 돌려받기 중인 상태 — 끝을 보기 전에는 지우지 않는다 (submitting: 이 PC 의 큐에 넣는 중 — 켤 때 남아 있으면 넣었는지 모른다)
+RETURNING = ("back", "taking", "taken", "submitting")
 MAX_BYTES = 1024 * 1024 * 1024   # 1GB — 스티커 한 장이 20MB 남짓
 
 
@@ -183,11 +183,12 @@ class Outbox:
             self._items[key] = record
             return dict(record)
 
-    def update(self, key, **changes):
-        """기록 하나를 고친다 (없으면 None). 끝난 상태가 되면 done_at 을 적는다 — 하루 뒤 지운다."""
+    def update(self, key, expect=None, **changes):
+        """기록 하나를 고친다 (없으면 None). 끝난 상태가 되면 done_at 을 적는다 — 하루 뒤 지운다.
+        expect(상태들)를 주면 지금 상태가 그중 하나일 때만 — 아니면 None (돌려받기 · 되찾기가 같은 장을 두 번 뽑지 않게)."""
         with self._lock:
             current = self._items.get(key)
-            if current is None:
+            if current is None or (expect is not None and current.get("state") not in expect):
                 return None
             record = {**current, **changes}
             if record.get("state") not in ("waiting", *RETURNING):
@@ -197,10 +198,31 @@ class Outbox:
             return dict(record)
 
     def drop_image(self, key):
+        """그림을 지운다 — 맡긴 그림(kept) 표시도 함께 지운다 (그림 없이 '맡긴 장' 으로 내놓지 않게)."""
         try:
             os.remove(self._paths(key)[1])
         except OSError:
             pass
+        with self._lock:
+            meta = self._items.get(key)
+            if meta is not None and meta.get("kept"):
+                meta["kept"] = False
+                try:
+                    self._save(meta)
+                except OSError:
+                    pass
+
+    def claim_sent(self, key, print_no, central_id):
+        """보낼 줄에서 기다리던(waiting — 중앙이 받았을 수도 있는) 장을 중앙이 받았다고 알았다 — sent 로 (그림은 맡긴 장으로
+        남긴다). waiting 일 때만 True. 정리하고 끌 때: 그 장을 돌려받아 뽑으면 보낼 줄이 다시 뽑지 않게 (C 끝 검토)."""
+        with self._lock:
+            meta = self._items.get(key)
+            if meta is None or meta.get("state") != "waiting":
+                return False
+            meta.update(state="sent", print_no=int(print_no), central_id=central_id, done_at=self.clock(),
+                        kept=os.path.exists(self._paths(key)[1]), kept_at=self.clock())
+            self._save(meta)
+            return True
 
     # -- 맡긴 장 (개편 C-6) -----------------------------------------------------------------
     def keep_image(self, key, data):
@@ -223,8 +245,9 @@ class Outbox:
                 return False
             current.update(kept=True, kept_at=self.clock(), size=len(data))
             self._save(current)
+            # 넘치면 '나옴' 을 들은 장부터, 그다음 오래된 것부터 — 아직 기다리는 장의 그림을 나온 장보다 먼저 지우지 않게 (C 끝 검토)
             kept = sorted((m for m in self._items.values() if m.get("kept") and m.get("state") == "sent"),
-                          key=lambda m: float(m.get("kept_at") or 0))
+                          key=lambda m: (not m.get("final_at"), float(m.get("kept_at") or 0)))
             total = sum(int(m.get("size") or 0) for m in kept)
             for old in kept:
                 if total <= KEPT_MAX_BYTES or old["key"] == key:
@@ -245,10 +268,11 @@ class Outbox:
         except OSError:
             pass
 
-    def unkeep(self, key):
+    def unkeep(self, key, states=("sent", "local", "failed", "unknown")):
+        """맡긴 그림을 지운다 — 지금 상태가 states 일 때만 (그 사이 돌려받기가 같은 그림을 쓰기 시작했으면 두지 않는다)."""
         with self._lock:
             meta = self._items.get(key)
-            if meta is not None and meta.get("kept"):
+            if meta is not None and meta.get("kept") and meta.get("state") in states:
                 self._unkeep(meta)
 
     def kept(self):

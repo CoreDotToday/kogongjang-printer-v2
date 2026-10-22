@@ -195,16 +195,28 @@ def close_dialogs_of(owner_hwnd):
     누르면 영원히 열려 있지 않게 (개편 C-7)."""
     if os.name != "nt" or not owner_hwnd:
         return 0
+    owner = int(owner_hwnd) & 0xFFFFFFFFFFFFFFFF   # GetParent 의 기본 restype(c_int)은 음수가 될 수 있다 — 부호 없이 맞춘다
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    found = []
+    user32.GetWindow.restype = ctypes.c_void_p
+    owners = {}
     proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
     def visit(hwnd, _lparam):
-        if user32.GetWindow(ctypes.c_void_p(hwnd), 4) == owner_hwnd and user32.IsWindowVisible(ctypes.c_void_p(hwnd)):  # GW_OWNER
-            found.append(hwnd)
+        if user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+            owners[int(hwnd)] = int(user32.GetWindow(ctypes.c_void_p(hwnd), 4) or 0)   # GW_OWNER
         return True
-    user32.GetWindow.restype = ctypes.c_void_p
     user32.EnumWindows(proc(visit), None)
+    # 그 창이 주인인 창과, 그 창들이 주인인 창(드라이버의 '고급' 창 등) — 아래 것부터 닫는다
+    levels, frontier = [], {owner}
+    while frontier:
+        nxt = {h for h, o in owners.items() if o in frontier and h not in frontier}
+        if not nxt:
+            break
+        levels.append(nxt)
+        frontier = nxt
+        if len(levels) > 5:
+            break
+    found = [h for level in reversed(levels) for h in level]
     for hwnd in found:
         user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, None, None)   # WM_CLOSE
     return len(found)

@@ -939,7 +939,12 @@ class CentralLink:
         self._poll_error_said = False   # 지시 받기 실패를 이미 알렸는지 (되풀이를 한 번만)
         # 정리하고 끄는 중 (개편 C-5, app/giveback.py) — 신호에 leaving 을 싣는다. 중앙은 이 PC 의 프린터에 새 장을 보내지 않는다
         self.leaving = False
+        # leaving 을 실은 신호가 중앙에 닿았다 — 그 전에 만들어 보내던 신호(leaving 없음)가 늦게 닿아 중앙의 '정리 중' 을 푸는 일이
+        # 없게, 정리하고 끄기는 이것을 기다린 뒤 leave 를 부른다 (신호는 한 스레드가 차례로 보낸다 — 무선 시험 T 가 찾음)
+        self._leaving_sent = threading.Event()
         self._handling = 0              # 지금 처리 중인 지시 수 (정리하고 끌 때 다 끝나기를 기다린다)
+        # 이 PC 가 인쇄 지시를 받은 (중앙 ID, 번호) — 중앙이 죽었을 때 그 장은 '넘긴 장(나왔을 수 있음)' 이다 (C-6, C 끝 검토)
+        self.handled_print_nos = set()
         self._handling_lock = threading.Lock()
         self._readonly_failed_at = -READONLY_RETRY   # 끈 뒤 보기 전용으로 묻다 실패한 때 (실패하면 잠시 묻지 않는다)
 
@@ -1544,6 +1549,13 @@ class CentralLink:
         return ip
 
     def heartbeat_once(self):
+        if self.withdraw:
+            # '빼 달라' 를 신호보다 먼저 — 다시 붙자마자 신호가 이 PC 의 프린터를 살려 두면 워커가 이 PC 가 이미 뽑은 장을 이
+            # PC 로 다시 넘길 수 있었다 (중앙 장애 뒤 되찾은 장 — C 끝 검토)
+            try:
+                self._send_withdrawals()
+            except Exception:
+                pass
         # 끝낸 명령을 **먼저** 적고 그다음 대기열을 읽는다 — 그래야 "after 에 있는 명령은 이 보고의
         # 대기열보다 먼저 윈도우로 넘어갔다"가 참이 된다 (중앙은 이것으로 '나왔다'를 판단한다)
         after = list(self.finished)
@@ -1586,6 +1598,8 @@ class CentralLink:
         try:
             reply = self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
+            if payload.get("leaving"):
+                self._leaving_sent.set()
             self._papers_sent.update(papers)
             if isinstance(reply, dict) and reply.get("need_papers"):
                 self._papers_sent = {}   # 그 중앙에 용지 목록이 없다 (새로 띄움) — 다음 신호에 다 싣는다
@@ -1731,7 +1745,7 @@ class CentralLink:
             timeout = float(command.get("timeout") or 180)
         except (TypeError, ValueError):
             timeout = 180.0
-        return self.open_driver(printer, min(max(timeout, 10.0), self.DRIVER_DIALOG_MAX))
+        return self.open_driver(printer, min(max(timeout, 10.0), self.DRIVER_DIALOG_MAX), str(command.get("paper") or ""))
 
     def can_leave(self):
         """정리하고 끄기를 할 수 있나 (개편 C-5) — 붙어 있고, 프린터가 이 PC 에 있고, 중앙이 그 기능을 안다고 **알려 왔다**
@@ -1915,6 +1929,11 @@ class CentralLink:
                       "보냈습니다", logging.WARNING)
             return
         stage = ""
+        if kind == "print" and command.get("print_no"):
+            try:
+                self.handled_print_nos.add((self.central_id, int(command["print_no"])))
+            except (TypeError, ValueError):
+                pass
         try:
             if kind == "print":
                 result = self._do_print(command)

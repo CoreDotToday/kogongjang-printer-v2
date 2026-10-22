@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 
-from . import aliases, giveback
+from . import aliases, giveback, printing
 from .config import get_config
 
 logger = logging.getLogger(__name__)
@@ -31,8 +31,12 @@ KEEP_AFTER_DONE = 600.0
 KEEP_MAX = 2 * 3600.0
 FOLLOW_EVERY = 10.0
 #: 중앙의 상태 — 아직 프린터에 넘기지 않음 · 넘김(나왔을 수 있음)
-NOT_HANDED = {"issued", "queued", "processing"}
-HANDED = {"printing", "check"}
+#: processing 은 '넘김' 으로 본다 — 중앙의 처리 중은 그 PC 가 지시를 가져가 윈도우에 넘기는 동안이다 (결과는 늦게 온다). 안 넘긴
+#: 장으로 미리 골라 두면 정전 직전에 넘긴 장이 두 장이 됐다 (C 끝 검토)
+NOT_HANDED = {"issued", "queued"}
+HANDED = {"processing", "printing", "check"}
+#: 중앙이 죽었다고 볼 상태 — 연결 번호 · 키 확인 · 막힘(중앙은 살아 있을 수 있다)에는 내놓지 않는다
+DOWN_STATES = {"disconnected", "unreachable", "finding"}
 FINAL = {"completed", "failed"}
 
 _STARTED = time.monotonic()
@@ -108,13 +112,15 @@ def start(box, get_link):
 
 
 def _card_of(m):
-    return {"print_no": int(m.get("print_no") or 0), "names": [n for n in (m.get("site_kind"), m.get("kind")) if n],
-            "size_mm": m.get("size_mm") or "", "paper_mm": None}
+    tag = m.get("tag") or {}
+    names = [n for n in (m.get("site_kind"), tag.get("kind") if isinstance(tag, dict) else None, m.get("kind")) if n]
+    return {"print_no": int(m.get("print_no") or 0), "names": names,
+            "size_mm": m.get("size_mm") or size_of(tag if isinstance(tag, dict) else {}), "paper_mm": None}
 
 
 def outage_seconds(link):
     """중앙제어가 켜져 있는데 중앙에 닿지 않은 지 몇 초 — 닿아 있거나 꺼져 있으면 0."""
-    if link is None or not link.enabled or link.connected:
+    if link is None or not link.enabled or link.connected or link.state not in DOWN_STATES or not link.central_id:
         return 0.0
     since = link._last_ok or _STARTED
     return max(0.0, time.monotonic() - since)
@@ -127,13 +133,26 @@ def offer(box, link):
         _said_outage[0] = False
         return []
     rows = aliases.load_rows(get_config().get)
+    seen_printers = {}
+
+    def exists(name):   # 이번 한 번만 묻는다 — 장마다 · 줄마다 EnumPrinters 를 부르면 끊긴 동안 화면이 멈췄다
+        if name not in seen_printers:
+            seen_printers[name] = printing.printer_exists(name)
+        return seen_printers[name]
+    mine = getattr(link, "handled_print_nos", set())
     out = []
+    now = time.time()
     for m in box.kept():
         if m.get("state") != "sent" or m.get("final_at") or m.get("last_status") in FINAL:
             continue
+        if (m.get("central_id") or "") != link.central_id:
+            continue   # 다른 중앙에 맡긴 장 — 그 중앙의 일이다 (따라가지도 않아 상태가 옛것이다)
         status = m.get("last_status") or "queued"
-        out.append({"key": m["key"], "print_no": int(m.get("print_no") or 0), "status": status,
-                    "handed": status in HANDED, "fits": giveback.route_name(rows, _card_of(m)) is not None})
+        no = int(m.get("print_no") or 0)
+        handed = status in HANDED or (link.central_id, no) in mine   # 이 PC 가 그 장의 지시를 받았다 — 넘긴 것
+        out.append({"key": m["key"], "print_no": no, "status": status, "handed": handed,
+                    "heard": int(now - float(m.get("last_status_at") or m.get("kept_at") or now)),
+                    "fits": giveback.route_name(rows, _card_of(m), exists) is not None})
     if out and not _said_outage[0]:
         _said_outage[0] = True
         handed = sum(1 for c in out if c["handed"])
@@ -148,6 +167,10 @@ def offer(box, link):
 
 def print_here(box, link, keys):
     """운영자가 고른 맡긴 장을 이 PC 에서 뽑는다 — 뽑은 장 수. 뽑은 장은 중앙이 돌아오면 '빼 달라'."""
+    if outage_seconds(link) < OUTAGE:
+        # 창을 띄운 뒤 중앙이 돌아왔다 — 중앙이 그 장을 다시 넘겼을 수 있다. 이 PC 에서 뽑으면 두 장 (C 끝 검토)
+        _say("중앙에 다시 닿아 맡긴 장을 이 PC 에서 뽑지 않았습니다 — 중앙이 뽑습니다", logging.WARNING)
+        return 0
     rows = aliases.load_rows(get_config().get)
     done = 0
     for key in keys:
@@ -160,9 +183,12 @@ def print_here(box, link, keys):
             _say(f"맡긴 #{no:04d} 은 이 PC 에 맞는 프린터 줄이 없어 뽑지 않았습니다", logging.WARNING)
             continue
         record = {**m, "route_name": name}
+        if box.update(key, expect=("sent",), state="submitting") is None:
+            continue
         try:
             job_id = giveback._submit(record, box.image_path(key))
         except Exception as e:
+            box.update(key, expect=("submitting",), state="sent")
             _say(f"맡긴 #{no:04d} 을 이 PC 에서 뽑지 못했습니다 — {getattr(e, 'detail', None) or e}", logging.WARNING)
             continue
         handed = m.get("last_status") in HANDED

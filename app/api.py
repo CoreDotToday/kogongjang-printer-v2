@@ -467,7 +467,10 @@ def _send_held(meta, image_path):
                                      source=f"{meta.get('printer') or 'kiosk'}-{link.host}", content_type=content_type,
                                      tag=meta.get("tag") or {})
             logger.warning("[중앙제어] 보낼 줄의 카드를 중앙으로 보냈습니다 — #%04d", int(job.get("print_no") or 0))
-            return {"state": "sent", "print_no": int(job.get("print_no") or 0), "kind": job.get("kind")}
+            # 사이트의 종류 이름 · 용지 크기는 남긴다 — 중앙이 죽어 이 PC 에서 되찾을 때 줄을 고를 근거 (C-6)
+            return {"state": "sent", "print_no": int(job.get("print_no") or 0), "kind": job.get("kind"),
+                    "site_kind": meta.get("site_kind") or meta.get("kind") or "",
+                    "size_mm": entrusted.size_of(meta.get("tag") or {}), "central_id": now_id or held_for}
         except central.CentralRefused as e:
             if e.status == 409 and e.reason == "before-reset":
                 # 중앙이 초기화되기 전에 이미 받은 장 — 다시 받지 않는다 (번호는 다시 쓰였다)
@@ -543,6 +546,9 @@ def _print_held_here(meta, image_path, link):
             size = img.size
         target, devmode_blob, _how = _route_card(meta.get("printer") or None, meta.get("kind") or None,
                                                  tag.get("width_mm"), tag.get("height_mm"), size)
+        current = _get_outbox().get(meta.get("key") or "") if meta.get("key") else None
+        if current is not None and current.get("state") != "waiting":
+            return None   # 그 사이 정리하고 끄기가 이 장을 중앙에서 돌려받았다 — 그쪽이 뽑는다 (C 끝 검토)
         fd, copy = tempfile.mkstemp(suffix=os.path.splitext(meta.get("filename") or "")[1] or ".png")
         with os.fdopen(fd, "wb") as f, open(image_path, "rb") as src:
             f.write(src.read())

@@ -209,7 +209,8 @@ class CentralPiecesTest(unittest.TestCase):
         with self.assertLogs("app.central", "INFO") as logs:
             self.assertTrue(link.heartbeat_once())
         paths = [c[0][0] for c in link.client.post_json.call_args_list]
-        self.assertEqual(paths, ["/agents/heartbeat", "/print-image/withdraw"])
+        # '빼 달라' 가 신호보다 먼저 — 신호가 이 PC 의 프린터를 살린 뒤면 워커가 이 PC 가 뽑은 장을 다시 넘길 수 있다 (C 끝 검토)
+        self.assertEqual(paths, ["/print-image/withdraw", "/agents/heartbeat"])
         self.assertEqual(list(link.withdraw), [])
         self.assertTrue(any("#0009" in line for line in logs.output))
 

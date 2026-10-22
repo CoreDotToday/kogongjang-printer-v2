@@ -156,6 +156,9 @@ class PrinterAPILauncher:
         self.is_running = False
         self._server_generation = 0
         self.log_queue = queue.Queue()
+        # 링크 · 지시 스레드 → GUI 스레드 (C 끝 검토): 다른 스레드에서 root.after 를 부르면 GUI 스레드가 드라이버 창(모달) 안에
+        # 있는 동안 그 스레드가 막혀 신호가 멈췄다 — 줄에 넣고 GUI 스레드가 100ms 마다 꺼낸다
+        self._gui_calls = queue.Queue()
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.allow_external_var = tk.BooleanVar(value=True)
         self.allow_remote_control_var = tk.BooleanVar(value=False)
@@ -1076,16 +1079,7 @@ class PrinterAPILauncher:
     def _leave_then_stop(self, link):
         from .api import _get_outbox
 
-        try:
-            summary = giveback.leave(link, _get_outbox(),
-                                     progress=lambda text: self._post_central_event("leave", text))
-        except Exception:
-            logger.exception("[중앙제어] 정리하고 끄기 중 예외")
-            summary = None
-        if self.config.get(central.KEY_ENABLED, False):
-            link.leaving = False   # 그 사이 다시 켰다 — 끊지 않는다 (다음 신호가 중앙의 '정리 중' 을 푼다)
-        else:
-            link.stop(timeout=1.0)
+        summary = giveback.turn_off(link, _get_outbox(), progress=lambda text: self._post_central_event("leave", text))
         if summary:
             self._post_central_event("leave", summary.get("text") or "정리하고 끔")
 
@@ -1110,13 +1104,10 @@ class PrinterAPILauncher:
                          + ("연결 키로 곧 다시 붙습니다.\n" if self.central_link.join_key else "곧 새 연결 번호가 뜹니다.\n"))
 
     def _post_central_event(self, kind, value):
-        """링크 스레드 → GUI 스레드. 창이 닫힌 뒤 늦게 끝난 스레드가 부르면 조용히 버린다."""
+        """링크 스레드 → GUI 스레드 (줄로 — 막히지 않는다). 창이 닫힌 뒤 늦게 끝난 스레드가 부르면 조용히 버린다."""
         if getattr(self, "_closing", False):
             return
-        try:
-            self.root.after(0, lambda: self._apply_central_event(kind, value))
-        except (RuntimeError, tk.TclError):
-            pass
+        self._gui_calls.put(lambda: self._apply_central_event(kind, value))
 
     def _apply_central_event(self, kind, value):
         """CentralLink 의 상태 변화를 화면에 (GUI 스레드에서)."""
@@ -1539,10 +1530,19 @@ class PrinterAPILauncher:
         self.start_server()
 
     def update_log(self):
-        """큐에서 로그를 가져와 UI 업데이트"""
+        """큐에서 로그를 가져와 UI 업데이트 — 다른 스레드가 맡긴 화면 일도 여기서 (GUI 스레드)"""
         try:
             while True:
                 self._append_log(self.log_queue.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                call = self._gui_calls.get_nowait()
+                try:
+                    call()
+                except Exception:
+                    logger.exception("화면 일 처리 중 예외")
         except queue.Empty:
             pass
         self.root.after(100, self.update_log)
@@ -1986,36 +1986,46 @@ class PrinterAPILauncher:
         return "set", chosen, devmode.paper_info(printer, chosen)
 
     # -- 중앙의 '드라이버 설정 창 열기' (개편 C-7) -------------------------------------------------
-    def _remote_driver_dialog(self, printer, timeout):
+    def _remote_driver_dialog(self, printer, timeout, paper=""):
         """링크 스레드에서 — GUI 스레드에서 창을 띄우고 끝을 기다린다. 결과 글 (central.CentralLink._do_driver_dialog)."""
         done = threading.Event()
         out = {}
 
         def show():
             try:
-                out["result"] = self._show_driver_dialog(printer, timeout)
+                out["result"] = self._show_driver_dialog(printer, timeout, paper)
             except Exception as e:   # 링크 스레드로 넘겨 '실패' 로 답한다
                 out["error"] = e
             finally:
                 done.set()
-        self.root.after(0, show)
+        self._gui_calls.put(show)
         if not done.wait(timeout + 60):
-            return "closed: 화면이 답하지 않았습니다"
+            # 닫으라고 했는데도 창이 남았다 (드라이버가 WM_CLOSE 를 받지 않음 등) — '닫힘' 이라고 하면 나중에 누른 확인이 아무도 모르게
+            # 저장된다. 아직 열려 있다고 답한다 (C 끝 검토)
+            return f"open: 창이 {int(timeout)}초가 지나도 닫히지 않았습니다 — 그 PC 앞에서 닫으세요"
         if "error" in out:
             raise out["error"]
         return out["result"]
 
-    def _show_driver_dialog(self, printer, timeout):
+    def _show_driver_dialog(self, printer, timeout, paper=""):
         """GUI 스레드 — 이 창을 잠깐 맨 위로(크롬 전체화면 뒤로 숨지 않게) 올리고 그 창을 주인으로 드라이버 창을 연다. 시간 상한이
         지나면 닫는다. 고른 설정은 그 프린터의 줄에, 줄이 없으면 중앙에서 정한 설정으로 따로 (줄을 새로 만들지 않는다)."""
         if self._driver_dialog is not None:
             raise ValueError("다른 드라이버 창이 이미 떠 있습니다 — 먼저 닫으세요")
-        row = next((r for r in self._printer_rows if r["combo"].get().strip() == printer), None)
+        rows = [r for r in self._printer_rows if r["combo"].get().strip() == printer]
+        # 중앙의 지시 인쇄가 쓰는 줄 — 중앙이 정한 용지와 같은 용지의 줄, 없으면 첫 줄 (central.LocalPrinters.devmode_for 와 같게)
+        row = next((r for r in rows if paper and (r.get("paper") or {}).get("name") == paper), rows[0] if rows else None)
         stored = (self.config.get(central.KEY_DRIVER, {}) or {}).get(printer)
         current = row["devmode"] if row else (devmode.decode(stored) if isinstance(stored, str) and stored else None)
-        hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+        get_parent = ctypes.windll.user32.GetParent
+        get_parent.restype = ctypes.c_void_p   # HWND 를 부호 없이 (기본 c_int 는 0x80000000 넘으면 음수)
+        hwnd = get_parent(self.root.winfo_id())
         state = {"closed": False}
         self._driver_dialog = (hwnd, printer, state)
+        try:
+            was_window = self.root.state()   # normal · iconic · withdrawn — 끝나면 되돌린다 (손님 화면 위에 남지 않게)
+        except tk.TclError:
+            was_window = "normal"
 
         def expire():
             state["closed"] = True
@@ -2035,6 +2045,10 @@ class PrinterAPILauncher:
             self._driver_dialog = None
             try:
                 self.root.attributes("-topmost", False)
+                if was_window == "iconic":
+                    self.root.iconify()
+                elif was_window == "withdrawn":
+                    self.root.withdraw()
             except tk.TclError:
                 pass
         if chosen is None:
@@ -2044,9 +2058,14 @@ class PrinterAPILauncher:
         paper = devmode.paper_info(printer, chosen)
         text = devmode.describe(paper)
         if row is not None:
+            before = (row["devmode"], row["paper"])
             row["devmode"], row["paper"] = chosen, paper
             self._refresh_row_summary(row)
-            self._save_printer_row(row)
+            if not self._save_printer_row(row):
+                row["devmode"], row["paper"] = before
+                self._refresh_row_summary(row)
+                raise ValueError("그 줄을 저장하지 못했습니다 (이 PC 화면에 저장 안 한 고친 내용이 있습니다) — 그 PC 의 [속성] 으로 "
+                                 "고르세요")
             where = "row"
         else:
             saved = dict(self.config.get(central.KEY_DRIVER, {}) or {})

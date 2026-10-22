@@ -38,7 +38,7 @@ class DriverDialogTest(unittest.TestCase):
     def test_the_dialog_does_not_hold_the_printers_lane(self):
         started, release = threading.Event(), threading.Event()
 
-        def opener(printer, timeout):
+        def opener(printer, timeout, paper=""):
             started.set()
             release.wait(5)
             return "cancelled"
@@ -50,14 +50,14 @@ class DriverDialogTest(unittest.TestCase):
 
     def test_answers_and_limits(self):
         seen = []
-        self.link.open_driver = lambda printer, timeout: seen.append((printer, timeout)) or "saved:row x"
+        self.link.open_driver = lambda printer, timeout, paper="": seen.append((printer, timeout)) or "saved:row x"
         self.assertEqual(self.link._do_driver_dialog({"printer": "IDP", "timeout": 99999}), "saved:row x")
         self.assertEqual(self.link._do_driver_dialog({"printer": "IDP", "timeout": 1}), "saved:row x")
         self.assertEqual(seen, [("IDP", CentralLink.DRIVER_DIALOG_MAX), ("IDP", 10.0)])
         self.link.open_driver = None
         with self.assertRaises(ValueError):
             self.link._do_driver_dialog({"printer": "IDP"})                    # 화면이 없다
-        self.link.open_driver = lambda printer, timeout: "x"
+        self.link.open_driver = lambda printer, timeout, paper="": "x"
         with mock.patch.object(type(self.link), "forward_only", new_callable=mock.PropertyMock, return_value=True):
             with self.assertRaises(ValueError):
                 self.link._do_driver_dialog({"printer": "IDP"})                # 넘기기만 — 드라이버가 없다

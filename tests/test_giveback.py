@@ -8,6 +8,8 @@
 """
 import os
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -72,7 +74,7 @@ class FakeCentral:
         return b"\x89PNG-card"
 
 
-class GiveBackTest(unittest.TestCase):
+class _Base(unittest.TestCase):
     def setUp(self):
         ledger.forget_folders()
         self.tmp = tempfile.mkdtemp()
@@ -85,7 +87,8 @@ class GiveBackTest(unittest.TestCase):
         patches = [mock.patch.object(giveback.aliases, "load_rows", return_value=ROWS),
                    mock.patch.object(giveback.printing, "printer_exists", return_value=True),
                    mock.patch.object(giveback, "_submit", side_effect=self._submit),
-                   mock.patch.object(giveback.time, "sleep")]
+                   mock.patch.object(giveback.time, "sleep"),
+                   mock.patch.object(giveback, "CALL_TIMEOUT", 0.01)]   # 'leaving 신호가 닿기' 를 기다리지 않게 (가짜 중앙)
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -96,6 +99,8 @@ class GiveBackTest(unittest.TestCase):
         self.link.client.calls.append(("printed", record["print_no"]))
         return f"local-{record['print_no']}"
 
+
+class GiveBackTest(_Base):
     def test_only_cards_this_pc_can_print_on_the_right_paper_are_taken(self):
         self.assertEqual(giveback.route_name(ROWS, PHOTO), "photocard")
         a4 = {**PHOTO, "names": ["a4", "A4", "plan"], "paper_mm": [210.0, 297.0]}
@@ -152,7 +157,7 @@ class GiveBackTest(unittest.TestCase):
         with mock.patch.object(giveback, "resolve_later"):
             giveback.resume(again, lambda: None)
         self.assertEqual(again.get("kb")["state"], "sent")
-        self.assertFalse(os.path.exists(again.image_path("kb")))
+        self.assertTrue(again.get("kb")["kept"])                                # 그림은 맡긴 장으로 남는다 (중앙이 죽으면 되찾게)
         self.assertEqual(again.get("kt")["state"], "local")
         self.assertEqual(self.printed, [(8, b"y")])
 
@@ -180,6 +185,69 @@ class GiveBackTest(unittest.TestCase):
         from app import central
 
         self.assertIn('"leaving": bool(self.leaving)', inspect.getsource(central.CentralLink))
+
+
+class EndReviewTest(_Base):
+    """C 끝 검토에서 찾은 것."""
+
+    def test_take_carries_the_key_and_the_reset_epoch(self):
+        sent = []
+        fake = FakeCentral([card(1)])
+        real = fake.post_json
+
+        def spy(path, payload, timeout=None):
+            if path.endswith("/leave"):
+                return {"cards": [card(1)], "hold_seconds": 120, "epoch": 7}
+            if path.endswith("/return/take"):
+                sent.append(payload)
+            return real(path, payload, timeout)
+        fake.post_json = spy
+        self.link.client = fake
+        giveback.leave(self.link, self.box)
+        self.assertEqual(sent, [{"print_no": 1, "job_key": "k1", "epoch": 7}])
+
+    def test_a_card_finished_by_the_resolver_meanwhile_is_not_printed_again(self):
+        self.link.client = FakeCentral([])
+        self.box.keep_returned("k1", b"x", {"print_no": 1, "central_id": "C1"})
+        self.box.update("k1", state="taking")
+        self.assertIsNotNone(self.box.update("k1", expect=("taking",), state="taken"))   # 되찾기가 먼저
+        self.assertTrue(giveback.print_taken(self.box, "k1"))
+        self.assertFalse(giveback.print_taken(self.box, "k1"))                  # 두 번째는 넘어가지 않는다
+        self.assertIsNone(self.box.update("k1", expect=("taking",), state="taken"))
+        self.assertEqual(len(self.printed), 1)
+
+    def test_two_turn_offs_do_not_give_back_twice(self):
+        self.link.client = FakeCentral([])
+        calls = []
+        self.link.config.set("central_enabled", False)
+        with mock.patch.object(giveback, "leave", side_effect=lambda *a, **k: calls.append(1) or time.sleep(0.2) or {}),                 mock.patch.object(self.link, "stop", side_effect=lambda timeout=1.0: setattr(self.link, "state", "off")):
+            threads = [threading.Thread(target=giveback.turn_off, args=(self.link, self.box)) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(calls), 1)                                         # 둘째는 첫째가 끝난 뒤 — 이미 끊겨 할 일이 없다
+
+    def test_after_turning_off_a_lost_take_is_checked_read_only(self):
+        self.box.keep_returned("k1", b"x", {"print_no": 1, "central_id": "C1", "job_key": "k1"})
+        self.box.update("k1", state="taking", taking_at=time.time())
+        self.link.state = "off"
+        self.link.client = mock.Mock(token="t")
+        self.link.job_status = mock.Mock(return_value={"status": "done", "central_status": "completed",
+                                                       "printer": f"{self.link.host} (돌려받아 직접 인쇄)"})
+        with mock.patch.object(giveback, "RESOLVE_EVERY", 0):
+            giveback._resolve_loop(self.box, lambda: self.link)
+        self.assertEqual(self.box.get("k1")["state"], "local")                  # take 는 닿았다 — 이 PC 가 뽑는다
+        self.assertEqual([p[0] for p in self.printed], [1])
+
+    def test_a_waiting_outbox_card_the_central_already_has_is_claimed_not_printed_twice(self):
+        self.box.put("k1", b"pic", {"filename": "a.png"})                       # 보낼 줄에서 기다림 (받았을 수도)
+        self.link.client = FakeCentral([card(1)])
+        giveback.leave(self.link, self.box)
+        record = self.box.get("k1")
+        self.assertEqual((record["state"], record["print_no"]), ("local", 1))  # 중앙에서 돌려받아 한 번 — 보낼 줄은 다시 안 뽑는다
+        self.assertEqual(len(self.printed), 1)
+        self.assertEqual(self.box.waiting(), [])
 
 
 class StatusAfterOffTest(unittest.TestCase):

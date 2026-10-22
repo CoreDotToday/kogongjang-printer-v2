@@ -192,7 +192,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 - **실패한 지시**: 신호의 `after` 와 함께 `failed`(그 가운데 실패한 지시)를 싣는다 — 중앙이 결과를 기다리다 '넘긴 것'으로 둔 장이
   나중에 실패하면 중앙이 '완료' 가 아니라 '실패' 로 안다. `failed` 를 `finished` 보다 먼저 적고 `after` 다음에 읽어 틈이 없다
 - **누락 · 두 장 막기**: 지시에 `ack` 가 실려 오면 뽑기 전에 `POST /agents/{host}/ack` — 409 면 버린다(중앙이 이미 다른 프린터로
-  보냄). 끝낸 · 실패한 · 넘기던(spooling) 지시와 '빼 달라' 를 `central_journal.json` 에 남기고 신호에 `boot` · `spooling` 을 싣는다.
+  보냄). 끝낸 · 실패한 · 넘기던(spooling) 지시와 '빼 달라' 를 보낼 줄 폴더(`outbox`)의 `commands.json` 에 남기고(옛 `central_journal.json` 은 처음 켤 때 옮기고 `.bak`) 신호에 `boot` · `spooling` 을 싣는다. 중앙에 보낸 장 · 이 PC 에서 뽑은 장 · 들고 있는 장은 열쇠마다 같은 폴더에 남는다 (`app/ledger.py`).
   지시는 프린터마다 따로 처리(`_lane_loop`). 결과에 실패 단계(`stage`: download · queue · spool)
 - **보낼 줄** (`app/outbox.py`, 설정 옆 `outbox/`): 받았을 수도 있을 때(시간 초과 · 리셋 · 5xx)와 넘기기만 하는 PC 가 중앙에 닿지 않을 때
   카드를 디스크에 들고 같은 `job_key` 로 다시 보낸다. 사이트에는 `job_id: pending-<열쇠>` (200). 프린터가 있는 PC 는 30초 뒤 직접

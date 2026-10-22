@@ -455,7 +455,10 @@ def leave_for_exit(link, box, progress=None):
                 summary = leave(link, box, progress, stop_when=EXIT_NOW.is_set)
             except Exception:
                 logger.exception("[중앙제어] 창을 닫으며 정리하다 예외")
-        link.stop(timeout=3.0)
+        try:
+            link.stop(timeout=3.0)
+        except Exception:   # 끊기가 틀어져도 창은 닫힌다 (부르는 쪽이 닫기를 예약한다 — 예전엔 '정리 중' 에 머물렀다)
+            logger.exception("[중앙제어] 창을 닫으며 연결을 끊다 예외")
         return summary
 
 

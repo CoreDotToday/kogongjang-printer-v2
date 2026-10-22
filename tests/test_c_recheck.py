@@ -214,7 +214,10 @@ from tests.test_giveback import PHOTO, row  # noqa: E402
 class GapTest(_Base):
     def test_a_card_only_the_first_row_would_take_is_not_given_back(self):
         """G2 — 줄에 용지를 정하지 않아 이름 · 크기로 못 고르면 '첫 줄(기본 프린터)' 로 돌려받지 않는다."""
-        bare = [row("포토카드, card", "IDP")]
+        bare = [row("포토카드, card", "IDP")]                                  # 용지를 정하지 않은 줄 하나
+        # 크기만 보낸 A4 — 줄 고르기는 '첫 줄' 로 답한다. 돌려받기는 그 답을 받지 않는다 (포토카드 줄에 A4 를 찍게 된다)
+        self.assertIsNone(giveback.route_name(bare, {**PHOTO, "names": [], "paper_mm": None, "size_mm": "210x297"},
+                                              exists=lambda name: True))
         self.assertIsNone(giveback.route_name(bare, {**PHOTO, "names": ["a4", "plan"], "paper_mm": None, "size_mm": ""},
                                               exists=lambda name: True))
 
@@ -334,3 +337,41 @@ class FakePrinterTest(unittest.TestCase):
             finally:
                 fake_printers.disable()
             self.assertFalse(printing.printer_exists("가짜 프린터 1"))
+
+
+class EmergencyCardChoiceTest(unittest.TestCase):
+    """N9 — 비상용 줄이 켜져 있어도 그 줄에 맞지 않는 장(다른 용지)은 넘기기만 하는 PC 처럼 들고 있는다. 장마다 보지 않으면 줄에
+    드라이버 설정이 없을 때(용지를 모름) 이 PC 의 기본 프린터(PDF 등)로 나갔다."""
+
+    def setUp(self):
+        from app import api, emergency
+
+        self.api, self.emergency = api, emergency
+        tmp = tempfile.mkdtemp()
+        self.box = outbox.Outbox(os.path.join(tmp, "box"), lambda m, p: None)
+        self.card = os.path.join(tmp, "card.png")
+        with open(self.card, "wb") as f:
+            f.write(b"png")
+        row = {"alias": "포토카드, photocard, card", "printer": "옮겨 꽂은 IDP", "devmode": None, "emergency": True,
+               "paper": {"name": "4x6", "width_mm": 101.6, "height_mm": 152.4}, "kind": "photocard"}
+        with emergency._lock:
+            emergency._state["active"] = [row]
+        self.addCleanup(self._clear)
+        self.link = mock.Mock(enabled=True, connected=False, forward_only=True, central_id="C1", host="FWD")
+
+    def _clear(self):
+        with self.emergency._lock:
+            self.emergency._state["active"] = []
+
+    def forward(self, kind, w, h, key):
+        with mock.patch.object(self.api.central, "get_link", return_value=self.link), \
+                mock.patch.object(self.api, "_outbox", self.box), \
+                mock.patch.object(self.api, "_central_id", return_value="C1"):
+            return self.api._forward_to_central(self.card, "card.png", None, kind, "", "",
+                                                {"job_key": key, "width_mm": w, "height_mm": h})
+
+    def test_only_cards_the_emergency_row_fits_print_here(self):
+        self.assertIsNone(self.forward("card", "102", "152", "k1"))            # 포토카드 — 이 PC 에서 (None = 이 PC 의 줄로)
+        held = self.forward("plan", "210", "297", "k2")                        # A4 — 들고 있다가 중앙이 돌아오면 보낸다
+        self.assertTrue(held and held.get("pending"), held)
+        self.assertEqual(self.box.get("k2")["state"], "waiting")

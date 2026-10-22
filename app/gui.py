@@ -913,11 +913,16 @@ class PrinterAPILauncher:
         active, waiting = emergency.active_rows(), emergency.pending()
         if active:
             text = ("비상용 줄 켜짐 — " + ", ".join(f"'{r['printer']}' → {r['kind_label']}" for r in active)
-                    + " (중앙 PC 의 설정 그대로). 이 PC 에서 뽑습니다 — 중앙이 돌아오면 저절로 꺼집니다")
+                    + " (중앙 PC 의 설정 그대로). 이 PC 에서 뽑습니다 — 중앙에 그 종류 프린터가 돌아오면 저절로 꺼집니다")
             color = "#FFA726"
         elif waiting:
             text = "중앙 PC 와 같은 프린터가 이 PC 에 있습니다 — 어느 종류인지 한 번 고르세요 (그 용지가 들어 있는 것)"
             color = "#FFA726"
+        elif not held.get("printers"):
+            # 중앙 PC 의 코어닷프린트가 붙어 있지 않다(그 PC 이름 · 루프백으로) — 사본에 프린터가 없다 (C 재검증: '준비됨' 으로 보였다)
+            text = ("비상용 줄 사본에 중앙 PC 프린터가 없습니다 — 중앙 PC 에서 코어닷프린트를 켜고 중앙제어를 켜 두어야 "
+                    "중앙이 죽었을 때 같은 프린터를 이 PC 에 꽂아 뽑을 수 있습니다")
+            color = "gray"
         else:
             text = (f"비상용 줄 준비됨 — 중앙 PC 프린터 {len(held.get('printers') or [])}대의 설정 사본. 중앙이 "
                     f"{int(emergency.EMERGENCY_AFTER // 60)}분 넘게 안 닿을 때 같은 프린터를 이 PC 에 꽂으면 그 설정으로 뽑습니다 "

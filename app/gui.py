@@ -20,7 +20,8 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, entrusted, fake_printers, firewall
+from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, emergency, entrusted, fake_printers
+from . import firewall
 from . import giveback, infopage
 from . import kiosk, touch
 from . import compose
@@ -737,6 +738,15 @@ class PrinterAPILauncher:
         ctk.CTkButton(self.central_entrusted_frame, text="이 PC 에서 뽑기…", command=self._open_entrusted, font=font,
                       fg_color="#E53935", hover_color="#EF5350", width=130, corner_radius=6).pack(side='right', padx=8, pady=6)
         self._entrusted_anchor = self.central_outbox_label
+        # 비상용 줄 (16-12) — 넘기기만 하는 PC 가 중앙 PC 프린터 설정 사본을 들고 있다가, 중앙이 죽어 같은 프린터를 꽂으면 켠다
+        self.central_emergency_frame = ctk.CTkFrame(frame, fg_color="transparent")
+        self.central_emergency_label = ctk.CTkLabel(
+            self.central_emergency_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray",
+            wraplength=580, justify='left')
+        self.central_emergency_label.pack(fill='x', anchor='w')
+        self.central_emergency_buttons = ctk.CTkFrame(self.central_emergency_frame, fg_color="transparent")
+        self.central_emergency_buttons.pack(fill='x', anchor='w')
+        self._emergency_sig = None
         row3 = ctk.CTkFrame(frame, fg_color="transparent")
         row3.pack(fill='x', padx=10, pady=(0, 8))
         ctk.CTkButton(row3, text="연결 해제", command=self._on_central_forget, font=font,
@@ -887,9 +897,53 @@ class PrinterAPILauncher:
         try:
             self.central_outbox_label.configure(text=text)
             self._refresh_entrusted()
+            self._refresh_emergency()
             self.root.after(5000, self._refresh_outbox_count)
         except (RuntimeError, tk.TclError):
             pass
+
+    def _refresh_emergency(self):
+        """비상용 줄 — 준비됨 · 켜짐 · 종류 고르기 (16-12). 넘기기만 하는 PC 에만 보인다. 확인은 따로 스레드(emergency.start)."""
+        link = self.central_link
+        held = emergency.bundle(self.config) if link and link.forward_only else None
+        if not held:
+            self.central_emergency_frame.pack_forget()
+            self._emergency_sig = None
+            return
+        active, waiting = emergency.active_rows(), emergency.pending()
+        if active:
+            text = ("비상용 줄 켜짐 — " + ", ".join(f"'{r['printer']}' → {r['kind_label']}" for r in active)
+                    + " (중앙 PC 의 설정 그대로). 이 PC 에서 뽑습니다 — 중앙이 돌아오면 저절로 꺼집니다")
+            color = "#FFA726"
+        elif waiting:
+            text = "중앙 PC 와 같은 프린터가 이 PC 에 있습니다 — 어느 종류인지 한 번 고르세요 (그 용지가 들어 있는 것)"
+            color = "#FFA726"
+        else:
+            text = (f"비상용 줄 준비됨 — 중앙 PC 프린터 {len(held.get('printers') or [])}대의 설정 사본. 중앙이 "
+                    f"{int(emergency.EMERGENCY_AFTER // 60)}분 넘게 안 닿을 때 같은 프린터를 이 PC 에 꽂으면 그 설정으로 뽑습니다 "
+                    "(이 PC 에 그 프린터의 드라이버가 깔려 있어야 합니다)")
+            color = "gray"
+        self.central_emergency_label.configure(text=text, text_color=color)
+        sig = repr(waiting)
+        if sig != self._emergency_sig:
+            self._emergency_sig = sig
+            for child in self.central_emergency_buttons.winfo_children():
+                child.destroy()
+            for item in waiting:
+                row = ctk.CTkFrame(self.central_emergency_buttons, fg_color="transparent")
+                row.pack(fill='x', anchor='w', pady=1)
+                ctk.CTkLabel(row, text=f"새 프린터 '{item['printer']}' —", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left')
+                for kind, label in item["kinds"]:
+                    ctk.CTkButton(row, text=label, width=90, corner_radius=6, font=ctk.CTkFont(family="맑은 고딕", size=12),
+                                  command=lambda p=item["printer"], k=kind: self._choose_emergency(p, k)).pack(side='left', padx=3)
+        if not self.central_emergency_frame.winfo_ismapped():
+            self.central_emergency_frame.pack(fill='x', padx=10, pady=(0, 4), after=self._entrusted_anchor)
+
+    def _choose_emergency(self, printer, kind):
+        emergency.choose(printer, kind, self.config)
+        self._append_log(f"[중앙제어] 비상용 줄 — '{printer}' 를 {kind} 로 골랐습니다\n")
+        threading.Thread(target=lambda: emergency.check(self.central_link, self.config), daemon=True,
+                         name="central-emergency-now").start()
 
     def _entrusted_cards(self):
         try:

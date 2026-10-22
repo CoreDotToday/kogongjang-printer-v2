@@ -45,6 +45,7 @@ import urllib.request
 import uuid
 
 from . import VERSION, aliases, pin_join
+from . import emergency  # noqa: E402  (비상용 줄 — 신호에 판, 답의 묶음)
 from .image_cache import ImageCache
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,8 @@ AGENT_VERSION = f"coredot-{VERSION}"
 #: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
 CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
-        "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache", "leave", "return-cards", "driver-dialog")
+        "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache", "leave", "return-cards", "driver-dialog",
+        "emergency-rows")
 HEARTBEAT_SECONDS = 3.0
 #: 중앙제어를 끈 뒤 보기 전용으로 상태를 묻다 실패하면 이만큼(초) 묻지 않는다 — 사이트의 상태 묻기를 붙잡지 않게 (개편 C-5)
 READONLY_RETRY = 15.0
@@ -618,6 +620,8 @@ class LocalPrinters:
                 "jobs": self._jobs(name),
                 "paper": self._current_paper(name, devmode),
                 "papers": self.papers(name),
+                # 드라이버 이름 — 중앙이 넘기기만 하는 PC 에 비상용 줄로 보낸다 (같은 프린터를 옮겨 꽂았나를 이것으로, 16-12)
+                "driver": printing.driver_name(name),
             })
         return mark_configured(out, aliases.load_rows(self.config_get))
 
@@ -918,6 +922,7 @@ class CentralLink:
         self.central_caps = None        # 중앙이 알려 온 기능 (/session 의 caps) — 옛 중앙은 None
         self.images = ImageCache()      # 중앙에 넘긴 장의 그림 — 그 장의 지시가 오면 내려받지 않고 뽑는다 (D1-8)
         self._papers_sent = {}          # 프린터 이름 → (실어 보낸 용지 목록, 때) — 지금 중앙에 (D1-9)
+        self._devmodes_sent = {}        # 프린터 이름 → (실어 보낸 줄의 드라이버 설정 지문, 때) — 비상용 줄 사본 (16-12)
         self._papers_for = None
         self._session_at = 0.0
         self._tls = threading.local()   # 스레드마다 그 스레드의 세대
@@ -1579,6 +1584,7 @@ class CentralLink:
                     if isinstance(p, dict) and p.get("configured") and isinstance(stored.get(p.get("name")), dict):
                         p["row_settings"] = stored[p["name"]]
         printers, papers = self._trim_papers(printers)
+        printers, devmodes = self._attach_devmodes(printers)
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
                    "after": after, "failed": failed, "failed_stage": failed_stage, "spooling": spooling, "acks": True,
@@ -1594,13 +1600,18 @@ class CentralLink:
                    # 판 · 기능 목록 — 중앙이 모르는 지시를 보내지 않게 (판 번호는 개편 동안 그대로라 그것으로는 못 가린다)
                    "caps": list(CAPS),
                    # 정리하고 끄는 중 — 끝까지 싣는다. 싣지 않은 신호(다시 켬)가 중앙의 '정리 중' 을 푼다 (개편 C-5)
-                   "leaving": bool(self.leaving)}
+                   "leaving": bool(self.leaving),
+                   # 넘기기만 하는 PC 가 들고 있는 비상용 줄 묶음의 판 — 중앙의 것과 다르면 답에 새 묶음이 온다 (16-12)
+                   "emergency_rev": emergency.rev(self.config)}
         try:
             reply = self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
             if payload.get("leaving"):
                 self._leaving_sent.set()
             self._papers_sent.update(papers)
+            self._devmodes_sent.update(devmodes)
+            if isinstance(reply, dict) and isinstance(reply.get("emergency"), dict) and self.forward_only:
+                emergency.keep(self.config, reply["emergency"])
             if isinstance(reply, dict) and reply.get("need_papers"):
                 self._papers_sent = {}   # 그 중앙에 용지 목록이 없다 (새로 띄움) — 다음 신호에 다 싣는다
             try:
@@ -1646,6 +1657,37 @@ class CentralLink:
             else:
                 out.append(p)
                 carried[name] = (sig, now)
+        return out, carried
+
+    DEVMODES_EVERY = 600.0
+
+    def _attach_devmodes(self, printers):
+        """프린터 줄의 드라이버 설정(DEVMODE)을 그 프린터에 싣는다 — 중앙이 넘기기만 하는 PC 에 비상용 줄 사본으로 보낸다 (16-12).
+        그 기능을 아는 중앙에만, 바뀌었을 때 · DEVMODES_EVERY 마다만 (수 KB). (보낼 목록, 실은 것)."""
+        if not printers or self.forward_only or not self.central_caps or "emergency-rows" not in self.central_caps:
+            return printers, {}
+        from . import aliases
+
+        rows = aliases.load_rows(self.config.get)
+        now = time.monotonic()
+        carried = {}
+        out = []
+        for p in printers:
+            if not isinstance(p, dict) or not p.get("configured"):
+                out.append(p)
+                continue
+            name = str(p.get("name"))
+            blob = next((r.get("devmode") for r in rows if r.get("printer") == name and r.get("devmode")), None)
+            if not isinstance(blob, str) or not blob:
+                out.append(p)
+                continue
+            sig = str(hash(blob))
+            last = self._devmodes_sent.get(name)
+            if last and last[0] == sig and now - last[1] < self.DEVMODES_EVERY:
+                out.append(p)
+                continue
+            out.append({**p, "devmode": blob})
+            carried[name] = (sig, now)
         return out, carried
 
     def apply_central_rows(self, reply):
@@ -1699,6 +1741,7 @@ class CentralLink:
             self.central_print_via = ""
             self._session_at = 0.0
             self._papers_sent, self._papers_for = {}, None
+            self._devmodes_sent = {}
 
     def _check_central_mode(self):
         """중앙의 구성(프린터가 어디 있나)을 가끔 묻고, 이 PC 의 선택과 안 맞으면 알린다. 옛 중앙은 답하지 않는다."""

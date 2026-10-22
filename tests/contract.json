@@ -396,6 +396,7 @@
     "host",
     "ip",
     "journal_lost",
+    "emergency_rev",
     "leaving",
     "logs",
     "mode",
@@ -454,8 +455,8 @@
         "meaning": "중앙의 '드라이버 설정 창 열기' 지시(driver-dialog · driver-dialog-close) — 이 PC 화면에 그 프린터 드라이버의 인쇄 설정 창을 맨 위로, 시간 상한, 고른 설정은 그 줄에(줄이 없으면 중앙에서 정한 설정으로 따로)"
       },
       "emergency-rows": {
-        "planned": "C",
-        "meaning": "비상용 줄 — 중앙 PC 프린터 설정 사본을 들고 있다가 같은 프린터를 꽂으면 켬"
+        "since": "개편 C",
+        "meaning": "비상용 줄 (16-12) — 프린터를 가진 PC 는 신호에 그 프린터의 드라이버 이름(driver)과 줄의 드라이버 설정(devmode, 바뀔 때 · 가끔)을 싣고, 넘기기만 하는 PC 는 중앙 PC 프린터 설정 사본(답의 emergency)을 들고 있다가 중앙이 3분 넘게 안 닿을 때 같은 드라이버의 프린터를 꽂으면 그 설정으로 켠다 (후보가 여럿이면 화면에서 고름), 중앙이 돌아오면 끈다"
       },
       "claim-direct": {
         "planned": "D",
@@ -522,6 +523,10 @@
       "papers-kept": {
         "since": "개편 D1",
         "meaning": "신호에 papers 를 싣지 않은 프린터는 지난 용지 목록을 그대로 쓴다 — 코어닷프린트는 바뀔 때 · 1분마다만 싣는다. 지난 목록이 없으면 답에 need_papers: true (다음 신호에 다 싣는다)"
+      },
+      "emergency-rows": {
+        "since": "개편 C",
+        "meaning": "비상용 줄 (16-12) — 신호의 driver · devmode 를 받아 두고(드라이버 설정은 따로 print:printer:devmode), 넘기기만 하는 PC 의 신호 답에 중앙 PC 프린터 설정 사본(emergency: rev · kinds · printers)을 싣는다 — PC 가 가진 판(emergency_rev)과 다를 때만"
       },
       "leave": {
         "since": "개편 C",

@@ -18,7 +18,8 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, entrusted, giveback, kiosk, ledger, outbox, printing, routing
+from . import VERSION, aliases, central, compose, devmode, emergency, entrusted, giveback, kiosk, ledger, outbox, printing
+from . import routing
 from . import template as tpl
 from .config import get_config
 from .jobs import PrintJobQueue, QueueFull
@@ -117,7 +118,8 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
     3. 못 정했어도 사이트가 크기를 안 보냈거나 용지를 정한 줄이 하나도 없으면 예전처럼 기본 프린터(첫 줄).
        거절(400)은 크기를 보냈는데 그 크기로 줄을 못 정할 때뿐이다 — 엉뚱한 용지에 찍지 않으려고
     """
-    rows = aliases.load_rows(get_config().get)
+    # 비상용 줄(16-12) — 중앙이 죽어 중앙 PC 의 프린터를 이 PC 에 옮겨 꽂았을 때만 켜진다 (그 설정 그대로)
+    rows = aliases.load_rows(get_config().get) + emergency.active_rows()
     requested = (printer or "").strip()
     requested_error = None
     if requested:
@@ -232,8 +234,8 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
     if link is None or not link.enabled:
         return None
     # '프린터가 중앙 PC 에' — 이 PC 에는 뽑을 프린터가 없다. 중앙에 닿지 않으면 이 PC 의 기본 프린터(PDF 등)로
-    # 잘못 나가지 않게 사이트에 그대로 알린다
-    forward_only = link.forward_only
+    # 잘못 나가지 않게 사이트에 그대로 알린다. 비상용 줄이 켜져 있으면(중앙 PC 프린터를 옮겨 꽂음) 이 PC 에서 뽑는다 (16-12)
+    forward_only = emergency.forward_only(link)
     key = (tag or {}).get("job_key", "")
     held = _get_outbox().get(key) if key else None
     if held is not None:
@@ -371,6 +373,7 @@ def _get_outbox():
             except Exception:
                 logger.exception("[중앙제어] 지난번 돌려받던 장을 이어 보지 못했습니다")
             entrusted.start(_outbox, central.get_link)        # 중앙에 맡긴 장의 '나옴' 을 따라가기 (개편 C-6)
+            emergency.start(central.get_link)                 # 비상용 줄 — 중앙이 죽고 같은 프린터가 꽂혔나 (16-12)
         return _outbox
 
 
@@ -382,7 +385,7 @@ def _hold(tmp_path, filename, printer, kind, name, ref, tag, why, maybe=False):
         # maybe: 중앙이 받았을 수도 있다 — 끝내 못 보내도 '실패' 가 아니라 '모름' (실패로 두면 다시 인쇄를 불러 두 장)
         meta = _get_outbox().put(tag["job_key"], data, {
             "filename": filename or "card.png", "printer": printer or "", "kind": kind or "", "name": name or "",
-            "ref": ref or "", "tag": tag, "forward": bool(link and link.forward_only), "maybe": bool(maybe),
+            "ref": ref or "", "tag": tag, "forward": bool(link and emergency.forward_only(link)), "maybe": bool(maybe),
             "central_id": _central_id(link)})
     except OSError as e:
         raise HTTPException(status_code=503, detail=f"중앙에 닿지 않고 보낼 줄도 쓸 수 없습니다 — {e}")
@@ -449,7 +452,7 @@ def _send_held(meta, image_path):
     """보낼 줄의 한 장 — 중앙에 다시 보내 보고, 프린터가 이 PC 에 있으면 오래 안 될 때 이 PC 에서 뽑는다."""
     link = central.get_link()
     age = _get_outbox().age(meta)
-    forward_only = bool(link.forward_only) if link else bool(meta.get("forward"))
+    forward_only = emergency.forward_only(link) if link else bool(meta.get("forward"))
     retry_later = None
     held_for = meta.get("central_id") or ""
     now_id = _central_id(link)

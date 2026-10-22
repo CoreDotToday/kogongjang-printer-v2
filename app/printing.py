@@ -40,6 +40,28 @@ def get_available_printers():
     return printers
 
 
+_drivers = {}
+
+
+def driver_name(name):
+    """그 프린터의 윈도우 드라이버 이름 (못 읽으면 빈칸) — 비상용 줄이 '같은 프린터' 를 가린다. 5분 동안 기억한다."""
+    import time as _time
+
+    hit = _drivers.get(name)
+    if hit and _time.monotonic() - hit[1] < 300:
+        return hit[0]
+    try:
+        handle = win32print.OpenPrinter(name)
+        try:
+            value = str(win32print.GetPrinter(handle, 2).get("pDriverName") or "")
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception:
+        value = ""
+    _drivers[name] = (value, _time.monotonic())
+    return value
+
+
 def printer_exists(name):
     """해당 이름의 프린터가 설치되어 있는지 확인."""
     return any(p["name"] == name for p in get_available_printers())

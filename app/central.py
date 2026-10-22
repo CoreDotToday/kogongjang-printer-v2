@@ -97,7 +97,7 @@ KEY_URL = "central_url"
 KEY_TOKEN = "central_token"
 KEY_HOST = "central_host"
 KEY_ROLE = "central_role"
-KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (예: K7Q2-M9XA) — 넣으면 번호 없이 붙는다
+KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (예: K7Q2-M9XA-3PTR) — 넣으면 번호 없이 붙는다
 KEY_DEVICE = "device_id"           # 이 PC 의 기기 ID — 같은 이름의 PC 가 둘이어도 중앙이 가린다
 KEY_DEVICE_MACHINE = "device_machine"   # 그 기기 ID 를 만든 PC 의 지문 — 설정째 다른 PC 로 옮기면 다르다 (B6)
 KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, url}} — 행사장을 오가도 다시 붙이지 않게
@@ -283,11 +283,31 @@ def parse_beacon_info(data, sender_ip):
 
 
 def normalize_join_key(text):
-    """'k7q2 m9xa' · 'K7Q2M9XA' → 'K7Q2-M9XA'. 모양이 아니면 빈칸 (중앙과 같은 규칙)."""
+    """'k7q2 m9xa 3ptr' · 'K7Q2M9XA3PTR' → 'K7Q2-M9XA-3PTR' (옛 8글자 키는 'K7Q2-M9XA'). 모양이 아니면 빈칸 (중앙과 같은 규칙)."""
     raw = "".join(c for c in (text or "").upper() if c.isalnum())
-    if len(raw) != 8 or any(c not in JOIN_ALPHABET for c in raw):
+    if len(raw) not in (8, 12) or any(c not in JOIN_ALPHABET for c in raw):
         return ""
-    return f"{raw[:4]}-{raw[4:]}"
+    return "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+#: 서명 열쇠를 늘리는 횟수 — 중앙 agents.PROOF_ROUNDS 와 같아야 한다
+PROOF_ROUNDS = 300_000
+_PROOF_KEYS = {}
+
+
+def proof_key(join_key):
+    """중앙의 서명(proof)을 확인하는 열쇠 — PBKDF2-HMAC-SHA256(연결 키, 'coredot-join:'+중앙 ID, PROOF_ROUNDS) (중앙과 같은 규칙).
+
+    다시 점검(2026-10-22): /central/info 의 서명은 누구나 받아 갈 수 있어, 비밀 4글자 · 늘리지 않은 열쇠면 서명 하나로 0.2초 만에
+    키를 맞혔다. 비밀 8글자 + 늘린 열쇠면 몇 달."""
+    got = _PROOF_KEYS.get(join_key)
+    if got is None:
+        got = hashlib.pbkdf2_hmac("sha256", join_key.encode("utf-8"), f"coredot-join:{join_key[:4]}".encode("utf-8"),
+                                  PROOF_ROUNDS).hex()
+        if len(_PROOF_KEYS) > 16:
+            _PROOF_KEYS.clear()
+        _PROOF_KEYS[join_key] = got
+    return got
 
 
 def pick_central(found, want_id="", remembered=()):
@@ -368,16 +388,17 @@ def clean_row_settings(value):
 def key_change_warning(old_key, new_key, current_central_id, waiting):
     """바꾸기 전 점검 — 다른 중앙의 키로 바꾸는데 보낼 줄에 장이 있으면 물을 말, 아니면 None.
 
-    보낼 줄의 장은 지금 중앙에 보내려다 답을 못 받은 것이다 (받았을 수도 있다). 키를 바꾸면 새 중앙으로 가는데, 옛 중앙이
-    이미 받아 뽑은 장이면 두 장이 된다. 같은 중앙의 키(앞 4자리가 같음 — 키 바꾸기)면 묻지 않는다.
+    보낼 줄의 장은 지금 중앙에 보내려다 답을 못 받은 것이다 (받았을 수도 있다). 키를 바꾸면 그 장들은 새 중앙으로 보내지 않고
+    '모름' 으로 남긴다 (_send_held — 옛 중앙이 이미 받아 뽑았으면 두 장이 되므로). 같은 중앙의 키(앞 4자리가 같음)면 묻지 않는다.
     """
     new_id = normalize_join_key(new_key)[:4]
     old_id = normalize_join_key(old_key)[:4] or (current_central_id or "")
     if not waiting or not new_id or not old_id or new_id == old_id:
         return None
     return (f"보낼 줄에 {waiting}장이 있습니다 — 지금 중앙({old_id})으로 보내려다 답을 못 받은 장입니다.\n\n"
-            f"키를 바꾸면 이 장들은 새 중앙({new_id})으로 갑니다. 옛 중앙이 이미 받아 뽑은 장이면 두 장이 나옵니다.\n"
-            "옛 중앙 대시보드에서 그 장들이 있는지 먼저 보세요.\n\n그래도 바꿀까요?")
+            f"키를 바꾸면 이 장들은 새 중앙({new_id})으로 보내지 않고 '나왔는지 모름' 으로 남깁니다 (옛 중앙이 이미 받아 "
+            "뽑았으면 두 장이 되므로). 옛 중앙 대시보드에서 그 장들이 나왔는지 보고, 안 나온 장만 사이트에서 다시 인쇄하세요.\n\n"
+            "그래도 바꿀까요?")
 
 
 def describe_row_settings(row):
@@ -562,8 +583,10 @@ class LocalPrinters:
             # 가짜 프린터(부하 시험) — 상태 · 대기열은 가짜 대기열에서. 프린터가 없는 PC 에서도 되게 '가짜 프린터 1 · 2' 를 더한다
             names = [e["name"] for e in printing.get_available_printers()]
             names += [n for n in fake_printers.NAMES if n not in names]
+            # 가짜 이름에는 용지를 싣지 않는다 — 중앙이 용지 크기로 포토카드에 저절로 지정해, 행사 중이면 진짜 손님 카드가 가짜로
+            # 갔다 (다시 점검의 리뷰). 부하 시험에서는 대시보드에서 종류를 직접 고른다
             out = [{"name": n, "status": spool.status(n), "jobs": spool.jobs(n),
-                    "paper": dict(fake_printers.PAPER) if n in fake_printers.NAMES else self._current_paper(n, devmode),
+                    "paper": None if n in fake_printers.NAMES else self._current_paper(n, devmode),
                     "papers": self.papers(n)} for n in names]
             out = mark_configured(out, aliases.load_rows(self.config_get))
             for e in out:
@@ -930,9 +953,15 @@ class CentralLink:
         """이 중앙에 붙었던 토큰. ID 없는 옛 중앙이면 마지막 토큰. **모르는 중앙에는 빈칸** — 예전엔 마지막 토큰(다른 중앙의
         것)을 보냈다. 그 중앙이 가짜면 그 토큰으로 진짜 중앙에 이 PC 인 척 붙을 수 있었다 (B6)."""
         if not central_id:
-            return self.config.get(KEY_TOKEN, "") or ""
+            # ID 없는 중앙(2.2.4 전) — 그런 중앙에만 붙어 본 PC 의 전역 토큰. 서명을 확인한 중앙을 아는 PC 는 보내지 않는다
+            # (다시 점검: ID 없이 404 로 답하는 가짜가 신호마다 진짜 중앙의 토큰을 받았다)
+            return "" if self._pinned_any() else (self.config.get(KEY_TOKEN, "") or "")
         known = self._centrals().get(central_id)
         return known["token"] if isinstance(known, dict) and known.get("token") else ""
+
+    def _pinned_any(self):
+        """서명을 확인한 중앙을 하나라도 아나 — 그러면 서명 없는 · ID 없는 중앙은 그 중앙의 흉내일 수 있다."""
+        return any(isinstance(v, dict) and v.get("proof") for v in self._centrals().values())
 
     def _host_for(self, central_id):
         """그 중앙에서 쓰는 이 PC 의 이름 — 그 중앙이 '-2' 를 붙여 줬으면 그것, 아니면 이 PC 의 이름."""
@@ -1106,13 +1135,15 @@ class CentralLink:
                     continue
                 self._unreachable_since = 0.0
                 self._warned.discard("unreachable")
-                if key and not self.central_id:
-                    # 연결 키를 넣었는데 키를 모르는 중앙(ID 없음 — 아주 옛 판, 또는 그런 척하는 기기)이다. 키의 중앙이 아니다.
-                    # 예전엔 연결 번호로 붙었다 — 번호는 신청에 실려 가므로 그 '중앙' 이 같은 네트워크의 다른 기기면 스스로 승인하고
-                    # 이 PC 로 오는 손님 카드를 받아 갔다
+                if not self.central_id and (key or self._pinned_any()):
+                    # ID 없는 중앙(아주 옛 판, 또는 그런 척하는 기기) — 연결 키가 있거나 서명을 확인한 중앙을 아는 PC 에게는 그 중앙이
+                    # 아니다. 예전엔 연결 번호로 붙거나(번호는 신청에 실려 가 가짜가 스스로 승인하면 손님 카드가 그쪽으로) 전역 토큰을
+                    # 보냈다 (다시 점검의 보안 리뷰)
                     self._set_state("fake")
-                    self._warn_once(f"keyless-{url}", f"{url} 의 중앙은 연결 키를 모릅니다(아주 옛 판이거나 다른 기기) — 키의 중앙을 "
-                                                      "다시 찾습니다. 그 중앙에 붙으려면 연결 키를 지우고 연결 번호로 붙으세요")
+                    self._warn_once(f"keyless-{url}", f"{url} 의 중앙은 ID 가 없습니다(아주 옛 판이거나 다른 기기) — "
+                                    + ("키의 중앙을 다시 찾습니다. 그 중앙에 붙으려면 연결 키를 지우고 연결 번호로 붙으세요" if key else
+                                       "이 PC 가 아는 중앙이 아니라 토큰을 보내지 않고 다시 찾습니다. 그 중앙에 붙으려면 [연결 해제] 뒤 "
+                                       "연결 번호로 붙으세요"))
                     self._bad_urls.add(url)
                     self._rediscover = True
                     self._stop.wait(RETRY_SECONDS)
@@ -1180,15 +1211,17 @@ class CentralLink:
             return central_id, True, "elsewhere"   # 서명은 이 PC 가 찾아간 주소의 것이 아니다 — 옮겨 온 서명
         key_ok = None
         if key and central_id and key[:4] == central_id:
-            key_ok = hmac.compare_digest(str(info.get("proof") or ""), central_proof(key, nonce, addr))
+            key_ok = hmac.compare_digest(str(info.get("proof") or ""), central_proof(proof_key(key), nonce, addr))
         if token:
             secret = hashlib.sha256(token.encode("utf-8")).hexdigest()
             expected = central_proof(secret, nonce, f"{self._host_for(central_id)}|{addr}")
             if hmac.compare_digest(str(info.get("token_proof") or ""), expected):
                 self._pin_proof(central_id)
                 if key_ok is False:
-                    self._warn_once(f"key-old-{central_id}", "이 PC 의 연결 키가 중앙의 지금 키와 다릅니다 (중앙에서 키를 바꿨나 봅니다) — "
-                                                             "토큰으로 붙어 있어 그대로 되지만, 새 키를 넣어 두세요")
+                    why = ("중앙을 새 판으로 올려 키가 12글자가 됐습니다" if len(key) == 9   # 'XXXX-XXXX' — 올리기 전 중앙의 키
+                           else "중앙에서 키를 바꿨나 봅니다")
+                    self._warn_once(f"key-old-{central_id}", f"이 PC 의 연결 키가 중앙의 지금 키와 다릅니다 ({why}) — "
+                                                             "토큰으로 붙어 있어 그대로 되지만, 중앙 PC 대시보드 설정 탭의 새 키를 넣어 두세요")
                 return central_id, True, "ok"
             if key_ok is None:
                 return central_id, True, "token-unproven"
@@ -1448,7 +1481,8 @@ class CentralLink:
                    "journal_lost": bool(getattr(self.journal, "lost", False)),
                    "outbox": _outbox_stats(),
                    # 가짜 프린터(부하 시험)면 simulate — 중앙 대시보드에 빨간 띠 (이 PC 로 간 카드는 '완료' 인데 안 나온다)
-                   "mode": "simulate" if _fake_on() else "real",
+                   # 넘기기만 하는 PC 는 뽑지 않는다 — 가짜를 켜도 그 PC 로 가는 카드가 없으니 빨간 띠를 띄우지 않는다
+                   "mode": "simulate" if _fake_on() and not self.forward_only else "real",
                    "logs": logs, "role": self.role, "device_id": self.device_id,
                    # 이 PC 의 시계 — 중앙이 자기 시계와 견줘 틀리면 대시보드에 알린다 (보낼 줄 나이 · 사이트 대장이 이 시계로 잰다)
                    "now": time.time(),

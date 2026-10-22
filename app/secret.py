@@ -18,6 +18,9 @@ _FLAGS = 0x1 | 0x4   # CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE �
 _warned = set()
 
 
+_WARNED = []
+
+
 def available():
     if os.name != "nt":
         return False
@@ -25,6 +28,13 @@ def available():
         import win32crypt  # noqa: F401
         return True
     except ImportError:
+        if not _WARNED:
+            # 윈도우인데 DPAPI 모듈이 없다 — 빌드에서 빠졌다. 감추지 못하고 평문으로 남는다는 것을 한 번 알린다
+            _WARNED.append(1)
+            import logging
+
+            logging.getLogger(__name__).warning("이 PC 범위로 감추기(DPAPI)를 쓰지 못해 중앙 토큰 · 연결 키를 평문으로 둡니다 "
+                                                "— 프로그램을 다시 받으세요")
         return False
 
 

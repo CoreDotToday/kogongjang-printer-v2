@@ -30,6 +30,22 @@ class FirewallTest(unittest.TestCase):
         script = firewall.allow_script([r"C:\O'Brien\central.exe"], [8100], [])
         self.assertIn("'C:\\O''Brien\\central.exe'", script)
 
+    def test_curly_quotes_are_doubled_too(self):
+        """PowerShell 은 ‘ ’ ‚ ‛ 도 작은따옴표로 읽는다 — 예전엔 ' 만 두 번 써, 폴더 이름의 ’ 가 문자열을 끝내 관리자로 아무 명령이나
+        돌릴 수 있었다 (다시 점검의 리뷰)."""
+        for q in "\u2018\u2019\u201a\u201b":
+            self.assertEqual(firewall._q(f"a{q}b"), f"'a{q}{q}b'")
+
+    def test_a_yes_that_left_a_block_rule_is_not_reported_as_open(self):
+        """스크립트는 늘 exit 0 — 방화벽 서비스가 꺼졌거나 보안 프로그램이 막으면 규칙이 안 바뀌어도 '열었습니다' 였다. 다시 읽어 본다."""
+        folder = tempfile.mkdtemp()
+        with mock.patch.object(firewall, "status", return_value={"allow": 0, "block": 1}):
+            ok, message = firewall.allow(folder, [8000], [38000], run_elevated=lambda e, p: 0)
+        self.assertFalse(ok)
+        self.assertIn("막는 규칙", message)
+        with mock.patch.object(firewall, "status", return_value={"allow": 3, "block": 0}):
+            self.assertTrue(firewall.allow(folder, [8000], [38000], run_elevated=lambda e, p: 0)[0])
+
     def test_python_itself_is_never_opened(self):
         folder = tempfile.mkdtemp()
         open(os.path.join(folder, "central.exe"), "wb").close()
@@ -50,7 +66,8 @@ class FirewallTest(unittest.TestCase):
         self.assertTrue(seen["exe"].lower().endswith("powershell.exe"))
         self.assertIn("New-NetFirewallRule", seen["script"])
         seen["code"] = 0
-        self.assertTrue(firewall.allow(tempfile.mkdtemp(), [8000], [38000], run_elevated=elevated)[0])
+        with mock.patch.object(firewall, "status", return_value={"allow": 4, "block": 0}):   # 다시 읽어 확인한다
+            self.assertTrue(firewall.allow(tempfile.mkdtemp(), [8000], [38000], run_elevated=elevated)[0])
 
     def test_status_is_read_from_powershell_json(self):
         self.assertEqual(firewall.status(".", run=lambda s: 'WARNING\n{"allow":4,"block":1}'), {"allow": 4, "block": 1})

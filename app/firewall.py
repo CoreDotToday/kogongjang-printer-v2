@@ -38,7 +38,7 @@ def programs(folder):
 
 
 def _q(text):
-    return "'" + str(text).replace("'", "''") + "'"
+    return elevate.ps_quote(text)
 
 
 def _like(names):
@@ -110,4 +110,10 @@ def allow(folder, tcp_ports, udp_ports, run_elevated=None):
         return False, "관리자 확인에서 [아니요] 를 눌러 방화벽을 열지 못했습니다"
     if code != 0:
         return False, f"방화벽을 열지 못했습니다 (종료 코드 {code})"
+    # 스크립트는 늘 exit 0 — 방화벽 서비스가 꺼졌거나 보안 프로그램이 막으면 규칙이 안 바뀌어도 '열었습니다' 였다 (다시 점검의 리뷰)
+    after = status(folder)
+    if after is not None and after["block"]:
+        return False, f"막는 규칙 {after['block']}개가 남았습니다 — 보안 프로그램(V3 등)이 방화벽을 관리하면 그쪽에서 이 프로그램을 허용하세요"
+    if after is not None and not after["allow"]:
+        return False, "허용 규칙이 만들어지지 않았습니다 — 윈도우 방화벽 서비스가 꺼져 있거나 보안 프로그램이 막았을 수 있습니다"
     return True, "방화벽을 열었습니다 — 다른 키오스크 PC 가 이 PC 에 닿습니다"

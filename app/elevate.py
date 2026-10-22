@@ -50,6 +50,15 @@ def powershell_exe():
                         "powershell.exe")
 
 
+def ps_quote(text):
+    """PowerShell 작은따옴표 문자열 — ' 와, PowerShell 이 같은 것으로 읽는 ‘ ’ ‚ ‛ 를 모두 두 번 쓴다 (다시 점검의 리뷰: ' 만 두 번
+    쓰면 폴더 이름의 ’ 가 문자열을 끝내 관리자로 아무 명령이나 돌릴 수 있었다)."""
+    out = str(text)
+    for q in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        out = out.replace(q, q + q)
+    return "'" + out + "'"
+
+
 def encoded(script):
     """PowerShell -EncodedCommand 값 — 한글 경로 · 따옴표를 그대로 넘기려고 (UTF-16LE base64)."""
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")

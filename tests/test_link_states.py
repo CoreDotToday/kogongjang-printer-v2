@@ -81,7 +81,7 @@ class StatesTest(unittest.TestCase):
         return sum(len(f.joins) for f in self.fakes)
 
     def test_a_wrong_key_is_asked_once_and_then_waits_for_a_new_key(self):
-        cfg, link = self.make(**{KEY_JOIN: "K7Q2-AAAA"})
+        cfg, link = self.make(**{KEY_JOIN: "K7Q2-AAAA-BBBB"})
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "key"))
         time.sleep(0.4)                       # 30초마다 다시 묻던 것 — 여기서는 0.05초마다였을 것

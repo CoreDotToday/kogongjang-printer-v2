@@ -474,7 +474,9 @@ def _held_status(key):
     return {**base, "status": "queued"}
 
 
-_NO_PRINTER_WARNED = set()   # '중앙에 그 종류 프린터 없음' 으로 기다리는 장 — 알림은 한 번
+#: 넘기기 PC 가 '중앙에 그 종류 프린터 없음' 으로 들고 있는 장을 다시 보내는 간격(초) — 예전엔 2초마다 그림 전체를 다시 올려
+#: 행사장 와이파이를 채웠다 (다시 점검의 리뷰)
+NO_PRINTER_RETRY = 20.0
 
 
 def _send_held(meta, image_path):
@@ -482,6 +484,7 @@ def _send_held(meta, image_path):
     link = central.get_link()
     age = _get_outbox().age(meta)
     forward_only = bool(link.forward_only) if link else bool(meta.get("forward"))
+    retry_later = None
     held_for = meta.get("central_id") or ""
     now_id = _central_id(link)
     if held_for and now_id and held_for != now_id:
@@ -512,11 +515,12 @@ def _send_held(meta, image_path):
             if e.no_printer:
                 # 넘기기만 하는 PC — 중앙에 그 종류 프린터가 (지금) 없다. 이 PC 에선 뽑을 수 없으니 들고 있다가 다시 보낸다.
                 # 예전엔 '실패' 로 접었다 — 사이트는 이미 받았다는 답을 받았으므로 조용히 사라졌다 (무선 시험 구성 ④: 운영자가 하나뿐인
-                # 프린터를 잠깐 '사용 안 함' 으로 둔 사이 31장). 그동안 중앙 대시보드엔 '보낼 줄 N장' 으로 보인다
-                if meta.get("key") not in _NO_PRINTER_WARNED:
-                    _NO_PRINTER_WARNED.add(meta.get("key"))
+                # 프린터를 잠깐 '사용 안 함' 으로 둔 사이 31장). 그동안 중앙 대시보드엔 '보낼 줄 N장' 으로 보인다.
+                # NO_PRINTER_RETRY 마다만 다시 보낸다 (그림 전체를 2초마다 올리지 않게), 알림은 그 장마다 한 번
+                if not meta.get("no_printer"):
                     logger.warning("[중앙제어] 중앙에 그 종류 프린터가 없어 보낼 줄에서 기다립니다 — 중앙 대시보드에서 프린터를 "
                                    "지정하면 보냅니다 (%s)", e)
+                retry_later = {"no_printer": True, "next_try": _get_outbox().clock() + NO_PRINTER_RETRY}
                 maybe_now = None
             elif e.maybe_received and not meta.get("maybe"):
                 meta = {**meta, "maybe": True}
@@ -534,6 +538,9 @@ def _send_held(meta, image_path):
             # 중앙이 받았을 수도 있다 — '실패' 로 두면 사이트에서 다시 인쇄해 중앙이 받아 둔 장과 두 장이 된다
             return {"state": "unknown", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않았습니다. 중앙이 이 장을 "
                                                  "받았을 수 있습니다 — 중앙 대시보드에서 확인하고, 없을 때만 다시 인쇄하세요"}
+        if retry_later or meta.get("no_printer"):
+            return {"state": "failed", "error": f"중앙에 이 종류의 프린터가 {int(OUTBOX_MAX_AGE // 60)}분 넘게 지정되지 않아 보내지 "
+                                                "못했습니다 — 중앙 대시보드에서 프린터를 지정한 뒤 다시 인쇄하세요"}
         return {"state": "failed", "error": f"중앙에 {int(OUTBOX_MAX_AGE // 60)}분 넘게 닿지 않아 보내지 못했습니다"}
     # 지난 실행에서 남은 장은 이번 실행에서 중앙에 붙어 볼 틈(OUTBOX_LOCAL_AFTER)을 준 뒤에 — 다시 켜자마자 링크가 붙기 전에
     # 묻지도 않고 뽑으면 중앙이 이미 받아 넘긴 장과 두 장이 됐다
@@ -557,6 +564,8 @@ def _send_held(meta, image_path):
         no_local = {"no_local": True}   # 이 PC 엔 그 용지 프린터가 없다 — 다시 시도하지 않고 중앙이 돌아오길 기다린다
     if maybe_now and no_local:
         return {**maybe_now, **no_local}
+    if retry_later:
+        return {**(no_local or maybe_now or {}), **retry_later}
     return no_local or maybe_now
 
 

@@ -111,3 +111,30 @@ class WiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeNeverTakesRealCardsTest(unittest.TestCase):
+    """다시 점검의 리뷰: 가짜 프린터를 '줄에 있는 프린터 · 4x6 용지' 로 알려, 행사 중앙이 용지 크기로 포토카드에 저절로 지정했다 —
+    진짜 손님 카드가 가짜 프린터로 갔다 (빨간 띠는 떴지만 아무도 고르지 않았다). 넘기기만 하는 PC 는 가짜를 켜도 띠를 띄우지 않는다."""
+
+    def tearDown(self):
+        fake_printers.disable()
+
+    def test_fake_printers_carry_nothing_a_central_could_auto_assign_from(self):
+        fake_printers.enable("1-1", 0, decode=False)
+        printers = central.LocalPrinters(mock.Mock(), mock.Mock(), lambda k, d=None: d)
+        with mock.patch("app.printing.get_available_printers", return_value=[]):
+            report = printers.report()
+        for p in report:
+            self.assertFalse(p.get("paper"))                     # 용지 크기로 저절로 지정되지 않게
+            self.assertNotIn(p.get("alias") or "", ("포토카드", "photocard", "sticker", "a4", "card", "plan"))
+
+    def test_a_forward_only_pc_does_not_raise_the_red_banner(self):
+        fake_printers.enable("1-1", 0, decode=False)
+        link = central.CentralLink(mock.Mock(get=lambda k, d=None: {central.KEY_ROLE: "forward"}.get(k, d)),
+                                   mock.Mock(report=lambda: []))
+        link.client = mock.Mock(target="http://c")
+        link.client.post_json.return_value = {}
+        link._local_ip = lambda: ""
+        link.heartbeat_once()
+        self.assertEqual(link.client.post_json.call_args_list[0][0][1]["mode"], "real")

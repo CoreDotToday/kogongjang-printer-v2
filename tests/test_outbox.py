@@ -100,23 +100,36 @@ class SendHeldTest(unittest.TestCase):
             self.assertEqual(api._send_held(self.meta(1), self.image)["state"], "local")
 
     def test_a_forward_only_pc_holds_a_card_the_central_has_no_printer_for(self):
-        """넘기기만 하는 PC — 다시 보냈더니 중앙이 '그 종류 프린터 없음' (운영자가 하나뿐인 프린터를 잠깐 빼 두었다). 이 PC 에서는
+        """넘기기만 하는 PC — 다시 보냈는데 중앙이 '그 종류 프린터 없음' (운영자가 하나뿐인 프린터를 잠깐 빼 두었다). 이 PC 에서는
         뽑을 수 없다. 예전엔 그 장을 '실패' 로 접고 다시 보내지 않았다 — 사이트는 이미 받았다는 답을 받았으므로, 무선 시험
         (구성 ④, 프린터가 모두 중앙 PC 에)에서 31장이 조용히 사라졌다. 이제 들고 있다가 프린터가 지정되면 보낸다
-        (그동안 중앙 대시보드엔 '보낼 줄 N장' 으로 보인다)."""
+        (그동안 중앙 대시보드엔 '보낼 줄 N장' 으로 보인다). 다시 점검의 리뷰: 2초마다 그림 전체를 다시 올려 행사장 와이파이를
+        채웠다 — NO_PRINTER_RETRY 마다만, 15분 뒤 포기할 때는 '닿지 않았다' 가 아니라 '프린터가 없었다' 로."""
         link = self.link(forward_only=True, error=central.CentralUnavailable("no printer", no_printer=True))
         with mock.patch.object(central, "get_link", return_value=link),                 mock.patch.object(api.jobs, "submit") as submit, self.assertLogs("app.api", "WARNING") as logs:
-            self.assertIsNone(api._send_held(self.meta(5, forward=True), self.image))        # 들고 있다
-            self.assertIsNone(api._send_held(self.meta(10, forward=True), self.image))
+            first = api._send_held(self.meta(5, forward=True), self.image)
+            self.assertNotIn("state", first)                                      # 들고 있다
+            self.assertGreaterEqual(first["next_try"], time.time() + api.NO_PRINTER_RETRY - 1)
+            again = api._send_held({**self.meta(10, forward=True), **first}, self.image)
+            self.assertNotIn("state", again)
             link.forward_print.side_effect = None
             link.forward_print.return_value = {"print_no": 31, "kind": "photocard"}
             self.assertEqual(api._send_held(self.meta(30, forward=True), self.image)["state"], "sent")
-            gave_up = None
             link.forward_print.side_effect = central.CentralUnavailable("no printer", no_printer=True)
-            gave_up = api._send_held(self.meta(api.OUTBOX_MAX_AGE + 1, forward=True), self.image)
+            gave_up = api._send_held({**self.meta(api.OUTBOX_MAX_AGE + 1, forward=True), **first}, self.image)
         submit.assert_not_called()                                               # 이 PC 의 기본 프린터로 새지 않는다
         self.assertEqual(gave_up["state"], "failed")                             # 아주 오래면 그만 (사이트에 실패로)
-        self.assertEqual(sum("프린터가 없어" in line for line in logs.output), 1)   # 알림은 한 번
+        self.assertIn("프린터", gave_up["error"])
+        self.assertEqual(sum("프린터가 없어" in line for line in logs.output), 1)   # 알림은 한 번 (그 장의 기록에 적어 둔다)
+
+    def test_the_outbox_waits_until_the_next_try_time(self):
+        box = outbox.Outbox(self.folder, None)
+        sent = []
+        box.send = lambda m, p: sent.append(m["key"]) or {"next_try": time.time() + 60}
+        box.put("k9", png(), {"filename": "a.png", "tag": {"job_key": "k9"}})
+        box.run_once()
+        box.run_once()
+        self.assertEqual(sent, ["k9"])                                           # 다음 시도 시각 전에는 보내지 않는다
 
     def test_a_refusal_is_final(self):
         link = self.link(error=central.CentralRefused(400, "모르는 종류"))

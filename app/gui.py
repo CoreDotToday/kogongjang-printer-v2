@@ -697,7 +697,7 @@ class PrinterAPILauncher:
         ctk.CTkLabel(row_key, text="연결 키:", font=font).pack(side='left', padx=(0, 4))
         self.central_key_var = tk.StringVar(value=self.config.get(central.KEY_JOIN, "") or "")
         ctk.CTkEntry(row_key, textvariable=self.central_key_var, font=ctk.CTkFont(family="Consolas", size=14),
-                     width=140, placeholder_text="K7Q2-M9XA").pack(side='left', padx=2)
+                     width=170, placeholder_text="K7Q2-M9XA-3PTR").pack(side='left', padx=2)
         ctk.CTkButton(row_key, text="저장", command=self._save_central_key, font=font,
                       fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
         ctk.CTkLabel(row_key, text="중앙 PC 대시보드의 설정 탭에 보이는 키 — 넣으면 번호 없이 붙고, 주소도 저절로 찾습니다",
@@ -810,10 +810,13 @@ class PrinterAPILauncher:
                 "다음에 윈도우가 '이 앱이 디바이스를 변경하도록 허용하시겠어요?' 를 물으면 [예] 를 누르세요."):
             return
         folder = os.path.dirname(os.path.abspath(self.config.path))
-        ok, message = firewall.allow(folder, tcp, udp)
-        self._append_log(f"방화벽 허용: {message}\n")
-        (messagebox.showinfo if ok else messagebox.showwarning)("방화벽 허용", message)
-        self._refresh_firewall_status()
+        self.firewall_label.configure(text="방화벽 여는 중… (윈도우가 [예] 를 물으면 누르세요)", text_color="gray")
+
+        def work():
+            # 뒤에서 — UAC 창과 스크립트가 도는 동안 창이 '응답 없음' 이 되지 않게 (그때 창을 닫으면 키오스크 중계까지 꺼졌다)
+            self._post_central_event("firewall_done", firewall.allow(folder, tcp, udp))
+
+        threading.Thread(target=work, daemon=True, name="firewall-allow").start()
 
     def _open_central_dashboard(self):
         webbrowser.open(self.central_host.dashboard_url if self.central_host else
@@ -889,7 +892,7 @@ class PrinterAPILauncher:
         text = self.central_key_var.get().strip()
         key = central.normalize_join_key(text)
         if text and not key:
-            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA' 처럼 8글자입니다 (영문 대문자 · 숫자).\n"
+            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA-3PTR' 처럼 12글자입니다 (영문 대문자 · 숫자).\n"
                                            "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
             return
         if key == (self.config.get(central.KEY_JOIN, "") or ""):
@@ -934,7 +937,7 @@ class PrinterAPILauncher:
         text = self.central_key_var.get().strip()
         key = central.normalize_join_key(text)
         if text and not key:
-            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA' 처럼 8글자입니다 (영문 대문자 · 숫자).\n"
+            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA-3PTR' 처럼 12글자입니다 (영문 대문자 · 숫자).\n"
                                            "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
             return False
         if key != (self.config.get(central.KEY_JOIN, "") or ""):
@@ -1029,6 +1032,13 @@ class PrinterAPILauncher:
             self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름
         elif kind == "firewall":
             self._show_firewall_status(value)
+        elif kind == "firewall_done":
+            ok, message = value
+            self._append_log(f"방화벽 허용: {message}\n")
+            (messagebox.showinfo if ok else messagebox.showwarning)("방화벽 허용", message)
+            self._refresh_firewall_status()
+        elif kind == "chrome_done":
+            self._chrome_policy_done(*value)
         elif kind == "here":
             state, message = value
             colors = {"running": "#4CAF50", "failed": "#f44336", "restarting": "#FFC107", "off": "gray"}
@@ -2158,10 +2168,13 @@ class PrinterAPILauncher:
         except Exception:
             machine, user = [], []
         wanted = chrome_policy.origins([self.kiosk_url_var.get(), *self._saved_urls])
-        done = [o for o in wanted if o in machine or o in user]
-        if wanted and len(done) == len(wanted):
-            where = "이 PC 전체" if all(o in machine for o in wanted) else "이 사용자"
+        state, where = chrome_policy.effective(machine, user, wanted)
+        if state == "ok":
             text, color = f"미리 허용됨 ({where}) — 키오스크 화면에서 크롬이 묻지 않습니다", "#4CAF50"
+        elif state == "machine-other":
+            # 크롬은 이 PC 전체 목록이 있으면 이 사용자 목록을 보지 않는다 — 예전엔 이때도 초록이었다 (다시 점검의 리뷰)
+            text, color = ("이 PC 전체 설정에 다른 사이트만 있어 크롬이 그것만 봅니다 — 버튼을 눌러 윈도우의 [예] 를 누르세요 "
+                           "(이 사용자 범위로는 안 됩니다)"), "#f44336"
         else:
             text, color = ("처음 키오스크를 열면 크롬이 '로컬 네트워크의 기기 찾기 · 연결' 을 물을 수 있습니다 — 이 버튼으로 "
                            "미리 허용하거나, 화면에서 [허용] 을 누르세요 (안 하면 사이트의 인쇄가 이 프로그램으로 오지 않습니다)"), "gray"
@@ -2182,20 +2195,41 @@ class PrinterAPILauncher:
                 + "\n".join(wanted)
                 + "\n\n다음에 윈도우가 '이 앱이 디바이스를 변경하도록 허용하시겠어요?' 를 물으면 [예] 를 누르세요."):
             return
+        user_ok = True
         try:
             chrome_policy.write_user(wanted)
         except Exception as e:
+            user_ok = False
             logger.warning("크롬 허용을 이 사용자 범위에 넣지 못했습니다: %s", e)
-        ok, message = chrome_policy.write_machine(wanted)
+
+        def work():
+            # 뒤에서 — UAC 창이 떠 있는 동안 창이 '응답 없음' 이 되지 않게
+            ok, message = chrome_policy.write_machine(wanted)
+            self._post_central_event("chrome_done", (ok, message, user_ok, wanted))
+
+        threading.Thread(target=work, daemon=True, name="chrome-policy").start()
+
+    def _chrome_policy_done(self, ok, message, user_ok, wanted):
         self._refresh_chrome_policy_status()
         self._append_log(f"크롬 허용 미리 하기: {', '.join(wanted)} — {message}\n")
         if ok:
             messagebox.showinfo("크롬 허용 미리 하기", f"{message}.\n\n키오스크 화면을 다시 열면 적용됩니다.")
+            return
+        try:
+            machine, user = chrome_policy.describe()
+        except Exception:
+            machine, user = [], []
+        state, _ = chrome_policy.effective(machine, user, wanted)
+        if state == "ok":
+            extra = "이 사용자 범위에는 넣었습니다 — 크롬이 그것을 읽습니다."
+        elif state == "machine-other":
+            extra = "이 PC 전체 설정에 다른 사이트가 있어 크롬이 그것만 봅니다 — 이 버튼을 다시 눌러 [예] 를 누르세요."
+        elif user_ok:
+            extra = "이 사용자 범위에는 넣었습니다 — 그것으로 되는 PC 도 있습니다."
         else:
-            messagebox.showwarning(
-                "크롬 허용 미리 하기",
-                f"{message}.\n\n이 사용자 범위에는 넣었습니다 — 그것으로 되는 PC 도 있습니다. 키오스크 화면에서 크롬이 계속 "
-                "물으면 이 버튼을 다시 눌러 [예] 를 누르거나, 화면에서 [허용] 을 누르세요.")
+            extra = "이 사용자 범위에도 넣지 못했습니다."
+        messagebox.showwarning("크롬 허용 미리 하기",
+                               f"{message}.\n\n{extra} 키오스크 화면에서 크롬이 계속 물으면 화면에서 [허용] 을 누르세요.")
 
     def _open_kiosk_chrome(self):
         """키오스크 모드로 크롬 열기"""

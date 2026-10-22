@@ -12,7 +12,7 @@ from app.central import (CentralLink, KEY_CENTRALS, KEY_HOST, KEY_JOIN, KEY_TOKE
                          parse_beacon_info, pick_central)
 from tests.test_central import FakeCentral, FakeConfig, FakePrinters, http_error, wait_until
 
-KEY = "K7Q2-M9XA"
+KEY = "K7Q2-M9XA-3PTR"
 
 
 class KeyCentral(FakeCentral):
@@ -38,7 +38,7 @@ class KeyCentral(FakeCentral):
                 parts = urllib.parse.urlsplit(self.target)
                 addr = self.addr if self.addr is not None else parts.hostname + (f":{parts.port}" if parts.port else "")
                 info["addr"] = addr
-                info["proof"] = central.central_proof(self.secret, query["nonce"], addr)
+                info["proof"] = central.central_proof(central.proof_key(self.secret), query["nonce"], addr)
                 token = self.host_tokens.get(query.get("host", ""))
                 if token:
                     secret = hashlib.sha256(token.encode()).hexdigest()
@@ -61,8 +61,16 @@ class KeyCentral(FakeCentral):
 
 class PureTest(unittest.TestCase):
     def test_key_and_beacon(self):
-        self.assertEqual(normalize_join_key("k7q2 m9xa"), KEY)
-        self.assertEqual(normalize_join_key("K7Q0M9XA"), "")
+        self.assertEqual(normalize_join_key("k7q2 m9xa 3ptr"), KEY)
+        self.assertEqual(normalize_join_key("K7Q2M9XA3PTR"), KEY)
+        self.assertEqual(normalize_join_key("K7Q0M9XA3PTR"), "")
+        self.assertEqual(normalize_join_key("K7Q2M9XA"), "K7Q2-M9XA")          # 옛 모양 — 모양으로는 읽는다
+
+    def test_the_proof_key_is_stretched_and_the_same_as_the_central(self):
+        """다시 점검(2026-10-22): 서명 하나로 키를 맞혀 보지 못하게 — PBKDF2-HMAC-SHA256(키, 'coredot-join:'+ID, 300000).
+        중앙 agents.proof_key 와 같은 값을 두 저장소가 고정한다."""
+        self.assertEqual(central.PROOF_ROUNDS, 300_000)
+        self.assertEqual(central.proof_key(KEY), "d420b01392dcb8048c4da7b29185db1f12a6dfc02cf8115f04739e84a887544c")
         info = parse_beacon_info(json.dumps({"app": central.DISCOVERY_APP_ID, "port": 8000, "id": "K7Q2",
                                              "name": "3F"}).encode(), "10.0.0.5")
         self.assertEqual(info, {"url": "http://10.0.0.5:8000", "id": "K7Q2", "name": "3F"})
@@ -101,7 +109,7 @@ class JoinTest(unittest.TestCase):
         return cfg, link, events
 
     def test_a_key_joins_without_a_code_and_takes_the_name_the_central_gives(self):
-        cfg, link, events = self.make(**{KEY_JOIN: "k7q2m9xa"})
+        cfg, link, events = self.make(**{KEY_JOIN: "k7q2m9xa3ptr"})
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         self.assertEqual(self.fake.offers, [])                              # 번호를 내지 않았다
@@ -115,7 +123,7 @@ class JoinTest(unittest.TestCase):
         link.stop()
 
     def test_a_wrong_key_does_not_connect(self):
-        cfg, link, _ = self.make(**{KEY_JOIN: "K7Q2-AAAA"})   # 이 중앙의 ID, 비밀만 틀림
+        cfg, link, _ = self.make(**{KEY_JOIN: "K7Q2-AAAA-BBBB"})   # 이 중앙의 ID, 비밀만 틀림
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "key"))
         time.sleep(0.2)

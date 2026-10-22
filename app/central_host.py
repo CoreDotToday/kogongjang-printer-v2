@@ -43,6 +43,9 @@ QUICK_DEATH = 60.0         # 이보다 빨리 죽으면 '켜자마자 죽음'
 MAX_QUICK_DEATHS = 5
 STOP_WAIT = 25.0           # 끄기를 부탁한 뒤 기다리는 시간 (Redis 저장 포함)
 GONE_WAIT = 10.0           # 프로세스 나무째 끝낸 뒤 정말 꺼졌는지 기다리는 시간
+BUSY_GRACE = 60.0          # 포트는 쥐었는데 /central/info 가 답하지 않을 때 기다리는 시간 (느린 중앙) — 넘으면 '다른 프로그램'
+#: 중앙이 사람이 껐을 때 데이터 폴더에 남기는 표시 (central_app.STOPPED_MARK) — 이것을 보면 다시 켜지 않는다
+STOPPED_MARK = "stopped.json"
 CHUNK = 256 * 1024
 
 STATE_TEXT = {
@@ -110,6 +113,8 @@ class CentralHost:
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
+        self._spawn_lock = threading.Lock()   # stop() 이 proc 를 읽은 뒤로는 새로 띄우지 않게 (켜는 중에 끄면 주인 없는 central.exe)
+        self._since = 0.0                     # 이번에 띄우거나 이어받은 때 (time.time) — 그 뒤의 '사람이 껐다' 표시만 본다
         self.progress = (0, 0)   # 받는 중 (받은 바이트, 전체)
 
     # -- 경로 ------------------------------------------------------------
@@ -269,10 +274,16 @@ class CentralHost:
 
     # -- 켜고 끄기 ---------------------------------------------------------
     def start(self):
-        """켠다 (뒤에서). 이미 돌고 있으면 그대로."""
+        """켠다 (뒤에서). 이미 돌고 있으면 그대로. 끄고 있던 줄이 아직 살아 있으면 끝나기를 기다린 뒤 새로 (예전엔 그냥 돌아가
+        끈 뒤 다시 켜도 아무 일도 없었다 — 다시 점검의 리뷰)."""
         with self._lock:
             if self._thread and self._thread.is_alive():
-                return
+                if not self._stop.is_set():
+                    return
+                self._thread.join(10.0)
+                if self._thread.is_alive():
+                    logger.warning("[이 PC 를 중앙으로] 끄던 것이 아직 끝나지 않아 다시 켜지 못했습니다 — 잠시 뒤 다시 켜세요")
+                    return
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, daemon=True, name="central-host")
             self._thread.start()
@@ -280,9 +291,23 @@ class CentralHost:
     def _spawn(self):
         os.makedirs(self.data_dir, exist_ok=True)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.proc = self.popen(self.command(), cwd=self.folder, creationflags=flags,
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.adopted = False
+        with self._spawn_lock:
+            if self._stop.is_set():
+                return False   # 받는 사이 꺼 달라고 했다 — 띄우지 않는다
+            self._since = time.time()
+            self.proc = self.popen(self.command(), cwd=self.folder, creationflags=flags,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.adopted = False
+        return True
+
+    def _stopped_by_person(self):
+        """방금 꺼진 것이 사람이 끈 것인가 — 띄운 것은 종료 코드 0, 이어받은 것은 중앙이 남긴 표시(stopped.json, 이번 뒤의 것)."""
+        if self.proc is not None and self.proc.poll() == 0:
+            return True
+        try:
+            return os.path.getmtime(os.path.join(self.data_dir, STOPPED_MARK)) >= self._since - 1
+        except OSError:
+            return False
 
     def _wait_up(self, timeout):
         deadline = time.monotonic() + timeout
@@ -297,25 +322,45 @@ class CentralHost:
     def _run(self):
         quick = 0
         delay = 2.0
+        busy_since = None
         self._set("preparing")
         while not self._stop.is_set():
             started = time.monotonic()
             try:
                 if self.info():
+                    busy_since = None
+                    if not (self.adopted and self.proc is None):
+                        self._since = time.time()
                     self.adopted, self.proc = True, None   # 이미 돌고 있다 — 코어닷프린트만 다시 켠 경우
                     logger.info("[이 PC 를 중앙으로] 포트 %d 에서 이미 도는 중앙을 이어서 지켜봅니다", self.port)
                 else:
                     if _port_busy(self.port):
-                        self._set("failed", f"포트 {self.port} 을 다른 프로그램이 쓰고 있습니다")
-                        return
+                        # 포트는 쥐었는데 답이 없다 — 지켜보던 중앙이 잠깐 느린 것일 수 있다. 예전엔 바로 '다른 프로그램' 으로
+                        # 영영 멈췄다 (다시 점검의 리뷰). 한동안 기다리다 그래도면 그때
+                        busy_since = busy_since or time.monotonic()
+                        if time.monotonic() - busy_since > BUSY_GRACE:
+                            self._set("failed", f"포트 {self.port} 을 다른 프로그램이 쓰고 있습니다")
+                            return
+                        self._set("restarting", "중앙이 답하지 않아 기다리는 중")
+                        self._stop.wait(min(5.0, BUSY_GRACE / 10))
+                        continue
+                    busy_since = None
                     self.ensure_exe()
+                    if self._stop.is_set():
+                        break
                     self._set("starting")
-                    self._spawn()
+                    if not self._spawn():
+                        break
                     if not self._wait_up(START_WAIT):
                         raise RuntimeError("중앙이 답하지 않습니다 — "
                                            f"{os.path.join(self.data_dir, 'logs')} 의 central 로그를 보세요")
                 self._set("running")
                 self._watch()
+                if not self._stop.is_set() and self._stopped_by_person():
+                    # 중앙 화면에서 '중앙 끄기' — 다시 켜지 않는다 (예전엔 2초 뒤 다시 켜, 다른 PC 로 옮기는 중인 옛 중앙이 되살아났다)
+                    self.proc = None
+                    self._set("off", "중앙 화면에서 껐습니다 — 다시 켜려면 '이 PC 를 중앙으로' 를 껐다 켜세요")
+                    return
             except (CentralMissing, CentralBadFile) as e:
                 self._set("failed", str(e))
                 return
@@ -352,6 +397,8 @@ class CentralHost:
         """끈다 — 중앙에 끄기를 부탁하고(Redis 저장) 기다린다. 안 꺼지면 끝낸다. 꺼졌으면 True."""
         self._set("stopping")
         self._stop.set()
+        with self._spawn_lock:
+            pass   # 띄우는 중이었으면 끝날 때까지 — 이 뒤로는 새로 띄우지 않는다 (_spawn 이 _stop 을 본다)
         try:
             req = urllib.request.Request(self.url + "/admin/shutdown?force=true", data=b"", method="POST")
             urllib.request.urlopen(req, timeout=5).close()

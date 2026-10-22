@@ -180,7 +180,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 - **연결 번호**: 토큰이 없으면 4자리 번호가 화면(중앙제어 탭·상태 줄)에 뜨고 중앙에 알려진다. 운영자가 중앙 대시보드의
   '키오스크 PC' 에서 이 PC 를 고르고 번호를 치면 이 PC 만의 토큰이 `config.json` `central_token` 에 저장된다.
   중앙이 연결을 해제하면(401) 토큰을 버리고 다시 번호를 띄운다. (API 키 `central_api_key` 는 없앴다 — 적혀 있어도 읽지 않는다)
-- **연결 키** (`central_join_key`, 중앙 대시보드 설정 탭 PC 칸의 `XXXX-XXXX`): 넣어 두면 번호 없이 `POST /agents/join` 으로 붙는다.
+- **연결 키** (`central_join_key`, 중앙 대시보드 설정 탭 PC 칸의 `XXXX-XXXX-XXXX` 12글자 — 2.2.5 이하 중앙의 8글자 키는 그 중앙을 이 판으로 켜면 바뀐다): 넣어 두면 번호 없이 `POST /agents/join` 으로 붙는다.
   프린터 위치와 상관없이 같은 키. 앞 4자리는 중앙 ID — 주소가 비었거나 저장된 주소에 `REDISCOVER_SECONDS`(45초) 넘게 닿지 않으면
   방송에서 **그 ID 의 중앙**을 골라 붙고 주소를 바꿔 둔다 (다른 중앙이 함께 방송해도 섞이지 않는다). 토큰은 중앙 ID 별로
   `central_tokens` 에. 거절은 중앙이 알려 주는 이유(`X-Central-Reason`)대로 — 틀린 키는 상태 '연결 키 확인 필요' 로 한 번만 묻고
@@ -274,7 +274,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | `central_token` | str | "" | 연결 번호로 받은 이 PC 의 토큰 — 프로그램이 저장·삭제한다 (다른 PC 로 복사하면 거절됨) |
 | `central_host` | str | 컴퓨터 이름 | 중앙에 보이는 이 PC 이름 (영문·숫자·-·_, 32자). 같은 이름이 이미 있으면 중앙이 준 이름(`-2`)으로 바뀐다 |
 | `central_role` | str | `agent` | 프린터 위치 — `agent` 이 PC 에 · `forward` 중앙 PC 에 (넘기기만) |
-| `central_join_key` | str | "" | 연결 키 `XXXX-XXXX` — 중앙 대시보드 설정 탭에 보이는 것 |
+| `central_join_key` | str | "" | 연결 키 `XXXX-XXXX-XXXX` — 중앙 대시보드 설정 탭에 보이는 것 |
 | `device_id` | str | (자동) | 이 PC 의 기기 ID — 프로그램이 만든다. 다른 PC 로 복사하지 말 것 |
 | `central_tokens` | dict | {} | 중앙 ID → {token, host, url} — 프로그램이 저장·삭제한다 |
 

@@ -168,8 +168,10 @@ class Outbox:
 
     # -- 보내기 ---------------------------------------------------------------------
     def run_once(self):
-        """기다리는 장을 오래된 것부터 한 번씩 보내 본다 (시험이 직접 부른다)."""
+        """기다리는 장을 오래된 것부터 한 번씩 보내 본다 (시험이 직접 부른다). 다음 시도 시각(next_try)이 아직이면 건너뛴다."""
         for meta in self.waiting():
+            if float(meta.get("next_try") or 0) > self.clock():
+                continue
             _, image = self._paths(meta["key"])
             if not os.path.exists(image):
                 # 그림이 없다 (지우는 사이 꺼졌던 옛 판) — 보낼 수 없다. 끝을 모르는 장으로 남긴다

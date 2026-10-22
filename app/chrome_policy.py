@@ -6,13 +6,14 @@
 `LocalNetworkAccessAllowedForUrls` 에 사이트 주소를 넣어야 한다:
 
 - 이 사용자 범위(HKCU) — 관리자 권한 없이 바로 넣는다. 크롬이 이 범위를 읽는지는 PC 마다 `chrome://policy` 로 확인
-- 이 PC 전체(HKLM) — 문서에 나온 길. 관리자 권한이 필요해 윈도우가 [예] 를 묻는다 (reg import 를 관리자로 한 번)
+- 이 PC 전체(HKLM) — 문서에 나온 길. 관리자 권한이 필요해 윈도우가 [예] 를 묻는다 (PowerShell 을 관리자로 한 번 — 스크립트는
+  명령줄에 싣는다. 예전엔 .reg 파일을 사용자 임시 폴더에 두어, [예] 를 누르기 전까지 이 PC 의 다른 프로그램이 바꿔치기할 수 있었다)
+
+크롬은 같은 정책이 HKLM 에 있으면 HKCU 를 보지 않는다 (effective) — 이 PC 전체에 다른 주소만 있으면 이 사용자 범위는 소용없다.
 
 이미 들어 있는 주소는 그대로 두고 더한다. 크롬은 정책이 바뀌면 다시 읽지만, 열려 있던 키오스크 화면은 다시 여는 것이 확실하다.
 """
 import logging
-import os
-import tempfile
 import urllib.parse
 
 from . import elevate
@@ -87,35 +88,36 @@ def write_user(wanted, path=POLICY_PATH):
     return values
 
 
-def reg_file_text(values, path=POLICY_PATH):
-    """reg import 로 이 PC 전체(HKLM)에 넣을 .reg 내용 (UTF-16 으로 쓴다)."""
-    def esc(text):
-        return text.replace("\\", "\\\\").replace('"', '\\"')
-
-    lines = ["Windows Registry Editor Version 5.00", "", f"[HKEY_LOCAL_MACHINE\\{path}]"]
-    lines += [f'"{i}"="{esc(v)}"' for i, v in enumerate(values, start=1)]
-    return "\r\n".join(lines) + "\r\n"
+def machine_script(values, path=POLICY_PATH):
+    """관리자로 돌릴 PowerShell — HKLM 에 값 1..N 을 넣는다. 파일을 거치지 않는다 (명령줄에 실어 바꿔치기할 틈이 없다)."""
+    lines = ["$ErrorActionPreference = 'Stop'", f"$p = {elevate.ps_quote('HKLM:' + chr(92) + path)}",
+             "New-Item -Path $p -Force | Out-Null"]
+    lines += [f"Set-ItemProperty -Path $p -Name {elevate.ps_quote(str(i))} -Value {elevate.ps_quote(v)} -Type String"
+              for i, v in enumerate(values, start=1)]
+    return "\r\n".join(lines)
 
 
 def write_machine(wanted, path=POLICY_PATH, run_elevated=None):
-    """이 PC 전체에 넣는다 — 윈도우가 관리자 [예] 를 묻는다. (됐는지, 사람에게 보일 말)."""
+    """이 PC 전체에 넣는다 — 윈도우가 관리자 [예] 를 묻는다. (됐는지, 사람에게 보일 말). 넣은 뒤 다시 읽어 확인한다."""
     values = merged(read(True, path), wanted)
-    fd, reg_path = tempfile.mkstemp(prefix="coredot-chrome-", suffix=".reg")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-16") as f:
-            f.write(reg_file_text(values, path))
-        code = (run_elevated or elevate.run_elevated)(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
-                                                             "reg.exe"), f'import "{reg_path}"')
-    finally:
-        try:
-            os.remove(reg_path)
-        except OSError:
-            pass
+    code = (run_elevated or elevate.run_elevated)(elevate.powershell_exe(), elevate.powershell_args(machine_script(values, path)))
     if code is None:
         return False, "관리자 확인에서 [아니요] 를 눌러 이 PC 전체에는 넣지 못했습니다"
     if code != 0:
-        return False, f"이 PC 전체에 넣지 못했습니다 (reg.exe 종료 코드 {code})"
-    return all(v in read(True, path) for v in wanted), "이 PC 전체에 넣었습니다"
+        return False, f"이 PC 전체에 넣지 못했습니다 (종료 코드 {code})"
+    if not all(v in read(True, path) for v in wanted):
+        return False, "이 PC 전체에 넣었다는 답은 왔지만 다시 읽어 보니 들어 있지 않습니다 (보안 프로그램이 막았을 수 있습니다)"
+    return True, "이 PC 전체에 넣었습니다"
+
+
+def effective(machine, user, wanted):
+    """크롬이 실제로 보는 것으로 — ('ok', 어디) · ('machine-other', '') 이 PC 전체에 다른 주소만 있어 이 사용자 범위는 소용없음 ·
+    ('missing', '') 아직 없음. 크롬은 같은 정책이 HKLM 에 있으면 HKCU 를 합치지 않는다."""
+    if not wanted:
+        return "missing", ""
+    if machine:
+        return ("ok", "이 PC 전체") if all(o in machine for o in wanted) else ("machine-other", "")
+    return ("ok", "이 사용자") if all(o in user for o in wanted) else ("missing", "")
 
 
 def describe():

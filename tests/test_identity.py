@@ -200,7 +200,7 @@ class FakeCentralTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         link.stop()
         self.assertTrue(cfg.get(KEY_CENTRALS)["K7Q2"].get("proof"))
-        KeyCentral.secret = "K7Q2-ZZZZ"          # 중앙이 키를 바꿨다
+        KeyCentral.secret = "K7Q2-ZZZZ-ZZZZ"          # 중앙이 키를 바꿨다
         link2 = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
         joined_before = self.joins()
         self.fakes[-1].host_tokens["KIOSK1-2"] = "tok-key"
@@ -218,6 +218,33 @@ class FakeCentralTest(unittest.TestCase):
             link2.stop()
         self.assertEqual(self.joins(), joined_before)      # 키를 다시 보내지 않았다 — 토큰으로
         self.assertTrue(any("새 키" in line for line in logs.output))
+
+    def test_an_eight_letter_key_from_before_the_central_upgrade_keeps_the_token_and_says_why(self):
+        """중앙을 새 판으로 올리면 연결 키가 12글자로 길어진다 (다시 점검 2026-10-22) — PC 에 남은 8글자 키는 맞지 않지만 토큰 서명이
+        맞으니 그대로 붙고, '중앙을 새 판으로 올려 12글자가 됐다' 고 알린다 ('키를 바꿨나 봅니다' 는 운영자를 헷갈리게 한다)."""
+        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://real"})
+        link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.stop()
+        cfg.set(KEY_JOIN, KEY[:9])                         # 'K7Q2-M9XA' — 올리기 전 중앙의 키를 넣어 둔 PC
+
+        def factory(url, token=""):
+            fake = self.factory(url, token)
+            fake.host_tokens["KIOSK1-2"] = "tok-key"
+            fake.valid_tokens.add("tok-key")
+            return fake
+
+        joined_before = self.joins()
+        link2 = CentralLink(cfg, FakePrinters(), client_factory=factory)
+        with self.assertLogs("app.central", "WARNING") as logs:
+            link2.start()
+            self.assertTrue(wait_until(lambda: link2.state == "connected"))
+            link2.stop()
+        self.assertEqual(self.joins(), joined_before)
+        said = " ".join(logs.output)
+        self.assertIn("12글자", said)
+        self.assertNotIn("바꿨나 봅니다", said)
 
 
 class PrivateNetworkTest(unittest.TestCase):
@@ -254,3 +281,51 @@ class PrivateNetworkTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdlessFakeTest(unittest.TestCase):
+    """다시 점검의 보안 리뷰: 진짜 중앙(K7Q2)의 서명을 기억한 PC 가, /central/info 에 404 로 답하는(ID 없는 아주 옛 판인 척하는) 기기를
+    만나면 예전엔 '옛 중앙' 으로 보고 전역 토큰을 신호마다 실어 보냈다 (그 토큰으로 진짜 중앙에 이 PC 인 척). 연결 번호로도 빠지면 안
+    된다 — 번호는 신청에 실려 가 가짜가 스스로 승인하면 손님 카드가 그쪽으로 간다."""
+
+    def setUp(self):
+        central.HEARTBEAT_SECONDS = 0.05
+        central.RETRY_SECONDS = 0.02
+        central.POLL_TIMEOUT = 0.05
+
+    def test_a_pc_that_knows_a_signing_central_sends_nothing_to_an_idless_one(self):
+        from tests.test_central import FakeCentral
+
+        fakes = []
+
+        def factory(url, token=""):
+            fakes.append(FakeCentral(url, token))
+            fakes[-1].valid_tokens.add("tok-real")
+            return fakes[-1]
+
+        cfg = FakeConfig(**{central.KEY_URL: "http://idless", KEY_TOKEN: "tok-real",
+                            KEY_CENTRALS: {"K7Q2": {"token": "tok-real", "host": "KIOSK1", "proof": True}}})
+        link = CentralLink(cfg, FakePrinters(), client_factory=factory)
+        with mock.patch.object(central, "find_centrals", return_value=[]), self.assertLogs("app.central", "WARNING"):
+            link.start()
+            self.assertTrue(wait_until(lambda: "http://idless" in link._bad_urls))
+            link.stop()
+        self.assertTrue(all(not f.heartbeats and not f.offers for f in fakes))
+        self.assertTrue(all(f.token != "tok-real" for f in fakes))
+
+    def test_an_old_pc_that_only_ever_knew_idless_centrals_still_uses_its_token(self):
+        """2.2.4 전의 중앙(ID 없음)에만 붙어 본 PC — 그대로 붙는다 (서명을 확인한 중앙을 모르니 가를 근거가 없다)."""
+        from tests.test_central import FakeCentral
+
+        fakes = []
+
+        def factory(url, token=""):
+            fakes.append(FakeCentral(url, token))
+            fakes[-1].valid_tokens.add("tok-old")
+            return fakes[-1]
+
+        cfg = FakeConfig(**{central.KEY_URL: "http://old", KEY_TOKEN: "tok-old"})
+        link = CentralLink(cfg, FakePrinters(), client_factory=factory)
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.stop()

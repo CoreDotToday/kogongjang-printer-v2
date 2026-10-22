@@ -112,6 +112,9 @@ class KeyChangeTest(unittest.TestCase):
         self.assertIn("3장", message)
         self.assertIn("ABCD", message)
         self.assertIn("WXYZ", message)
+        # 하는 대로 말한다 — 그 장들은 새 중앙으로 가지 않고 '모름' 으로 남는다 (_send_held). 예전 문구는 '새 중앙으로 간다' 였다
+        self.assertIn("보내지 않", message)
+        self.assertNotIn("새 중앙(WXYZ)으로 갑니다", message)
 
     def test_no_question_when_nothing_waits_or_it_is_the_same_central(self):
         self.assertIsNone(central.key_change_warning("ABCD-EFGH", "WXYZ-2345", "ABCD", 0))

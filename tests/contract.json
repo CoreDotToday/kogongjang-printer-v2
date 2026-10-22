@@ -291,7 +291,8 @@
       "before-reset": "409 — 초기화 전에 받은 열쇠",
       "wrong-key": "403 — 연결 키가 틀림",
       "blocked": "403 — 연결 해제된 기기",
-      "locked": "429 — 틀린 키가 많아 잠김"
+      "locked": "429 — 틀린 키가 많아 잠김",
+    "no-device": "400 — 연결 키로 붙는데 기기 ID 가 없음 (옛 프로그램 · 빈 ID — 같은 이름의 PC 를 가로채지 못하게)"
     }
   },
   "other_headers": {
@@ -477,7 +478,7 @@
       },
       "central-proof": {
         "since": "개편 B6",
-        "meaning": "GET /central/info?nonce=&host= 에 addr(그 요청이 닿은 중앙의 주소 — 소켓의 이쪽 끝) · proof(연결 키로 nonce|addr 서명) · token_proof(그 PC 토큰으로 nonce|host|addr 서명) — PC 는 서명이 맞고 addr 가 자기가 찾아간 주소일 때만 키 · 토큰을 보낸다 (가짜 중앙 · 서명을 옮겨 주는 가짜 막기). 키의 ID 로 답하면서 서명이 없는 중앙에는 키를 보내지 않는다"
+        "meaning": "GET /central/info?nonce=&host= 에 addr(그 요청이 닿은 중앙의 주소 — 소켓의 이쪽 끝) · proof(연결 키(12글자 ID-비밀8)를 PBKDF2-SHA256 300000번 늘린 값으로 nonce|addr 서명 — 서명 하나로 키를 맞혀 보지 못하게) · token_proof(그 PC 토큰으로 nonce|host|addr 서명 — 짝이 없는 이름에도 같은 꼴의 가짜 값) — PC 는 서명이 맞고 addr 가 자기가 찾아간 주소일 때만 키 · 토큰을 보낸다 (가짜 중앙 · 서명을 옮겨 주는 가짜 막기). 키의 ID 로 답하면서 서명이 없는 중앙에는 키를 보내지 않는다"
       }
     }
   }

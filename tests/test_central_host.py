@@ -319,9 +319,9 @@ class LifecycleTest(unittest.TestCase):
 
     def test_a_port_taken_by_something_else_is_reported(self):
         host = self.host()
-        with mock.patch.object(central_host, "_port_busy", return_value=True):
+        with mock.patch.object(central_host, "_port_busy", return_value=True), mock.patch.object(central_host, "BUSY_GRACE", 0.3):
             host.start()
-            self.assertTrue(self.wait(lambda: host.state == "failed"))
+            self.assertTrue(self.wait(lambda: host.state == "failed"))   # 한동안 기다린 뒤 (느린 중앙일 수 있다)
         self.assertIn("다른 프로그램", host.message)
 
 
@@ -346,3 +346,83 @@ class LinkTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RestartRulesTest(unittest.TestCase):
+    """다시 점검의 리뷰에서 찾은 것 — 대시보드에서 끈 중앙 · 켜는 중에 끄기 · 다시 켜기 · 느린 중앙."""
+
+    setUp = LifecycleTest.setUp
+    popen = LifecycleTest.popen
+    host = LifecycleTest.host
+    wait = LifecycleTest.wait
+
+    def shutdown_from_dashboard(self):
+        import urllib.request
+
+        req = urllib.request.Request(f"http://127.0.0.1:{self.central.port}/admin/shutdown?force=true", data=b"", method="POST")
+        urllib.request.urlopen(req, timeout=3).close()
+
+    def test_a_central_switched_off_from_its_dashboard_is_not_started_again(self):
+        """대시보드의 '중앙 끄기' — 예전엔 '죽었다' 로 보고 2초 뒤 다시 켜, 다른 PC 로 옮기는 중인 옛 중앙이 되살아났다."""
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+            self.shutdown_from_dashboard()                  # 사람이 껐다 → 종료 코드 0
+            self.assertTrue(self.wait(lambda: host.state == "off"))
+            time.sleep(0.3)
+        self.assertEqual(len(self.procs), 1)
+        self.assertIn("껐", host.message)
+
+    def test_a_stopped_mark_also_counts_for_one_it_only_watched(self):
+        """이어받은(코어닷프린트가 띄우지 않은) 중앙 — 종료 코드를 모르니 중앙이 데이터 폴더에 남긴 표시(stopped.json)를 본다."""
+        self.central.up = True
+        host = self.host()
+        host.start()
+        self.assertTrue(self.wait(lambda: host.running and host.adopted))
+        os.makedirs(host.data_dir, exist_ok=True)
+        with open(os.path.join(host.data_dir, central_host.STOPPED_MARK), "w", encoding="utf-8") as f:
+            f.write('{"by": "대시보드"}')
+        self.central.up = False
+        self.assertTrue(self.wait(lambda: host.state == "off"))
+        self.assertEqual(self.procs, [])
+
+    def test_switching_off_while_it_is_still_starting_leaves_nothing_behind(self):
+        host = self.host()
+        real = host.ensure_exe
+
+        def slow():
+            time.sleep(0.4)
+            return real()
+
+        host.ensure_exe = slow
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            time.sleep(0.1)
+            host.stop(timeout=0.5)
+            time.sleep(0.8)
+        self.assertEqual(self.procs, [])                    # 예전엔 끈 뒤에 띄워 주인 없는 central.exe 가 남았다
+        self.assertEqual(host.state, "off")
+
+    def test_it_can_be_switched_on_again_after_being_switched_off(self):
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+            self.assertTrue(host.stop(timeout=3))
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))   # 예전엔 옛 줄이 살아 있다고 그냥 돌아갔다
+        self.assertEqual(len(self.procs), 2)
+
+    def test_a_slow_central_it_watched_is_waited_for_not_given_up(self):
+        """이어받은 중앙이 몇 번 늦게 답했다 — 예전엔 '포트를 다른 프로그램이 씀' 으로 영영 멈췄다."""
+        self.central.up = True
+        host = self.host()
+        with mock.patch.object(central_host, "BUSY_GRACE", 3.0):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running and host.adopted))
+            self.central.up = False                         # 503 — 포트는 그대로 쥐고 있다
+            time.sleep(0.5)
+            self.assertNotEqual(host.state, "failed")
+            self.central.up = True
+            self.assertTrue(self.wait(lambda: host.running))

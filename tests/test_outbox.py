@@ -38,7 +38,9 @@ class OutboxTest(unittest.TestCase):
         self.assertEqual(sent, [("k1", True)])
         self.assertEqual(again.get("k1")["print_no"], 7)
         self.assertEqual(outbox.Outbox(self.folder, None).get("k1")["state"], "sent")
-        self.assertFalse(any(f.endswith(".bin") for f in os.listdir(self.folder)))   # 보낸 그림은 지운다
+        # 보낸 그림은 '나옴' 을 들을 때까지 남긴다 — 중앙 PC 가 죽으면 이 PC 에서 뽑을 수 있게 (맡긴 장, 개편 C-6. 예전엔 바로 지웠다)
+        self.assertTrue(again.get("k1")["kept"])
+        self.assertEqual([f for f in os.listdir(self.folder) if f.endswith(".bin")], [os.path.basename(again.image_path("k1"))])
 
     def test_a_full_outbox_refuses(self):
         box = outbox.Outbox(self.folder, lambda m, p: None)

@@ -157,8 +157,17 @@ def take_one(link, box, card, name, central_id):
     if current is not None and current.get("state") == "local":
         # 이 열쇠는 이 PC 가 이미 뽑았다 (중앙에 닿지 않아 직접 뽑은 장) — 중앙에서 빼기만 한다. 다시 뽑으면 두 장
         return "here" if _take(link, no) == "taken" else "gone"
+    data = None
+    if current is not None and current.get("kept"):
+        # 맡긴 장의 그림이 이 PC 에 남아 있다 (개편 C-6) — 스티커 20MB 를 다시 받지 않는다
+        try:
+            with open(box.image_path(key), "rb") as f:
+                data = f.read()
+        except OSError:
+            data = None
     try:
-        data = link.client.download(f"/jobs/{no}/image?ret=true", timeout=FETCH_TIMEOUT)
+        if data is None:
+            data = link.client.download(f"/jobs/{no}/image?ret=true", timeout=FETCH_TIMEOUT)
     except urllib.error.HTTPError as e:
         return "gone" if e.code in (403, 404, 410) else "failed"
     except Exception:

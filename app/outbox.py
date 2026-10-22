@@ -13,6 +13,8 @@
 failed(error) · unknown(끝을 모름)
 돌려받기 (개편 C-5, app/giveback.py): back(돌려받을 그림을 받아 둠 — 중앙엔 아직 '가져감' 안 알림) · taking('가져감' 을 보냄,
 답을 모름) · taken(중앙이 가져감을 받음 — 이 PC 에서 뽑을 차례) → local. 그 셋은 하루가 지나도 지우지 않는다 (끝을 봐야 한다).
+맡긴 장 (개편 C-6, app/entrusted.py): 중앙에 보낸(sent) 장의 그림을 '나옴' 을 들을 때까지 남긴다 (kept) — 중앙 PC 가 통째로 죽으면
+운영자가 이 PC 에서 뽑을 수 있게. 이 PC 에서 뽑으면 local + direct (중앙이 돌아오면 '빼 달라').
 """
 import hashlib
 import json
@@ -25,6 +27,8 @@ import time
 logger = logging.getLogger(__name__)
 
 KEEP_DONE_SECONDS = 24 * 3600
+#: 맡긴 장(중앙에 보낸 장)의 그림을 남기는 상한 — 넘으면 오래된 것부터 지운다 (안전망일 뿐이다 — 보낼 줄의 자리를 먹지 않게)
+KEPT_MAX_BYTES = 512 * 1024 * 1024
 #: 돌려받기 중인 상태 — 끝을 보기 전에는 지우지 않는다
 RETURNING = ("back", "taking", "taken")
 MAX_BYTES = 1024 * 1024 * 1024   # 1GB — 스티커 한 장이 20MB 남짓
@@ -198,6 +202,61 @@ class Outbox:
         except OSError:
             pass
 
+    # -- 맡긴 장 (개편 C-6) -----------------------------------------------------------------
+    def keep_image(self, key, data):
+        """중앙에 보낸(sent) 장의 그림을 남긴다 — 이미 있거나 sent 가 아니면 그대로(False). 맡긴 그림이 KEPT_MAX_BYTES 를
+        넘으면 오래된 것부터 지운다."""
+        with self._lock:
+            current = self._items.get(key)
+            if current is None or current.get("state") != "sent" or current.get("kept"):
+                return False
+        _, image = self._paths(key)
+        with open(image, "wb") as f:
+            f.write(data)
+        with self._lock:
+            current = self._items.get(key)
+            if current is None or current.get("state") != "sent":
+                try:
+                    os.remove(image)
+                except OSError:
+                    pass
+                return False
+            current.update(kept=True, kept_at=self.clock(), size=len(data))
+            self._save(current)
+            kept = sorted((m for m in self._items.values() if m.get("kept") and m.get("state") == "sent"),
+                          key=lambda m: float(m.get("kept_at") or 0))
+            total = sum(int(m.get("size") or 0) for m in kept)
+            for old in kept:
+                if total <= KEPT_MAX_BYTES or old["key"] == key:
+                    break
+                total -= int(old.get("size") or 0)
+                self._unkeep(old)
+        return True
+
+    def _unkeep(self, meta):
+        """(잠금 안에서) 맡긴 그림을 지운다 — 기록은 그대로."""
+        try:
+            os.remove(self._paths(meta["key"])[1])
+        except OSError:
+            pass
+        meta.update(kept=False)
+        try:
+            self._save(meta)
+        except OSError:
+            pass
+
+    def unkeep(self, key):
+        with self._lock:
+            meta = self._items.get(key)
+            if meta is not None and meta.get("kept"):
+                self._unkeep(meta)
+
+    def kept(self):
+        """그림을 남긴 기록 — 맡긴 차례대로."""
+        with self._lock:
+            return sorted((dict(m) for m in self._items.values() if m.get("kept")),
+                          key=lambda m: float(m.get("kept_at") or 0))
+
     def returning(self, *states):
         """돌려받기 중인 기록 (states 를 주면 그 상태만) — 받은 차례대로."""
         want = states or RETURNING
@@ -211,9 +270,11 @@ class Outbox:
         if int(print_no or 0) <= 0:
             return None   # 0 = 초기화 전에 받은 장 (번호를 모름)
         with self._lock:
-            # 돌려받은 장(back · taking · taken · 뽑은 local)도 — 사이트는 central-N 으로 계속 묻는다 (개편 C-5)
+            # 돌려받은 장(back · taking · taken · 뽑은 local)과 맡겼다가 이 PC 에서 뽑은 장(direct)도 — 사이트는 central-N 으로
+            # 계속 묻는다 (개편 C-5 · C-6)
             hits = [meta for meta in self._items.values()
-                    if (meta.get("state") == "sent" or meta.get("returned")) and int(meta.get("print_no") or 0) == int(print_no)
+                    if (meta.get("state") == "sent" or meta.get("returned") or meta.get("direct"))
+                    and int(meta.get("print_no") or 0) == int(print_no)
                     and (not central_id or meta.get("central_id") == central_id)]
         # 초기화 뒤엔 번호가 다시 쓰인다 — 같은 (중앙, 번호) 가 둘이면 새 것이 지금 그 번호다
         return dict(max(hits, key=lambda m: float(m.get("created") or 0))) if hits else None
@@ -274,6 +335,10 @@ class Outbox:
                     if current.get("state") != "waiting":
                         current["done_at"] = self.clock()
                         done = True
+                        if current.get("state") == "sent" and int(current.get("print_no") or 0):
+                            # 중앙이 받았다 — 그림은 '나옴' 을 들을 때까지 남긴다 (맡긴 장, 개편 C-6)
+                            current.update(kept=True, kept_at=self.clock())
+                            done = False
                 try:
                     self._save(current)
                 except OSError as e:

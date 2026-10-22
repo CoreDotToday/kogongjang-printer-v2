@@ -20,7 +20,8 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, fake_printers, firewall, giveback, infopage
+from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, entrusted, fake_printers, firewall
+from . import giveback, infopage
 from . import kiosk, touch
 from . import compose
 from . import template as tpl
@@ -720,6 +721,15 @@ class PrinterAPILauncher:
         self.central_outbox_label = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
                                                  text_color="#FFA726")
         self.central_outbox_label.pack(fill='x', padx=10)
+        # 중앙 장애 때 맡긴 장 (개편 C-6) — 중앙에 3분 넘게 닿지 않을 때만 보인다. 운영자가 눌러야 뽑는다
+        self.central_entrusted_frame = ctk.CTkFrame(frame, fg_color="#3a2222", corner_radius=8)
+        self.central_entrusted_label = ctk.CTkLabel(
+            self.central_entrusted_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+            text_color="#FFCDD2", wraplength=430, justify='left')
+        self.central_entrusted_label.pack(side='left', padx=8, pady=6)
+        ctk.CTkButton(self.central_entrusted_frame, text="이 PC 에서 뽑기…", command=self._open_entrusted, font=font,
+                      fg_color="#E53935", hover_color="#EF5350", width=130, corner_radius=6).pack(side='right', padx=8, pady=6)
+        self._entrusted_anchor = self.central_outbox_label
         row3 = ctk.CTkFrame(frame, fg_color="transparent")
         row3.pack(fill='x', padx=10, pady=(0, 8))
         ctk.CTkButton(row3, text="연결 해제", command=self._on_central_forget, font=font,
@@ -869,9 +879,81 @@ class PrinterAPILauncher:
                 if waiting else "")
         try:
             self.central_outbox_label.configure(text=text)
+            self._refresh_entrusted()
             self.root.after(5000, self._refresh_outbox_count)
         except (RuntimeError, tk.TclError):
             pass
+
+    def _entrusted_cards(self):
+        try:
+            from . import api
+            box = api._outbox
+            return entrusted.offer(box, self.central_link) if box is not None and self.central_link else []
+        except Exception:
+            logger.exception("[중앙제어] 맡긴 장을 읽지 못했습니다")
+            return []
+
+    def _refresh_entrusted(self):
+        """중앙에 3분 넘게 닿지 않으면 '중앙에 맡긴 장 N장 — [이 PC 에서 뽑기]' (개편 C-6)."""
+        cards = self._entrusted_cards()
+        if not cards:
+            self.central_entrusted_frame.pack_forget()
+            return
+        handed = sum(1 for c in cards if c["handed"])
+        text = (f"중앙에 {int(entrusted.OUTAGE // 60)}분 넘게 닿지 않습니다 — 중앙에 맡긴 장 {len(cards)}장 "
+                f"(아직 안 나온 장 {len(cards) - handed}" + (f" · 나왔을 수 있는 장 {handed}" if handed else "") + ")")
+        if not any(c["fits"] for c in cards):
+            text += "\n이 PC 에 맞는 프린터 줄이 없습니다 — 프린터를 이 PC 에 연결하고 줄을 만들면 뽑을 수 있습니다 (프린터 위치 '이 PC 에')"
+        self.central_entrusted_label.configure(text=text)
+        if not self.central_entrusted_frame.winfo_ismapped():
+            self.central_entrusted_frame.pack(fill='x', padx=10, pady=(2, 4), after=self._entrusted_anchor)
+            self.central_status_label.configure(text=f"중앙제어: 중앙에 맡긴 장 {len(cards)}장 — 중앙제어 탭", text_color="#f44336")
+
+    def _open_entrusted(self):
+        """맡긴 장 고르기 — 안 나온 장은 골라 두고, 나왔을 수 있는 장(프린터로 넘긴 장)은 고르지 않은 채로."""
+        from . import api
+
+        box = api._outbox
+        cards = self._entrusted_cards()
+        if not cards:
+            messagebox.showinfo("중앙에 맡긴 장", "지금 이 PC 에서 뽑을 맡긴 장이 없습니다 (중앙에 닿았거나 모두 끝났습니다).")
+            return
+        win = ctk.CTkToplevel(self.root)
+        win.title("중앙에 맡긴 장 — 이 PC 에서 뽑기")
+        win.attributes("-topmost", True)
+        ctk.CTkLabel(win, text="중앙에 닿지 않습니다. 고른 장을 이 PC 에서 뽑습니다 — 중앙이 돌아오면 중앙에서 뺍니다.\n"
+                               "'나왔을 수 있음' 은 중앙 PC 프린터 앞에서 안 나온 것을 확인한 뒤에만 고르세요 (두 장이 될 수 있습니다).",
+                     font=ctk.CTkFont(family="맑은 고딕", size=12), wraplength=480, justify='left').pack(padx=14, pady=(14, 8))
+        picks = []
+        for c in cards:
+            var = tk.BooleanVar(value=c["fits"] and not c["handed"])
+            text = f"#{c['print_no']:04d}   " + ("나왔을 수 있음 (중앙이 프린터로 넘긴 장)" if c["handed"] else "아직 안 나옴")
+            if not c["fits"]:
+                text += " — 이 PC 에 맞는 줄 없음"
+            box_ = ctk.CTkCheckBox(win, text=text, variable=var, font=ctk.CTkFont(family="맑은 고딕", size=12))
+            if not c["fits"]:
+                box_.configure(state="disabled")
+            box_.pack(anchor='w', padx=20, pady=2)
+            picks.append((c["key"], var))
+
+        def go():
+            keys = [k for k, v in picks if v.get()]
+            win.destroy()
+            if not keys:
+                return
+            link = self.central_link
+
+            def run():
+                n = entrusted.print_here(box, link, keys)
+                self._post_central_event("notice", f"중앙에 맡긴 장 {n}장을 이 PC 에서 뽑았습니다 — 중앙이 돌아오면 중앙에서 뺍니다")
+            threading.Thread(target=run, daemon=True, name="central-entrusted-print").start()
+
+        row = ctk.CTkFrame(win, fg_color="transparent")
+        row.pack(fill='x', padx=14, pady=(10, 14))
+        ctk.CTkButton(row, text="고른 장 이 PC 에서 뽑기", command=go, fg_color="#E53935", hover_color="#EF5350",
+                      font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left')
+        ctk.CTkButton(row, text="닫기", command=win.destroy, fg_color="gray30", hover_color="gray40",
+                      font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='right')
 
     def _outbox_waiting(self):
         try:
@@ -1058,7 +1140,7 @@ class PrinterAPILauncher:
                 self.tabview.set("중앙제어")
             else:
                 self.central_code_frame.pack_forget()
-        elif kind == "leave":
+        elif kind in ("leave", "notice"):
             self.central_status_label.configure(text=f"중앙제어: {value}", text_color="#FFC107")
             self._append_log(f"[중앙제어] {value}\n")
         elif kind == "url":

@@ -18,7 +18,7 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, giveback, kiosk, ledger, outbox, printing, routing
+from . import VERSION, aliases, central, compose, devmode, entrusted, giveback, kiosk, ledger, outbox, printing, routing
 from . import template as tpl
 from .config import get_config
 from .jobs import PrintJobQueue, QueueFull
@@ -285,7 +285,10 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
         # 이 PC 에서 또 뽑았다 (중앙도 뽑았으면 두 장)
         try:
             _get_outbox().note(key, {"state": "sent", "print_no": print_no, "kind": job.get("kind") or kind or "",
+                                     "site_kind": kind or "", "size_mm": entrusted.size_of(tag),
                                      "filename": filename or "card.png", "central_id": _central_id(link)})
+            # 그림은 '나옴' 을 들을 때까지 디스크에 (맡긴 장 — 중앙 PC 가 죽으면 이 PC 에서 뽑을 수 있게, 개편 C-6). 답을 붙잡지 않게 따로
+            entrusted.keep(_get_outbox(), key, data)
         except OSError as e:
             logger.warning("[중앙제어] 중앙에 보낸 기록을 남기지 못했습니다: %s", e)
     return {
@@ -367,6 +370,7 @@ def _get_outbox():
                 giveback.resume(_outbox, central.get_link)   # 지난번 정리하고 끄다 멈춘 장 (개편 C-5)
             except Exception:
                 logger.exception("[중앙제어] 지난번 돌려받던 장을 이어 보지 못했습니다")
+            entrusted.start(_outbox, central.get_link)        # 중앙에 맡긴 장의 '나옴' 을 따라가기 (개편 C-6)
         return _outbox
 
 
@@ -679,7 +683,7 @@ def get_print_job(job_id: str, key: Optional[str] = None):
         if _outbox is not None:
             # 정리하고 끄며 돌려받은 장 — 이제 이 PC 의 것이다 (중앙은 '완료 — 돌려받아 직접 인쇄') (개편 C-5)
             mine = _outbox.by_print_no(int(number), _central_id(link))
-            if mine is not None and mine.get("returned") and mine.get("state") != "sent":
+            if mine is not None and (mine.get("returned") or mine.get("direct")) and mine.get("state") != "sent":
                 return {**_held_status(mine["key"]), "id": job_id}
         job = link.job_status(int(number), key=_norm_key(key or ""))
         if job is None:

@@ -249,6 +249,10 @@ class PrinterAPILauncher:
             self.central_host.start()
         # 중앙의 [줄로 만들기] — 줄 목록은 화면이 쥐고 있어(저장할 때 통째로 쓴다) 화면이 더한다
         self.central_link.make_row = lambda printer, alias: self._post_central_event("make_row", (printer, alias))
+        # 중앙의 '드라이버 설정 창 열기' (개편 C-7) — 링크 스레드가 부르면 GUI 스레드에서 연다
+        self.central_link.open_driver = self._remote_driver_dialog
+        self.central_link.close_driver = self._remote_close_driver
+        self._driver_dialog = None   # (hwnd, 프린터, 닫혔나 dict) — 지금 떠 있는 원격 드라이버 창
         self.central_host_var.set(self.central_link.host)
         if self.central_enabled_var.get():
             self.central_link.start()
@@ -1980,6 +1984,86 @@ class PrinterAPILauncher:
         if chosen is None:      # 취소
             return None
         return "set", chosen, devmode.paper_info(printer, chosen)
+
+    # -- 중앙의 '드라이버 설정 창 열기' (개편 C-7) -------------------------------------------------
+    def _remote_driver_dialog(self, printer, timeout):
+        """링크 스레드에서 — GUI 스레드에서 창을 띄우고 끝을 기다린다. 결과 글 (central.CentralLink._do_driver_dialog)."""
+        done = threading.Event()
+        out = {}
+
+        def show():
+            try:
+                out["result"] = self._show_driver_dialog(printer, timeout)
+            except Exception as e:   # 링크 스레드로 넘겨 '실패' 로 답한다
+                out["error"] = e
+            finally:
+                done.set()
+        self.root.after(0, show)
+        if not done.wait(timeout + 60):
+            return "closed: 화면이 답하지 않았습니다"
+        if "error" in out:
+            raise out["error"]
+        return out["result"]
+
+    def _show_driver_dialog(self, printer, timeout):
+        """GUI 스레드 — 이 창을 잠깐 맨 위로(크롬 전체화면 뒤로 숨지 않게) 올리고 그 창을 주인으로 드라이버 창을 연다. 시간 상한이
+        지나면 닫는다. 고른 설정은 그 프린터의 줄에, 줄이 없으면 중앙에서 정한 설정으로 따로 (줄을 새로 만들지 않는다)."""
+        if self._driver_dialog is not None:
+            raise ValueError("다른 드라이버 창이 이미 떠 있습니다 — 먼저 닫으세요")
+        row = next((r for r in self._printer_rows if r["combo"].get().strip() == printer), None)
+        stored = (self.config.get(central.KEY_DRIVER, {}) or {}).get(printer)
+        current = row["devmode"] if row else (devmode.decode(stored) if isinstance(stored, str) and stored else None)
+        hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+        state = {"closed": False}
+        self._driver_dialog = (hwnd, printer, state)
+
+        def expire():
+            state["closed"] = True
+            devmode.close_dialogs_of(hwnd)
+        timer = threading.Timer(timeout, expire)
+        timer.daemon = True
+        self._append_log(f"[중앙제어] 중앙의 지시로 {printer} 드라이버 설정 창을 엽니다 — {int(timeout)}초 안에 고르세요\n")
+        try:
+            self.root.deiconify()
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+            self.root.focus_force()
+            timer.start()
+            chosen = devmode.prompt(printer, hwnd, current)
+        finally:
+            timer.cancel()
+            self._driver_dialog = None
+            try:
+                self.root.attributes("-topmost", False)
+            except tk.TclError:
+                pass
+        if chosen is None:
+            why = "closed" if state["closed"] else "cancelled"
+            self._append_log(f"[중앙제어] {printer} 드라이버 창 — {'시간이 지나 · 중앙이 닫음' if state['closed'] else '취소'}\n")
+            return why
+        paper = devmode.paper_info(printer, chosen)
+        text = devmode.describe(paper)
+        if row is not None:
+            row["devmode"], row["paper"] = chosen, paper
+            self._refresh_row_summary(row)
+            self._save_printer_row(row)
+            where = "row"
+        else:
+            saved = dict(self.config.get(central.KEY_DRIVER, {}) or {})
+            saved[printer] = devmode.encode(chosen)
+            self.config.set(central.KEY_DRIVER, saved)
+            where = "central"
+        self._append_log(f"[중앙제어] {printer} 드라이버 설정을 " + ("그 줄에" if where == "row" else "중앙에서 정한 설정으로")
+                         + f" 저장했습니다 — {text}\n")
+        return f"saved:{where} {text}".strip()
+
+    def _remote_close_driver(self, printer):
+        """중앙의 '닫기' — 그 프린터의 원격 드라이버 창이 떠 있으면 닫는다 (취소와 같다)."""
+        current = self._driver_dialog
+        if current is None or (printer and current[1] != printer):
+            return "none"
+        current[2]["closed"] = True
+        return "closed" if devmode.close_dialogs_of(current[0]) else "none"
 
     def _edit_row_properties(self, row):
         """이 줄의 속성 지정 — 이 줄로 들어온 인쇄에만 적용된다. 지정하면 바로 저장한다."""

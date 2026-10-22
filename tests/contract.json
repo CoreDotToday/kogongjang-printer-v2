@@ -362,7 +362,9 @@
   "commands": [
     "print",
     "test-print",
-    "cancel"
+    "cancel",
+    "driver-dialog",
+    "driver-dialog-close"
   ],
   "result_stages": [
     "download",
@@ -448,8 +450,8 @@
         "meaning": "돌려받은 장(그 PC 출신, 아직 안 넘긴 장)을 이 PC 의 맞는 프린터 줄로 — 그림을 받아 디스크에 적고, 뽑기 전에 take"
       },
       "driver-dialog": {
-        "planned": "C",
-        "meaning": "중앙의 '드라이버 설정 창 열기' 지시"
+        "since": "개편 C",
+        "meaning": "중앙의 '드라이버 설정 창 열기' 지시(driver-dialog · driver-dialog-close) — 이 PC 화면에 그 프린터 드라이버의 인쇄 설정 창을 맨 위로, 시간 상한, 고른 설정은 그 줄에(줄이 없으면 중앙에서 정한 설정으로 따로)"
       },
       "emergency-rows": {
         "planned": "C",

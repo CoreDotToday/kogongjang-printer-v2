@@ -188,6 +188,28 @@ def prompt(printer, hwnd=None, current=None):
     return _document_properties(printer, mode, start, hwnd)
 
 
+def close_dialogs_of(owner_hwnd):
+    """그 창이 주인인 대화상자(드라이버 설정 창)를 닫는다 — WM_CLOSE (취소와 같다). 닫으라고 한 창 수.
+
+    DocumentProperties 의 창은 GUI 스레드를 붙잡고 떠 있어 다른 스레드에서 닫는다 — 중앙의 '드라이버 창 열기' 가 아무도 안
+    누르면 영원히 열려 있지 않게 (개편 C-7)."""
+    if os.name != "nt" or not owner_hwnd:
+        return 0
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    found = []
+    proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def visit(hwnd, _lparam):
+        if user32.GetWindow(ctypes.c_void_p(hwnd), 4) == owner_hwnd and user32.IsWindowVisible(ctypes.c_void_p(hwnd)):  # GW_OWNER
+            found.append(hwnd)
+        return True
+    user32.GetWindow.restype = ctypes.c_void_p
+    user32.EnumWindows(proc(visit), None)
+    for hwnd in found:
+        user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, None, None)   # WM_CLOSE
+    return len(found)
+
+
 def create_dc(printer, blob):
     """이 설정을 적용한 프린터 DC 핸들. 호출자가 DeleteDC 해야 한다."""
     _winspool, gdi32 = _libs()

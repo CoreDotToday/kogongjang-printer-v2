@@ -53,7 +53,7 @@ AGENT_VERSION = f"coredot-{VERSION}"
 #: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
 CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
-        "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache", "leave", "return-cards")
+        "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache", "leave", "return-cards", "driver-dialog")
 HEARTBEAT_SECONDS = 3.0
 #: 중앙제어를 끈 뒤 보기 전용으로 상태를 묻다 실패하면 이만큼(초) 묻지 않는다 — 사이트의 상태 묻기를 붙잡지 않게 (개편 C-5)
 READONLY_RETRY = 15.0
@@ -113,6 +113,9 @@ KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, u
 # 중앙이 프린터 줄마다 적어 준 설정 {프린터 이름: {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}}.
 # 중앙을 다른 PC 로 바꾸면 새 중앙이 신호의 printers[].row_settings 로 이것을 받아 같은 설정으로 시작한다 (B4)
 KEY_ROW_SETTINGS = "central_rows"
+#: 중앙의 '드라이버 창 열기' 로 고른 설정 — 프린터 줄이 없는 프린터(중앙이 접혀 있던 프린터를 고른 경우)는 줄을 새로 만들지 않고
+#: 여기 따로 둔다 (개편 C-7 · 16-11 #3 — 줄을 만들면 단독 모드의 줄 고르기가 바뀐다). 중앙의 지시로 그 프린터에 뽑을 때만 쓴다
+KEY_DRIVER = "central_driver_settings"
 KEY_HERE = "central_here"          # 이 PC 를 중앙으로 — 켜면 이 PC 에서 중앙(central.exe)을 함께 켜고 그 중앙에 붙는다
 LOCAL_KEY_SECONDS = 30.0           # 이 PC 중앙의 연결 키를 이만큼마다 다시 묻는다 (키 바꾸기를 따라가게)
 ROW_ASK_AGAIN = 30.0   # 중앙이 [줄로 만들기] 를 되풀이해 보내도 이만큼 안에는 한 번만 만든다 (화면이 줄을 쓰는 사이)
@@ -737,6 +740,10 @@ class LocalPrinters:
         row = next((r for r in rows if paper and r.get("devmode") and (r.get("paper") or {}).get("name") == paper),
                    rows[0] if rows else None)
         blob = devmode.decode(row["devmode"]) if row and row.get("devmode") else None
+        if row is None:
+            # 줄이 없는 프린터 — 중앙의 '드라이버 창 열기' 로 고른 설정 (개편 C-7)
+            stored = (self.config_get(KEY_DRIVER, {}) or {}).get(printer)
+            blob = devmode.decode(stored) if isinstance(stored, str) and stored else None
         if not paper:
             return blob
         match = next((p for p in self.papers(printer) if p["name"] == paper), None)
@@ -916,6 +923,10 @@ class CentralLink:
         self._tls = threading.local()   # 스레드마다 그 스레드의 세대
         # 중앙의 [줄로 만들기] — 화면이 있으면 화면이 줄을 더한다(화면이 줄 목록의 주인). 없으면(시험 · 화면 없이) 설정에 바로
         self.make_row = None            # make_row(printer, alias)
+        # 중앙의 '드라이버 설정 창 열기' (개편 C-7) — 화면이 있으면 화면이 연다. open_driver(printer, timeout) → 결과 글,
+        # close_driver(printer) → 결과 글. 없으면(시험 · 화면 없이) 그 지시는 실패로 답한다
+        self.open_driver = None
+        self.close_driver = None
         self._rows_asked = {}           # 프린터 → 마지막으로 만들려 한 때 (되풀이 막기)
         # 이 PC 를 중앙으로 — 켜져 있으면 저장된 주소 · 키 대신 이 PC 의 중앙(central_host.CentralHost)에 그 키로 붙는다
         self.local = None
@@ -1704,6 +1715,24 @@ class CentralLink:
         if job_key:
             self.journal.note_withdraw(job_key)
 
+    DRIVER_DIALOG_MAX = 600.0
+
+    def _do_driver_dialog(self, command):
+        """중앙의 '드라이버 설정 창 열기' (개편 C-7) — 이 PC 화면에 그 프린터 드라이버의 인쇄 설정 창. 결과 글:
+        saved:row … (그 프린터 줄에 저장) · saved:central … (줄이 없어 따로 저장) · cancelled · closed (시간 상한 · 닫기 지시)."""
+        printer = str(command.get("printer") or "")
+        if self.forward_only:
+            raise ValueError("넘기기만 하는 PC 입니다 — 이 PC 에는 그 프린터의 드라이버가 없습니다")
+        if not printer:
+            raise ValueError("프린터 이름이 없습니다")
+        if self.open_driver is None:
+            raise ValueError("이 PC 에 화면이 없어 드라이버 창을 띄울 수 없습니다")
+        try:
+            timeout = float(command.get("timeout") or 180)
+        except (TypeError, ValueError):
+            timeout = 180.0
+        return self.open_driver(printer, min(max(timeout, 10.0), self.DRIVER_DIALOG_MAX))
+
     def can_leave(self):
         """정리하고 끄기를 할 수 있나 (개편 C-5) — 붙어 있고, 프린터가 이 PC 에 있고, 중앙이 그 기능을 안다고 **알려 왔다**
         (모르는 중앙 · 옛 중앙은 예전처럼 바로 끊는다)."""
@@ -1839,9 +1868,11 @@ class CentralLink:
 
     def _dispatch(self, command):
         """지시를 그 프린터의 줄에. 같은 프린터의 지시는 온 순서대로, 다른 프린터의 지시는 따로 돈다."""
-        if command.get("type") == "cancel":
-            # 지우기는 줄을 기다리지 않는다 — 그 프린터의 줄이 막혀 있을 때 쓰는 것이다
-            threading.Thread(target=self.handle, args=(command,), daemon=True, name="central-cancel").start()
+        if command.get("type") in ("cancel", "driver-dialog", "driver-dialog-close"):
+            # 지우기는 줄을 기다리지 않는다 — 그 프린터의 줄이 막혀 있을 때 쓰는 것이다. 드라이버 창은 사람이 고를 때까지 떠 있다 —
+            # 그 프린터의 인쇄 줄을 붙잡지 않게 따로 (개편 C-7)
+            threading.Thread(target=self.handle, args=(command,), daemon=True,
+                             name=f"central-{command.get('type')}").start()
             return
         printer = str(command.get("printer") or "")
         with self._lanes_lock:
@@ -1891,6 +1922,11 @@ class CentralLink:
                 result = self._do_test_print(command)
             elif kind == "cancel":
                 result = self._do_cancel(command)
+            elif kind == "driver-dialog":
+                result = self._do_driver_dialog(command)
+            elif kind == "driver-dialog-close":
+                printer = str(command.get("printer") or "")
+                result = self.close_driver(printer) if self.close_driver else "none"
             else:
                 raise ValueError(f"모르는 명령: {kind!r}")
             ok, error = True, ""

@@ -33,6 +33,7 @@ class PrintJobQueue:
         self._queue = queue.Queue()
         self._jobs = OrderedDict()   # job_id -> dict
         self._cancelled = set()      # 시작 전에 취소된 job_id — 완료 목록 정리로 기록이 지워져도 찍지 않게
+        self._on_start = {}          # job_id -> 찍기 직전에 부를 것 (돌려받은 장 — 디스크에 '시작함' 을 적는다)
         self._lock = threading.Lock()
         self._thread = None
 
@@ -47,11 +48,13 @@ class PrintJobQueue:
         with self._lock:
             return sum(1 for j in self._jobs.values() if j["status"] == QUEUED)
 
-    def submit(self, path, printer, filename="", devmode_blob=None, offset=None):
+    def submit(self, path, printer, filename="", devmode_blob=None, offset=None, on_start=None):
         """작업을 큐에 넣고 job_id를 반환한다. 대기 상한 초과면 QueueFull (파일은 호출자 소유).
 
         devmode_blob: 이 작업에만 적용할 프린터 드라이버 설정 (용도별 프린터). 없으면 Windows 기본 설정.
         offset: (x, y) px — 중앙제어가 그 프린터에 지정한 위치 보정. 없으면 보정 없음.
+        on_start(job_id): 윈도우에 넘기기 **직전에** (그 작업의 스레드에서, 끝날 때까지 기다린다) — 큐가 메모리에만 있어, 꺼졌다
+        켜진 뒤 '윈도우에 갔을 수 있나' 를 알 수 있게 (C 재검증). 예외는 삼킨다.
         """
         job_id = uuid.uuid4().hex
         with self._lock:
@@ -65,6 +68,8 @@ class PrintJobQueue:
                 "printer": printer,
                 "error": None,
             }
+        if on_start is not None:
+            self._on_start[job_id] = on_start
         self._queue.put((job_id, path, printer, filename, devmode_blob, offset))
         return job_id
 
@@ -100,6 +105,8 @@ class PrintJobQueue:
             except queue.Empty:
                 break
             self._set_status(job_id, ERROR, CANCELLED_MESSAGE)
+            with self._lock:
+                self._on_start.pop(job_id, None)
             self._remove_file(path)
             self._queue.task_done()
             cancelled += 1
@@ -140,9 +147,15 @@ class PrintJobQueue:
             self._cancelled.discard(job_id)
             if not cancelled and job is not None:
                 job["status"] = PRINTING
+            on_start = self._on_start.pop(job_id, None)
         if cancelled:
             self._remove_file(path)   # 기다리는 사이 취소됐다 — 찍지 않는다
             return
+        if on_start is not None:
+            try:
+                on_start(job_id)
+            except Exception:
+                logger.exception("작업 시작 알림 실패 (job %s)", job_id)
         try:
             extra = {}
             if devmode_blob:

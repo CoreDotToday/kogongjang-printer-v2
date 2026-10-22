@@ -396,6 +396,7 @@
     "host",
     "ip",
     "journal_lost",
+    "emergency_kinds",
     "emergency_rev",
     "leaving",
     "logs",
@@ -526,7 +527,7 @@
       },
       "emergency-rows": {
         "since": "개편 C",
-        "meaning": "비상용 줄 (16-12) — 신호의 driver · devmode 를 받아 두고(드라이버 설정은 따로 print:printer:devmode), 넘기기만 하는 PC 의 신호 답에 중앙 PC 프린터 설정 사본(emergency: rev · kinds · printers)을 싣는다 — PC 가 가진 판(emergency_rev)과 다를 때만"
+        "meaning": "비상용 줄 (16-12) — 신호의 driver · devmode 를 받아 두고(드라이버 설정은 따로 print:printer:devmode), 넘기기만 하는 PC 의 신호 답에 중앙 PC 프린터 설정 사본(emergency: rev · kinds · printers)을 싣는다 — PC 가 가진 판(emergency_rev)과 다를 때만. 답에 늘 kinds_ready(지금 뽑을 프린터가 있는 종류)를 싣고, 신호의 emergency_kinds(그 PC 가 비상용 줄로 뽑는 종류) 가운데 중앙이 뽑을 수 없는 종류의 장은 503 no-printer 로 그 PC 에 돌려보낸다 (C 재검증)"
       },
       "leave": {
         "since": "개편 C",

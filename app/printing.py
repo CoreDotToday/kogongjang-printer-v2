@@ -63,7 +63,12 @@ def driver_name(name):
 
 
 def printer_exists(name):
-    """해당 이름의 프린터가 설치되어 있는지 확인."""
+    """해당 이름의 프린터가 설치되어 있는지 확인. 가짜 프린터(부하 시험)를 켜 두었으면 그 이름도 — 인쇄 큐는 그리로 보낸다
+    (C 재검증: 몰라서 가짜 프린터 줄로는 이 PC 에서 뽑지도 · 돌려받지도 못했다)."""
+    from . import fake_printers
+
+    if fake_printers.active() is not None and name in fake_printers.NAMES:
+        return True
     return any(p["name"] == name for p in get_available_printers())
 
 

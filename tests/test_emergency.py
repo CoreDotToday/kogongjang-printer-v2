@@ -46,6 +46,11 @@ class EmergencyTest(unittest.TestCase):
         self.link.central_id = "C1"
         emergency.keep(self.cfg, BUNDLE)
         self.drivers = {"IDP SMART-31": "IDP SMART", "Office EPSON": "EPSON X", "PDF": "Microsoft Print To PDF"}
+        self.plugged = set(self.drivers)                                        # 꽂혀 있는 프린터 (C 재검증)
+        self.papers = {}
+        base = mock.patch.object(emergency.devmode, "default_devmode", return_value=b"default")   # 이 PC 드라이버의 기본 설정
+        base.start()
+        self.addCleanup(base.stop)
         self.addCleanup(lambda: emergency.check(None, self.cfg))
 
     def down(self, seconds):
@@ -53,7 +58,8 @@ class EmergencyTest(unittest.TestCase):
         self.link._last_ok = time.monotonic() - seconds
 
     def check(self):
-        emergency.check(self.link, self.cfg, local=list(self.drivers), driver_of=self.drivers.get)
+        emergency.check(self.link, self.cfg, local=list(self.drivers), driver_of=self.drivers.get,
+                        connected=self.plugged.__contains__, papers_of=lambda name: self.papers.get(name, []))
 
     def test_it_turns_on_only_after_the_central_is_gone_for_a_while(self):
         self.down(30)
@@ -115,6 +121,117 @@ class EmergencyTest(unittest.TestCase):
         out, carried = self.link._attach_devmodes(printers)
         self.assertNotIn("devmode", out[0])                                     # 그대로면 다시 싣지 않는다
         self.assertEqual(carried, {})
+
+
+class EmergencyRecheckTest(unittest.TestCase):
+    """C 재검증 — 유령 큐 · 중앙이 돌아왔는데 그 종류 프린터가 없음 · 맞는 줄이 없는 장 · 용지 · 보정 · 맡긴 장 되찾기."""
+
+    setUp, down, check = EmergencyTest.setUp, EmergencyTest.down, EmergencyTest.check
+
+    def test_a_queue_whose_printer_is_not_plugged_in_is_not_used(self):
+        self.plugged.discard("IDP SMART-31")                                    # USB 를 뽑아도 윈도우에 남는 큐
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        self.check()
+        self.assertEqual(emergency.active_rows(), [])
+
+    def test_it_stays_on_while_the_central_cannot_print_that_kind_and_forgets_the_choice_after(self):
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        emergency.choose("Office EPSON", "a4", self.cfg)
+        self.check()
+        self.assertEqual(sorted(emergency.active_kinds()), ["a4", "photocard"])
+        self.link.state = "connected"
+        self.link._last_ok = time.monotonic()
+        self.link.kinds_ready = {"a4"}                                          # 포토카드 프린터는 이 PC 로 옮겨 꽂았다
+        self.check()
+        self.assertEqual(emergency.active_kinds(), ["photocard"])               # 중앙이 뽑을 수 있는 종류는 다시 넘긴다
+        self.plugged.add("New Printer")
+        self.drivers["New Printer"] = "EPSON X"
+        self.check()
+        self.assertEqual(emergency.active_kinds(), ["photocard"])               # 닿는 동안 새로 켜지 않는다
+        self.link.kinds_ready = {"a4", "photocard"}
+        with self.assertLogs("app.emergency", "WARNING"):
+            self.check()
+        self.assertEqual(emergency.active_rows(), [])
+        self.assertEqual(self.cfg.get(emergency.KEY_CHOICE), {})                # 고른 종류는 이번 일에만
+
+    def test_a_brief_gap_while_kept_on_does_not_turn_it_off(self):
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        self.check()
+        self.link.kinds_ready = set()
+        self.down(20)                                                           # 잠깐 닿았다가 다시 끊김
+        self.check()
+        self.assertEqual(emergency.active_kinds(), ["photocard"])
+
+    def test_a_card_the_emergency_row_does_not_fit_stays_forward_only(self):
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        self.check()
+        self.assertFalse(emergency.forward_only(self.link, "card", None, None))
+        self.assertFalse(emergency.forward_only(self.link, None, "102", "152"))
+        self.assertTrue(emergency.forward_only(self.link, None, "210", "297"))  # A4 — 이 PC 의 기본 프린터로 내보내지 않는다
+        self.assertTrue(emergency.forward_only(self.link, "plan", None, None))
+
+    def test_the_central_pcs_paper_and_offset_come_along(self):
+        bundle = dict(BUNDLE, printers=[dict(BUNDLE["printers"][0], offset=[12, -4])])
+        emergency.keep(self.cfg, bundle)
+        self.papers = {"IDP SMART-31": [{"name": "A4", "id": 9, "width_mm": 210, "height_mm": 297},
+                                        {"name": "4x6", "id": 256, "width_mm": 101.6, "height_mm": 152.4}]}
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        with mock.patch.object(emergency.devmode, "default_devmode", return_value=b"base") as base, \
+                mock.patch.object(emergency.devmode, "with_paper", return_value=b"with-4x6") as paper:
+            self.check()
+            self.check()                                                        # 다음 확인은 그대로 (드라이버를 다시 깨우지 않는다)
+        base.assert_called_once_with("IDP SMART-31")
+        paper.assert_called_once_with(b"base", 256, "4x6")
+        row = emergency.active_rows()[0]
+        self.assertEqual(emergency.devmode.decode(row["devmode"]), b"with-4x6")
+        self.assertEqual(emergency.offset_for("IDP SMART-31"), (12, -4))
+        self.assertIsNone(emergency.offset_for("PDF"))
+
+    def test_a_driver_without_that_paper_name_is_matched_by_the_kinds_size(self):
+        self.papers = {"IDP SMART-31": [{"name": "CR80", "id": 3, "width_mm": 54, "height_mm": 86},
+                                        {"name": "4x6 (10x15cm)", "id": 7, "width_mm": 152.4, "height_mm": 101.6}]}
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        with mock.patch.object(emergency.devmode, "with_paper", return_value=b"p") as paper:
+            self.check()
+        paper.assert_called_once_with(b"default", 7, "4x6 (10x15cm)")
+        self.assertEqual(emergency.active_rows()[0]["paper"]["name"], "4x6 (10x15cm)")
+
+    def test_entrusted_cards_can_use_the_emergency_row(self):
+        from app import entrusted, outbox
+
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        self.check()
+        box = outbox.Outbox(os.path.join(self.tmp, "box"), lambda m, p: None)
+        box.note("k1", {"state": "sent", "print_no": 1, "central_id": "C1", "kind": "photocard", "site_kind": "card",
+                        "size_mm": "102x152", "last_status": "queued"})
+        box.keep_image("k1", b"img")
+        with mock.patch.object(entrusted.aliases, "load_rows", return_value=[]), \
+                mock.patch.object(entrusted, "OUTAGE", 1.0), \
+                mock.patch("app.printing.printer_exists", return_value=True):
+            offered = entrusted.offer(box, self.link)
+        self.assertEqual([(c["print_no"], c["fits"]) for c in offered], [(1, True)])   # 예전엔 '맞는 줄 없음' 으로 잠겼다
+
+    def test_the_heartbeat_says_what_it_prints_and_reads_the_ready_kinds_first(self):
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        self.check()
+        sent = {}
+
+        class Client:
+            target = "http://c"
+
+            def post_json(self, path, payload, timeout=None):
+                sent.update(payload)
+                return {"kinds_ready": ["a4"]}
+
+        self.link.client = Client()
+        self.link.host = "FWD"
+        noted = []
+        real_note = self.link._note
+        self.link._note = lambda ok: noted.append(set(self.link.kinds_ready or ())) or real_note(ok)
+        with mock.patch.object(self.link, "_check_central_mode"), mock.patch.object(self.link, "_send_withdrawals"):
+            self.link.heartbeat_once()
+        self.assertEqual(sent["emergency_kinds"], ["photocard"])
+        self.assertEqual(noted, [{"a4"}])                                       # '닿음' 을 적을 때 이미 새 답
 
 
 if __name__ == "__main__":

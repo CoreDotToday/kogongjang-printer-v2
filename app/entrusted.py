@@ -102,8 +102,9 @@ def _follow_loop(box, get_link):
 
     while True:
         try:
-            follow_once(box, get_link())
-            giveback.tidy(box, api.jobs.get_job)
+            link = get_link()
+            follow_once(box, link)
+            giveback.tidy(box, api.jobs.get_job, link)
         except Exception:
             logger.exception("[중앙제어] 맡긴 장을 따라가다 예외")
         time.sleep(FOLLOW_EVERY)
@@ -136,7 +137,9 @@ def offer(box, link):
     if outage_seconds(link) < OUTAGE:
         _said_outage[0] = False
         return []
-    rows = aliases.load_rows(get_config().get)
+    from . import emergency
+
+    rows = aliases.load_rows(get_config().get) + emergency.active_rows()
     seen_printers = {}
 
     def exists(name):   # 이번 한 번만 묻는다 — 장마다 · 줄마다 EnumPrinters 를 부르면 끊긴 동안 화면이 멈췄다
@@ -175,7 +178,9 @@ def print_here(box, link, keys):
         # 창을 띄운 뒤 중앙이 돌아왔다 — 중앙이 그 장을 다시 넘겼을 수 있다. 이 PC 에서 뽑으면 두 장 (C 끝 검토)
         _say("중앙에 다시 닿아 맡긴 장을 이 PC 에서 뽑지 않았습니다 — 중앙이 뽑습니다", logging.WARNING)
         return 0
-    rows = aliases.load_rows(get_config().get)
+    from . import emergency
+
+    rows = aliases.load_rows(get_config().get) + emergency.active_rows()
     done = 0
     for key in keys:
         m = box.get(key)
@@ -187,12 +192,14 @@ def print_here(box, link, keys):
             _say(f"맡긴 #{no:04d} 은 이 PC 에 맞는 프린터 줄이 없어 뽑지 않았습니다", logging.WARNING)
             continue
         record = {**m, "route_name": name}
-        if box.update(key, expect=("sent",), state="submitting") is None:
+        # 줄 이름 · 이번 실행을 적어 둔다 — 큐(메모리)에서 나오기 전에 꺼지면 켤 때 그 줄로 다시 뽑거나 '모름' 으로 (recover_local)
+        if box.update(key, expect=("sent",), state="submitting", route_name=name, local_run=giveback.RUN_ID,
+                      local_started=False, direct=True) is None:
             continue
         try:
-            job_id = giveback._submit(record, box.image_path(key))
+            job_id = giveback._submit(record, box.image_path(key), on_start=giveback.started_marker(box, key))
         except Exception as e:
-            box.update(key, expect=("submitting",), state="sent")
+            box.update(key, expect=("submitting",), state="sent", direct=False)
             _say(f"맡긴 #{no:04d} 을 이 PC 에서 뽑지 못했습니다 — {getattr(e, 'detail', None) or e}", logging.WARNING)
             continue
         handed = m.get("last_status") in HANDED

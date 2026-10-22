@@ -234,8 +234,9 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
     if link is None or not link.enabled:
         return None
     # '프린터가 중앙 PC 에' — 이 PC 에는 뽑을 프린터가 없다. 중앙에 닿지 않으면 이 PC 의 기본 프린터(PDF 등)로
-    # 잘못 나가지 않게 사이트에 그대로 알린다. 비상용 줄이 켜져 있으면(중앙 PC 프린터를 옮겨 꽂음) 이 PC 에서 뽑는다 (16-12)
-    forward_only = emergency.forward_only(link)
+    # 잘못 나가지 않게 사이트에 그대로 알린다. 비상용 줄이 켜져 있고 그 장이 그 줄에 맞으면(중앙 PC 프린터를 옮겨 꽂음) 이 PC 에서
+    # 뽑는다 (16-12) — 맞는 줄이 없는 장은 예전처럼 들고 있는다 (C 재검증: 이 PC 의 기본 프린터로 나갔다)
+    forward_only = emergency.forward_only(link, kind, (tag or {}).get("width_mm"), (tag or {}).get("height_mm"))
     key = (tag or {}).get("job_key", "")
     held = _get_outbox().get(key) if key else None
     if held is not None:
@@ -385,7 +386,8 @@ def _hold(tmp_path, filename, printer, kind, name, ref, tag, why, maybe=False):
         # maybe: 중앙이 받았을 수도 있다 — 끝내 못 보내도 '실패' 가 아니라 '모름' (실패로 두면 다시 인쇄를 불러 두 장)
         meta = _get_outbox().put(tag["job_key"], data, {
             "filename": filename or "card.png", "printer": printer or "", "kind": kind or "", "name": name or "",
-            "ref": ref or "", "tag": tag, "forward": bool(link and emergency.forward_only(link)), "maybe": bool(maybe),
+            "ref": ref or "", "tag": tag, "maybe": bool(maybe),
+            "forward": bool(link and emergency.forward_only(link, kind, (tag or {}).get("width_mm"), (tag or {}).get("height_mm"))),
             "central_id": _central_id(link)})
     except OSError as e:
         raise HTTPException(status_code=503, detail=f"중앙에 닿지 않고 보낼 줄도 쓸 수 없습니다 — {e}")
@@ -452,7 +454,9 @@ def _send_held(meta, image_path):
     """보낼 줄의 한 장 — 중앙에 다시 보내 보고, 프린터가 이 PC 에 있으면 오래 안 될 때 이 PC 에서 뽑는다."""
     link = central.get_link()
     age = _get_outbox().age(meta)
-    forward_only = emergency.forward_only(link) if link else bool(meta.get("forward"))
+    held_tag = meta.get("tag") or {}
+    forward_only = (emergency.forward_only(link, meta.get("kind") or None, held_tag.get("width_mm"), held_tag.get("height_mm"))
+                    if link else bool(meta.get("forward")))
     retry_later = None
     held_for = meta.get("central_id") or ""
     now_id = _central_id(link)
@@ -555,7 +559,8 @@ def _print_held_here(meta, image_path, link):
         fd, copy = tempfile.mkstemp(suffix=os.path.splitext(meta.get("filename") or "")[1] or ".png")
         with os.fdopen(fd, "wb") as f, open(image_path, "rb") as src:
             f.write(src.read())
-        job_id = jobs.submit(copy, target, filename=meta.get("filename") or "", devmode_blob=devmode_blob)
+        job_id = jobs.submit(copy, target, filename=meta.get("filename") or "", devmode_blob=devmode_blob,
+                             offset=emergency.offset_for(target))
     except HTTPException as e:
         logger.warning("[중앙제어] 보낼 줄의 카드를 이 PC 에서도 뽑을 수 없습니다 — %s (계속 중앙에 보내 봅니다)", e.detail)
         return None
@@ -616,7 +621,8 @@ def _take_print(file, printer, kind, name, ref, tag):
                 os.remove(tmp_path)
                 return answer
             raise
-        job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob)
+        job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob,
+                             offset=emergency.offset_for(target_printer))   # 비상용 줄이면 중앙 PC 에서 쓰던 위치 보정
         if tag.get("job_key"):
             # 이 PC 에서 뽑았다 — 다시 켜져 Once(메모리, 10분)를 잊어도 열쇠로 찾게 (사이트는 60분까지 따라간다).
             # 중앙제어가 꺼져 있을 때도 — 예전엔 켜져 있을 때만 남겨, 꺼진 채 뽑은 장을 사이트가 '못 보냄' 으로 닫았다

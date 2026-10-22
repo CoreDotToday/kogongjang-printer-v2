@@ -45,7 +45,9 @@ class EntrustedTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _submit(self, record, image_path):
+    def _submit(self, record, image_path, on_start=None):
+        if on_start is not None:
+            on_start("started")   # 진짜 큐처럼 넘기기 직전에
         with open(image_path, "rb") as f:
             self.printed.append((record["print_no"], f.read()))
         return f"local-{record['print_no']}"

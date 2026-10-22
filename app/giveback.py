@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import uuid
 
 from . import aliases, printing, routing
 from .config import get_config
@@ -38,6 +39,13 @@ TAKE_TRIES = 3
 #: '가져감' 의 답을 끝내 못 받은 장(taking)을 이만큼 지나면 '모름' 으로 — 사람이 중앙 대시보드에서 본다
 TAKING_GIVE_UP = 30 * 60.0
 RESOLVE_EVERY = 15.0
+#: 이번 실행 — 이 PC 의 인쇄 큐는 메모리에만 있다. 지난 실행에 큐에 넣은 장은 켤 때 recover_local 이 본다 (C 재검증)
+RUN_ID = uuid.uuid4().hex
+#: 창을 닫는 중 X 를 한 번 더 — 정리(돌려받기)를 다음 장에서 멈춘다 (C 재검증: 멈출 길이 없어, 닫는 사이 돌려받은 장이 큐에서
+#: 취소된 채 '이 PC 에서 뽑음' 으로 남았다)
+EXIT_NOW = threading.Event()
+_STARTED = time.monotonic()
+_first_try = {}   # 열쇠 → 이번 실행에서 '가져감' 의 끝을 처음 물은 때 (TAKING_GIVE_UP 은 이번 실행에서 잰다)
 
 
 def _say(message, level=logging.INFO):
@@ -91,8 +99,9 @@ def _key_of(card, central_id):
     return key or f"central:{central_id}:{int(card['print_no'])}"
 
 
-def _submit(record, image_path):
-    """돌려받은 장을 이 PC 의 줄로 — 사이트가 보낸 장과 같은 길(api._route_card · 이 PC 의 인쇄 큐)."""
+def _submit(record, image_path, on_start=None):
+    """돌려받은 장을 이 PC 의 줄로 — 사이트가 보낸 장과 같은 길(api._route_card · 이 PC 의 인쇄 큐).
+    on_start: 윈도우에 넘기기 직전 (jobs.submit)."""
     from PIL import Image
 
     from . import api
@@ -105,49 +114,122 @@ def _submit(record, image_path):
     fd, copy = tempfile.mkstemp(suffix=".png")
     with os.fdopen(fd, "wb") as f, open(image_path, "rb") as src:
         f.write(src.read())
-    return api.jobs.submit(copy, target, filename=record.get("filename") or "", devmode_blob=devmode_blob)
+    from . import emergency
+
+    return api.jobs.submit(copy, target, filename=record.get("filename") or "", devmode_blob=devmode_blob,
+                           offset=emergency.offset_for(target), on_start=on_start)
+
+
+def started_marker(box, key):
+    """윈도우에 넘기기 직전 디스크에 '시작함' — 꺼졌다 켜진 뒤 그 장이 윈도우에 갔을 수 있나를 안다 (recover_local)."""
+    return lambda _job_id: box.update(key, expect=("submitting", "local"), local_started=True)
+
+
+def _what(record):
+    return "되찾은" if record.get("direct") and not record.get("returned") else "돌려받은"
 
 
 def print_taken(box, key):
     """중앙이 가져감을 받은(taken) 장을 뽑는다 — taken → submitting(넣는 중) → local, 한 번만 (돌려받기 · 되찾기 스레드가 같은
-    장을 동시에 보면 하나만 넘어간다). 뽑을 수 없게 됐으면 '실패' 로 — 중앙은 이미 '완료' 로 뒀으니 로그에 크게."""
+    장을 동시에 보면 하나만 넘어간다). local: 이 PC 의 큐에 넣음 · later: 큐가 가득 — taken 그대로, 곧 다시 (resolve_later) ·
+    failed: 뽑을 수 없다 — 중앙은 이미 '완료' 로 뒀으니 로그에 크게 · "": taken 이 아니었다 (다른 스레드가 맡았다)."""
     from .jobs import QueueFull
 
-    record = box.update(key, expect=("taken",), state="submitting")
+    record = box.update(key, expect=("taken",), state="submitting", local_run=RUN_ID, local_started=False)
     if record is None:
-        return False
+        return ""
     no = int(record.get("print_no") or 0)
+    what = _what(record)
     try:
-        job_id = _submit(record, box.image_path(key))
+        job_id = _submit(record, box.image_path(key), on_start=started_marker(box, key))
     except QueueFull:
         box.update(key, expect=("submitting",), state="taken")
-        return False   # 이 PC 의 큐가 가득 — taken 으로 되돌려 곧 다시 (되찾기)
+        return "later"   # 이 PC 의 큐가 가득 — taken 으로 되돌려 곧 다시 (resolve_later)
     except Exception as e:
         detail = getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
-        box.update(key, state="failed", error=f"돌려받은 장인데 이 PC 에서 뽑지 못했습니다 — {detail}")
-        _say(f"돌려받은 #{no:04d} 을 이 PC 에서 뽑지 못했습니다 ({detail}) — 중앙은 '완료' 로 뒀습니다. 중앙 대시보드에서 "
+        box.update(key, state="failed", error=f"{what} 장인데 이 PC 에서 뽑지 못했습니다 — {detail}")
+        _say(f"{what} #{no:04d} 을 이 PC 에서 뽑지 못했습니다 ({detail}) — 중앙은 '완료' 로 뒀습니다. 사이트에서 "
              "다시 인쇄하세요", logging.ERROR)
-        return False
+        return "failed"
     # 그림은 이 PC 의 큐가 그 장을 다 뽑을 때까지 남긴다 — 그 전에 프로그램을 닫으면 taken 으로 되돌려 다음에 켤 때 뽑는다
     # (before_exit; 지우기는 tidy). 예전엔 넣자마자 지워, 창을 닫으면 큐에서 취소된 장이 '완료' 로만 남았다
     box.update(key, state="local", local_job=job_id)
-    _say(f"돌려받은 #{no:04d} 을 이 PC 에서 뽑습니다")
-    return True
+    _say(f"{what} #{no:04d} 을 이 PC 에서 뽑습니다")
+    return "local"
 
 
-def tidy(box, get_job):
-    """이 PC 에서 뽑은(local) 돌려받은 장 · 되찾은 장의 그림을 — 이 PC 의 큐가 끝냈으면(나옴 · 실패 · 다시 켜져 모름) 지운다."""
+def _queue_failed(box, m, error, link=None):
+    """이 PC 의 큐가 그 장을 뽑지 못했다 (프린터 오류 · 취소) — 예전엔 그림만 말없이 지웠다 (C 재검증). 되찾은 장은 '빼 달라' 가
+    아직 안 갔으면 중앙에 맡긴 장으로 되돌린다 (중앙이 뽑는다)."""
+    key, no = m["key"], int(m.get("print_no") or 0)
+    withdraws = getattr(link, "withdraw", None) if link is not None else None
+    if m.get("direct") and not m.get("returned") and withdraws is not None and key in withdraws:
+        link.journal.drop_withdraw(key)
+        if box.update(key, expect=("local",), state="sent", direct=False, kept=True, kept_at=time.time()) is not None:
+            _say(f"되찾은 #{no:04d} 을 이 PC 에서 뽑지 못해({error}) 중앙에 맡긴 장으로 되돌립니다", logging.WARNING)
+        return True
+    if box.update(key, expect=("local",), state="failed",
+                  error=f"이 PC 에서 뽑지 못했습니다 — {error}. 중앙은 '완료' 로 뒀습니다 — 다시 인쇄하세요") is not None:
+        _say(f"{_what(m)} #{no:04d} 을 이 PC 에서 뽑지 못했습니다 ({error}) — 중앙은 '완료' 로 뒀습니다. 사이트에서 다시 "
+             "인쇄하세요", logging.ERROR)
+    return False
+
+
+def tidy(box, get_job, link=None):
+    """이 PC 에서 뽑은(local) 돌려받은 장 · 되찾은 장의 그림을 — 이 PC 의 큐가 끝냈으면 지운다. 큐가 실패로 끝냈으면 드러낸다.
+    지난 실행의 장은 보지 않는다 — 큐는 메모리에만 있어 모른다 (켤 때 recover_local)."""
     for m in box.records("local"):
         if not (m.get("returned") or m.get("direct")) or not box.has_image(m["key"]):
             continue
+        if m.get("local_run") != RUN_ID:
+            continue
         job = get_job(m.get("local_job") or "")
-        if job is None or job.get("status") not in ("queued", "printing"):
-            box.drop_image(m["key"])
+        if job is not None and job.get("status") in ("queued", "printing"):
+            continue
+        if job is not None and job.get("status") == "error" and _queue_failed(box, m, job.get("error") or "오류", link):
+            continue   # 맡긴 장으로 되돌렸다 — 그림을 남긴다
+        box.drop_image(m["key"])
+
+
+def recover_local(box, link=None):
+    """켤 때 — 지난 실행에서 이 PC 의 큐에 넣었던(넣던) 돌려받은 장 · 되찾은 장. 큐는 메모리에만 있어 꺼지면 사라진다 (C 재검증:
+    예전엔 그림을 말없이 지워, 중앙은 '완료' 인데 아무도 뽑지 않았다).
+    - 윈도우에 넘기기 전이었다(시작 표시 없음): 다시 뽑는다 — 되찾은 장은 '빼 달라' 가 아직 안 갔으면 중앙에 맡긴 장으로 되돌린다
+    - 넘겼을 수 있다(시작 표시 · 이 표시를 모르던 판의 기록): '모름' — 사람이 본다 (다시 넣으면 두 장일 수 있다)"""
+    withdraws = getattr(link, "withdraw", None) if link is not None else None
+    for m in box.records("local", "submitting"):
+        key, state = m["key"], m["state"]
+        if not (m.get("returned") or m.get("direct")) or m.get("local_run") == RUN_ID:
+            continue
+        if state == "local" and not box.has_image(key):
+            continue   # 다 뽑고 지운 장
+        no, what = int(m.get("print_no") or 0), _what(m)
+        if m.get("local_started") or "local_run" not in m:
+            box.update(key, expect=(state,), state="unknown",
+                       error=f"{what} 장을 이 PC 에서 뽑는 사이 프로그램이 꺼졌습니다 — 나왔는지 확인하고, 없을 때만 다시 인쇄하세요")
+            _say(f"{what} #{no:04d} 을 이 PC 에서 뽑는 사이 꺼졌습니다 — 나왔는지 확인하세요", logging.ERROR)
+            continue
+        direct = m.get("direct") and not m.get("returned")
+        if direct and (state == "submitting" or (withdraws is not None and key in withdraws)):
+            # '빼 달라' 가 아직 안 갔다 — 중앙이 아직 그 장을 가지고 있다. 여기서 또 뽑으면 두 장
+            if withdraws is not None and key in withdraws:
+                link.journal.drop_withdraw(key)
+            box.update(key, expect=(state,), state="sent", direct=False, kept=True, kept_at=time.time())
+            _say(f"되찾은 #{no:04d} 은 이 PC 에서 뽑기 전에 꺼졌습니다 — 중앙에 맡긴 장으로 되돌립니다", logging.WARNING)
+            continue
+        if direct and withdraws is None:
+            box.update(key, expect=(state,), state="unknown",
+                       error="되찾은 장을 뽑기 전에 꺼졌습니다 — 중앙에서 뺐는지 몰라 뽑지 않았습니다. 나왔는지 확인하세요")
+            _say(f"되찾은 #{no:04d} 을 뽑기 전에 꺼졌습니다 — 중앙 대시보드에서 확인하세요", logging.ERROR)
+            continue
+        box.update(key, expect=(state,), state="taken")
+        _say(f"{what} #{no:04d} 은 지난번 이 PC 의 큐에서 나오기 전에 꺼졌습니다 — 다시 뽑습니다", logging.WARNING)
 
 
 def pending_local(box, get_job):
-    """이 PC 의 큐에서 아직 안 나온 돌려받은 장 · 되찾은 장 수 — 창을 닫기 전에 기다린다."""
-    n = 0
+    """이 PC 의 큐에서 아직 안 나온 돌려받은 장 · 되찾은 장 수 — 창을 닫기 전에 기다린다. 큐가 가득해 곧 넣을 장(taken)도 센다
+    (C 재검증: 세지 않아 그 장 없이 닫혔다)."""
+    n = len(box.returning("taken"))
     for m in box.records("local"):
         if m.get("returned") or m.get("direct"):
             job = get_job(m.get("local_job") or "")
@@ -160,6 +242,7 @@ def before_exit(box, get_job, cancel, link=None):
     """프로그램을 닫기 직전 — 이 PC 의 큐에서 아직 시작하지 않은 돌려받은 장은 큐에서 빼고 taken 으로 (다음에 켤 때 뽑는다 —
     중앙은 이미 '완료' 로 뒀다). 되찾은 장(direct)은 '빼 달라' 가 아직 안 갔으면 sent 로 되돌리고, 이미 갔으면 실패로 드러낸다.
     뽑기 시작한 장(printing)은 그대로 — 나왔을 수 있다. 되돌린 수."""
+    tidy(box, get_job, link)   # 다 뽑은 장의 그림을 먼저 지운다 — 다음에 켤 때 '나왔는지 모름' 으로 보지 않게
     back = 0
     for m in box.records("local"):
         key = m["key"]
@@ -196,7 +279,8 @@ def _take(link, no, job_key="", epoch=None):
     for attempt in range(TAKE_TRIES):
         try:
             answer = link.client.post_json(f"/agents/{link._host_q}/return/take", body, timeout=CALL_TIMEOUT) or {}
-            return "taken" if answer.get("result") == "taken" else "gone"
+            # reset: 중앙이 그 사이 초기화됐다 — 앞서 보낸 '가져감' 이 닿았는지 모른다 (예전엔 gone 으로 읽어 맡긴 장으로 되돌렸다)
+            return answer.get("result") if answer.get("result") in ("taken", "reset") else "gone"
         except urllib.error.HTTPError as e:
             if e.code < 500:
                 return "gone"   # 중앙이 답했다 — 가져가지 않았다
@@ -218,12 +302,9 @@ def take_one(link, box, card, name, central_id, epoch=None):
         return "here" if _take(link, no, job_key, epoch) == "taken" else "gone"
     data = None
     if current is not None and current.get("kept"):
-        # 맡긴 장의 그림이 이 PC 에 남아 있다 (개편 C-6) — 스티커 20MB 를 다시 받지 않는다
-        try:
-            with open(box.image_path(key), "rb") as f:
-                data = f.read()
-        except OSError:
-            data = None
+        # 맡긴 장의 그림이 이 PC 에 남아 있다 (개편 C-6) — 스티커 20MB 를 다시 받지 않는다. 지문이 맞을 때만 (정전에 깨진 그림으로
+        # '가져감' 까지 하면 중앙은 '완료' 인데 이 PC 의 큐에서 실패한다 — C 재검증)
+        data = box.read_image(key, current.get("image_sha") or "")
     try:
         if data is None:
             data = link.client.download(f"/jobs/{no}/image?ret=true", timeout=FETCH_TIMEOUT)
@@ -247,13 +328,24 @@ def take_one(link, box, card, name, central_id, epoch=None):
         _say(f"#{no:04d} 을 가져간다고 알렸는데 답을 못 받았습니다 — 다시 붙으면 다시 묻습니다 (그때까지 뽑지 않습니다)",
              logging.WARNING)
         return "unknown"
+    if result == "reset":
+        _reset_unknown(box, key, no)
+        return "unknown"
     if result != "taken":
         # 중앙이 이미 넘겼다 — 중앙의 장이 나온다. 그림은 맡긴 장으로 남긴다 (중앙이 죽으면 이 PC 에서 되찾을 수 있게, C-6)
         box.update(key, expect=("taking",), state="sent", kept=True, kept_at=time.time())
         return "gone"
     if box.update(key, expect=("taking",), state="taken") is None:
         return "gone"   # 그 사이 되찾기가 이 장을 끝냈다 — 한 번만 뽑는다
-    return "printed" if print_taken(box, key) else "failed"
+    # failed 는 중앙이 이미 '완료' 로 둔 장 — 그림을 못 받은 장(중앙에 남음)과 따로 센다
+    return {"local": "printed", "later": "later", "failed": "unprinted", "": "printed"}[print_taken(box, key)]
+
+
+def _reset_unknown(box, key, no):
+    box.update(key, expect=("taking",), state="unknown",
+               error="돌려받는 사이 중앙이 초기화됐습니다 — 가져갔는지 몰라 뽑지 않았습니다. 나왔는지 확인하고, 없을 때만 다시 "
+                     "인쇄하세요")
+    _say(f"돌려받던 #{no:04d} — 그 사이 중앙이 초기화돼 가져갔는지 모릅니다. 확인하세요", logging.ERROR)
 
 
 def leave(link, box, progress=None, stop_when=None):
@@ -271,7 +363,8 @@ def leave(link, box, progress=None, stop_when=None):
     # (무선 시험 T 에서 찾음). 신호가 안 닿으면(끊김) 그대로 해 본다 — 막히면 아래에서 멈추고 중앙이 2분 뒤 다시 맡는다
     link._leaving_sent.wait(CALL_TIMEOUT)
     central_id = link.central_id
-    summary = {"printed": 0, "here": 0, "kept": [], "failed": [], "gone": [], "unknown": [], "error": ""}
+    summary = {"printed": 0, "here": 0, "kept": [], "failed": [], "gone": [], "unknown": [], "later": [], "unprinted": [],
+               "error": ""}
     seen = set()
     try:
         for _ in range(ROUNDS):
@@ -314,8 +407,9 @@ def leave(link, box, progress=None, stop_when=None):
                 else:
                     summary[result].append(int(no))
         link.client.post_json(f"/agents/{link._host_q}/return/done",
-                              {"printed": summary["printed"], "kept": summary["kept"][:500],
-                               "failed": (summary["failed"] + summary["unknown"])[:500]}, timeout=CALL_TIMEOUT)
+                              {"printed": summary["printed"] + len(summary["later"]), "kept": summary["kept"][:500],
+                               "failed": (summary["failed"] + summary["unknown"])[:500],
+                               "unprinted": summary["unprinted"][:500]}, timeout=CALL_TIMEOUT)
     except Exception as e:
         summary["error"] = f"{type(e).__name__}: {e}"
         _say(f"정리하고 끄기를 끝까지 하지 못했습니다 ({summary['error']}) — 돌려받지 못한 장은 중앙이 2분 뒤 다시 맡습니다",
@@ -323,6 +417,10 @@ def leave(link, box, progress=None, stop_when=None):
     say("넘긴 장의 끝을 알리는 중")
     left = drain(link, stop_when=stop_when)
     text = f"정리하고 끔 — 돌려받아 이 PC 에서 뽑은 장 {summary['printed']}장"
+    if summary["later"]:
+        text += f", 이 PC 의 큐가 가득해 곧 뽑을 장 {len(summary['later'])}장"
+    if summary["unprinted"]:
+        text += f", 돌려받았지만 이 PC 에서 뽑지 못한 장 {len(summary['unprinted'])}장 (사이트에서 다시 인쇄)"
     if summary["here"]:
         text += f", 이미 이 PC 에서 뽑은 장 {summary['here']}장은 중앙에서 뺌"
     if summary["kept"]:
@@ -333,11 +431,11 @@ def leave(link, box, progress=None, stop_when=None):
         text += f", 가져갔는지 모르는 장 {len(summary['unknown'])}장 (다시 켜면 묻습니다)"
     if left:
         text += f", 끝을 알리지 못한 일 {left}건 (넘긴 장은 그대로 나옵니다 — 중앙 대시보드에서 확인)"
-    warn = summary["kept"] or summary["failed"] or summary["unknown"] or left or summary["error"]
-    _say(text, logging.WARNING if warn else logging.INFO)
+    warn = summary["kept"] or summary["failed"] or summary["unknown"] or left or summary["error"] or summary["later"]
+    _say(text, logging.ERROR if summary["unprinted"] else logging.WARNING if warn else logging.INFO)
     summary["text"] = text
     summary["left"] = left
-    if summary["unknown"]:
+    if summary["unknown"] or summary["later"]:
         from . import central
 
         resolve_later(box, central.get_link)
@@ -354,7 +452,7 @@ def leave_for_exit(link, box, progress=None):
         summary = None
         if link.can_leave():
             try:
-                summary = leave(link, box, progress, stop_when=lambda: False)
+                summary = leave(link, box, progress, stop_when=EXIT_NOW.is_set)
             except Exception:
                 logger.exception("[중앙제어] 창을 닫으며 정리하다 예외")
         link.stop(timeout=3.0)
@@ -412,11 +510,8 @@ def resume(box, get_link=lambda: None):
     for record in box.returning("back"):
         box.update(record["key"], expect=("back",), state="sent", kept=True, kept_at=time.time())   # 그림은 맡긴 장으로 남긴다
         _say(f"지난번 돌려받다 멈춘 #{int(record.get('print_no') or 0):04d} 은 중앙에 맡깁니다 (가져가기 전이었습니다)")
-    for record in box.returning("submitting"):
-        # 이 PC 의 큐에 넣는 사이 꺼졌다 — 넣었는지 모른다 (다시 넣으면 두 장일 수 있다). 사람이 본다
-        box.update(record["key"], expect=("submitting",), state="unknown",
-                   error="돌려받아 이 PC 에서 뽑는 사이 프로그램이 꺼졌습니다 — 나왔는지 확인하고, 없을 때만 다시 인쇄하세요")
-        _say(f"돌려받은 #{int(record.get('print_no') or 0):04d} 을 뽑는 사이 꺼졌습니다 — 나왔는지 확인하세요", logging.ERROR)
+    # 이 PC 의 큐에 넣던(submitting) · 넣었던(local) 장 — 윈도우에 갔을 수 있으면 '모름', 아니면 다시 뽑는다
+    recover_local(box, get_link())
     for record in box.returning("taken"):
         print_taken(box, record["key"])
     resolve_later(box, get_link)
@@ -446,6 +541,7 @@ def _resolve_loop(box, get_link):
             if record.get("state") == "taken":
                 print_taken(box, key)
                 continue
+            first = _first_try.setdefault(key, time.monotonic())
             if link is not None and link.client and link.central_id == record.get("central_id"):
                 if link.connected:
                     result = _take(link, no, record.get("job_key") or "", record.get("epoch"))
@@ -455,10 +551,14 @@ def _resolve_loop(box, get_link):
                     if box.update(key, expect=("taking",), state="taken") is not None:
                         print_taken(box, key)
                     continue
+                if result == "reset":
+                    _reset_unknown(box, key, no)
+                    continue
                 if result == "gone":
                     box.update(key, expect=("taking",), state="sent", kept=True, kept_at=time.time())
                     continue
-            if time.time() - float(record.get("taking_at") or 0) > TAKING_GIVE_UP:
+            # 이번 실행에서 잰다 — 지난 실행의 시각으로 재면 밤새 꺼 둔 PC 가 켜자마자(아직 붙기 전에) '모름' 으로 접었다 (C 재검증)
+            if time.monotonic() - first > TAKING_GIVE_UP:
                 box.update(key, state="unknown", error="돌려받다 '가져감' 의 답을 받지 못했습니다 — 중앙 대시보드에서 나왔는지 "
                                                        "확인하고, 없을 때만 다시 인쇄하세요")
                 _say(f"돌려받던 #{no:04d} 의 끝을 모릅니다 — 중앙 대시보드에서 확인하세요", logging.ERROR)

@@ -93,7 +93,9 @@ class _Base(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _submit(self, record, image_path):
+    def _submit(self, record, image_path, on_start=None):
+        if on_start is not None:
+            on_start("started")   # 진짜 큐처럼 넘기기 직전에
         with open(image_path, "rb") as f:
             self.printed.append((record["print_no"], f.read()))
         self.link.client.calls.append(("printed", record["print_no"]))
@@ -120,7 +122,7 @@ class GiveBackTest(_Base):
         order = [c[0] for c in self.link.client.calls]
         self.assertEqual(order, ["leave", "return/hold", "image", "return/take", "printed", "leave", "return/done"])
         self.assertEqual(self.link.client.calls[1][1], {"print_nos": [1]})
-        self.assertEqual(self.link.client.calls[-1][1], {"printed": 1, "kept": [2], "failed": []})
+        self.assertEqual(self.link.client.calls[-1][1], {"printed": 1, "kept": [2], "failed": [], "unprinted": []})
         record = self.box.get("k1")
         self.assertEqual((record["state"], record["local_job"], record["print_no"]), ("local", "local-1", 1))
         self.assertTrue(os.path.exists(self.box.image_path("k1")))            # 이 PC 의 큐가 다 뽑을 때까지는 남긴다
@@ -268,7 +270,7 @@ class CloseWindowTest(_Base):
         jobs = {"j1": {"status": "queued"}, "j2": {"status": "printing"}, "j3": {"status": "done"}}
         for i in (1, 2, 3):
             self.box.keep_returned(f"k{i}", b"x", {"print_no": i, "central_id": "C1"})
-            self.box.update(f"k{i}", state="local", local_job=f"j{i}")
+            self.box.update(f"k{i}", state="local", local_job=f"j{i}", local_run=giveback.RUN_ID)   # 이번 실행에 넣은 장
         self.assertEqual(giveback.pending_local(self.box, jobs.get), 2)
         cancelled = []
         giveback.before_exit(self.box, jobs.get, lambda job_id: cancelled.append(job_id) or True)
@@ -285,7 +287,7 @@ class CloseWindowTest(_Base):
         for i in (1, 2):
             self.box.note(f"k{i}", {"state": "sent", "print_no": i, "central_id": "C1"})
             self.box.keep_image(f"k{i}", b"x")
-            self.box.update(f"k{i}", state="local", local_job=f"j{i}", direct=True)
+            self.box.update(f"k{i}", state="local", local_job=f"j{i}", direct=True, local_run=giveback.RUN_ID)
         self.link.note_direct_print("k1")                                       # '빼 달라' 가 아직 안 갔다
         giveback.before_exit(self.box, jobs.get, lambda job_id: True, self.link)
         self.assertEqual(self.box.get("k1")["state"], "sent")                  # 다시 맡긴 장 — 중앙이 뽑는다

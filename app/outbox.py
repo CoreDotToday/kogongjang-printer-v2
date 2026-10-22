@@ -68,7 +68,7 @@ class Outbox:
         나중에 써서, 그 사이에 꺼지면 그림(스티커 20MB)만 남아 아무도 지우지 않았다. 켤 때는 쓰는 중인 장이 없다."""
         known = {os.path.basename(self._paths(key)[1]) for key in self._items}
         for fname in os.listdir(self.folder):
-            orphan = (fname.endswith(".bin") and fname not in known) or (fname.startswith("item.") and fname.endswith(".tmp"))
+            orphan = (fname.endswith(".bin") and fname not in known) or (fname.startswith(("item.", "image.")) and fname.endswith(".tmp"))
             if orphan:
                 try:
                     os.remove(os.path.join(self.folder, fname))
@@ -79,6 +79,37 @@ class Outbox:
     def _paths(self, key):
         base = os.path.join(self.folder, _name(key))
         return base + ".json", base + ".bin"
+
+    def _write_image(self, key, data):
+        """그림을 임시 파일에 적고 디스크까지 내린 뒤 바꿔 끼운다 — 정전에 반쯤 적힌 그림이 남지 않게 (C 재검증: 맡긴 그림을
+        그 자리에 덮어써, 깨진 그림으로 '가져감' 까지 하면 중앙은 '완료' 인데 이 PC 의 큐에서 실패했다). 그림의 지문."""
+        _, image = self._paths(key)
+        fd, tmp = tempfile.mkstemp(dir=self.folder, prefix="image.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, image)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return hashlib.sha256(data).hexdigest()
+
+    def read_image(self, key, sha=""):
+        """남긴 그림 — 지문(sha)이 있으면 맞을 때만. 없거나 깨졌으면 None."""
+        try:
+            with open(self._paths(key)[1], "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        if sha and hashlib.sha256(data).hexdigest() != sha:
+            logger.warning("[중앙제어] 남겨 둔 그림이 깨졌습니다 (%s) — 다시 받습니다", key)
+            return None
+        return data
 
     def _save(self, meta):
         path, _ = self._paths(meta["key"])
@@ -169,15 +200,11 @@ class Outbox:
             current = self._items.get(key)
             if current is not None and current.get("state") not in ("sent", "unknown", "failed"):
                 return None
-        _, image = self._paths(key)
-        with open(image, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        sha = self._write_image(key, data)
         with self._lock:
             current = self._items.get(key) or {"key": key, "created": self.clock(), "attempts": 0}
             record = {**current, **meta, "key": key, "state": "back", "size": len(data), "returned": True,
-                      "returned_at": self.clock()}
+                      "returned_at": self.clock(), "image_sha": sha}
             record.pop("done_at", None)
             self._save(record)
             self._items[key] = record
@@ -233,8 +260,7 @@ class Outbox:
             if current is None or current.get("state") != "sent" or current.get("kept"):
                 return False
         _, image = self._paths(key)
-        with open(image, "wb") as f:
-            f.write(data)
+        sha = self._write_image(key, data)
         with self._lock:
             current = self._items.get(key)
             if current is None or current.get("state") != "sent":
@@ -243,7 +269,7 @@ class Outbox:
                 except OSError:
                     pass
                 return False
-            current.update(kept=True, kept_at=self.clock(), size=len(data))
+            current.update(kept=True, kept_at=self.clock(), size=len(data), image_sha=sha)
             self._save(current)
             # 넘치면 '나옴' 을 들은 장부터, 그다음 오래된 것부터 — 아직 기다리는 장의 그림을 나온 장보다 먼저 지우지 않게 (C 끝 검토)
             kept = sorted((m for m in self._items.values() if m.get("kept") and m.get("state") == "sent"),

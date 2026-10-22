@@ -3078,6 +3078,11 @@ class PrinterAPILauncher:
             if messagebox.askyesno("닫기", "정리하고 끄는 중입니다. 기다리지 않고 바로 닫을까요?\n\n"
                                          "이 PC 에서 아직 안 나온 돌려받은 장은 다음에 켤 때 뽑습니다. 아직 돌려받지 못한 장은 "
                                          "중앙이 2분 뒤 다시 맡습니다."):
+                # 정리 스레드를 다음 장에서 멈추고 잠깐 기다린다 — 닫는 사이 돌려받은 장이 큐에 들어가 취소되지 않게 (C 재검증).
+                # 못 멈췄어도 그 장은 켤 때 다시 뽑는다 (giveback.recover_local)
+                giveback.EXIT_NOW.set()
+                if giveback._turning_off.acquire(timeout=3.0):
+                    giveback._turning_off.release()
                 self._finish_closing()
             return
         link = self.central_link
@@ -3115,6 +3120,15 @@ class PrinterAPILauncher:
             if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?"):
                 return
             self.stop_server()
+        from .api import _get_outbox
+
+        if giveback.pending_local(_get_outbox(), jobs.get_job):
+            # 중앙에 닿지 않는 채 닫는다 — 되찾아 이 PC 에서 뽑는 장이 큐에 있다. 다 나온 뒤 닫는다 (C 재검증: 바로 닫아, 뽑던 장이
+            # '빼 달라' 만 남긴 채 끊겼다)
+            self._closing_flow = "leaving"
+            self._append_log("이 PC 에서 뽑는 장이 다 나오면 닫습니다 (X 를 한 번 더 누르면 바로 닫음)\n")
+            self._wait_local_then_close(time.monotonic() + self.LOCAL_WAIT_SECONDS)
+            return
         self._finish_closing()
 
     def _wait_local_then_close(self, deadline):

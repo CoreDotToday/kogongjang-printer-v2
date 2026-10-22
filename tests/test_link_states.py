@@ -197,3 +197,55 @@ class LanesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeepsCentralWhileDownTest(unittest.TestCase):
+    """C 재검증 (끊긴 채 다시 켬 · 오래 끊김): 닿지 않는 동안에도 붙었던 중앙의 ID 를 안다 — 예전엔 닿지 않는 답의 빈 ID 를
+    받아 들여, 45초 넘게 끊기거나 끊긴 채 다시 켠 PC 에서 맡긴 장 되찾기(C-6)와 비상용 줄(16-12)이 켜지지 않았다."""
+
+    setUp, tearDown, make = StatesTest.setUp, StatesTest.tearDown, StatesTest.make
+
+    def test_a_long_outage_keeps_the_central_id(self):
+        from app import entrusted
+
+        cfg, link = self.make(**{KEY_JOIN: KEY})
+        with mock.patch.object(central, "REDISCOVER_SECONDS", 0.3), \
+                mock.patch.object(central, "find_centrals", return_value=[]), \
+                mock.patch.object(central, "DISCOVERY_WAIT_SECONDS", 0.05):
+            link.start()
+            try:
+                self.assertTrue(wait_until(lambda: link.state == "connected"))
+                host = link.host                  # 그 중앙이 준 이름 ('-2' 일 수 있다)
+                StateCentral.down = True
+                self.assertTrue(wait_until(lambda: link.state in ("unreachable", "finding")))
+                time.sleep(1.0)                   # 다시 찾기(REDISCOVER)를 몇 번 지난다
+                self.assertEqual(link.central_id, "K7Q2")
+                self.assertGreater(entrusted.outage_seconds(link), 0.5)
+                self.assertEqual(link.host, host)  # 예전엔 끊긴 동안 이 PC 이름으로 돌아갔다
+            finally:
+                link.stop()
+
+    def test_starting_while_the_central_is_down_knows_the_last_central_at_that_address(self):
+        from app import entrusted
+
+        StateCentral.down = True
+        cfg, link = self.make(**{KEY_TOKEN: "tok-key", central.KEY_CENTRALS: {
+            "K7Q2": {"token": "tok-key", "host": "KIOSK1", "url": "http://127.0.0.1:8000", "proof": True}}})
+        link.start()
+        try:
+            self.assertTrue(wait_until(lambda: link.state == "unreachable"))
+            self.assertEqual(link.central_id, "K7Q2")
+            self.assertGreater(entrusted.outage_seconds(link), 0.0)
+        finally:
+            link.stop()
+
+    def test_an_unknown_address_while_down_stays_without_an_id(self):
+        StateCentral.down = True
+        cfg, link = self.make(**{central.KEY_CENTRALS: {
+            "K7Q2": {"token": "tok-key", "host": "KIOSK1", "url": "http://10.0.0.9:8000"}}})
+        link.start()
+        try:
+            self.assertTrue(wait_until(lambda: link.state == "unreachable"))
+            self.assertEqual(link.central_id, "")
+        finally:
+            link.stop()

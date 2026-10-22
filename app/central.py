@@ -923,6 +923,7 @@ class CentralLink:
         self.images = ImageCache()      # 중앙에 넘긴 장의 그림 — 그 장의 지시가 오면 내려받지 않고 뽑는다 (D1-8)
         self._papers_sent = {}          # 프린터 이름 → (실어 보낸 용지 목록, 때) — 지금 중앙에 (D1-9)
         self._devmodes_sent = {}        # 프린터 이름 → (실어 보낸 줄의 드라이버 설정 지문, 때) — 비상용 줄 사본 (16-12)
+        self.kinds_ready = None         # 중앙에 지금 뽑을 프린터가 있는 종류 (신호의 답, 넘기기만 하는 PC — 비상용 줄을 끌지)
         self._papers_for = None
         self._session_at = 0.0
         self._tls = threading.local()   # 스레드마다 그 스레드의 세대
@@ -1158,7 +1159,10 @@ class CentralLink:
                 with self._lock:
                     if not self._current(gen):
                         break   # 그 사이 주소 · 키가 바뀌어 새 세대가 돈다 — 옛 연결로 덮지 않는다
-                    self._adopt_central(client, central_id)
+                    if reachable:
+                        self._adopt_central(client, central_id)
+                    else:
+                        self._keep_central_while_down(client, url)
                 if verdict in ("fake", "elsewhere"):
                     # 서명하던 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 — 토큰을 보내지 않고 다른 곳을 찾는다
                     self._set_state("fake")
@@ -1172,7 +1176,7 @@ class CentralLink:
                     self._rediscover = True
                     self._stop.wait(RETRY_SECONDS)
                     continue
-                self.host = self._host_for(central_id)
+                self.host = self._host_for(self.central_id)
                 key = self.join_key
                 if not reachable:
                     # 주소에 닿지 않는다 — 저장된 주소면 행사장을 옮겼을 수 있다. 오래 안 되면 방송으로 그 중앙을 찾는다
@@ -1602,9 +1606,15 @@ class CentralLink:
                    # 정리하고 끄는 중 — 끝까지 싣는다. 싣지 않은 신호(다시 켬)가 중앙의 '정리 중' 을 푼다 (개편 C-5)
                    "leaving": bool(self.leaving),
                    # 넘기기만 하는 PC 가 들고 있는 비상용 줄 묶음의 판 — 중앙의 것과 다르면 답에 새 묶음이 온다 (16-12)
-                   "emergency_rev": emergency.rev(self.config)}
+                   "emergency_rev": emergency.rev(self.config),
+                   # 지금 비상용 줄로 직접 뽑는 종류 — 중앙에 그 종류 프린터가 없는 동안 중앙은 그 장을 이 PC 로 돌려보낸다 (C 재검증)
+                   "emergency_kinds": emergency.active_kinds() if self.forward_only else []}
         try:
             reply = self.client.post_json("/agents/heartbeat", payload, timeout=10)
+            # 지금 뽑을 프린터가 있는 종류 (그것을 아는 중앙만 — 모르면 None: 비상용 줄은 닿는 대로 끈다). '닿음' 을 적기 전에 —
+            # 비상용 줄 확인이 그 사이에 끊김 전의 답을 읽고 끄지 않게
+            ready = reply.get("kinds_ready") if isinstance(reply, dict) else None
+            self.kinds_ready = {str(k) for k in ready} if isinstance(ready, list) else None
             self._note(True)
             if payload.get("leaving"):
                 self._leaving_sent.set()
@@ -1742,6 +1752,22 @@ class CentralLink:
             self._session_at = 0.0
             self._papers_sent, self._papers_for = {}, None
             self._devmodes_sent = {}
+
+    def _keep_central_while_down(self, client, url):
+        """닿지 않는 주소 — 붙었던 중앙을 그대로 안다. 예전엔 닿지 않는 답의 빈 ID 를 받아 들여, 45초 넘게 끊기거나(다시 찾기)
+        끊긴 채 다시 켠 PC 에서 맡긴 장 되찾기(C-6) · 비상용 줄(16-12)이 켜지지 않았다 (C 재검증). 켜자마자 닿지 않으면 그 주소에서
+        마지막으로 붙었던 중앙으로 안다 — 처음 보는 주소면 모른다."""
+        if self.central_id and self.client is not None:
+            return
+        target = normalize_url(url)
+        last = ""
+        for cid, known in self._centrals().items():
+            if cid and isinstance(known, dict) and normalize_url(known.get("url") or "") == target:
+                last = cid
+        if last and not self.central_id:
+            self.central_id = last
+        if self.client is None:
+            self.client = client
 
     def _check_central_mode(self):
         """중앙의 구성(프린터가 어디 있나)을 가끔 묻고, 이 PC 의 선택과 안 맞으면 알린다. 옛 중앙은 답하지 않는다."""

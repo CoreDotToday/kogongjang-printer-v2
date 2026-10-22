@@ -1129,7 +1129,14 @@ class CentralLink:
                 with self._lock:
                     if not self._current(gen):
                         break   # 그 사이 주소 · 키가 바뀌어 새 세대가 돈다 — 옛 연결로 덮지 않는다
+                    before = (getattr(self.client, "target", None), self.central_id)
                     self.client, self.central_id = client, central_id
+                    if before != (client.target, central_id):
+                        # 다른 중앙 — 앞 중앙의 기능 목록을 들고 가면 옛 중앙(2.2.5)에도 용지 목록을 빼고 보냈다 (D1 끝 검토)
+                        self.central_caps = None
+                        self.central_print_via = ""
+                        self._session_at = 0.0
+                        self._papers_sent, self._papers_for = {}, None
                 if verdict in ("fake", "elsewhere"):
                     # 서명하던 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 — 토큰을 보내지 않고 다른 곳을 찾는다
                     self._set_state("fake")
@@ -1663,8 +1670,8 @@ class CentralLink:
             info = self.client.get_json("/session", timeout=5) or {}
         except Exception:
             return
-        if isinstance(info.get("caps"), list):
-            self.central_caps = {str(c) for c in info["caps"]}
+        # 기능 목록이 없는 답 = 옛 중앙 — None 으로 (앞 중앙의 목록을 남기지 않는다)
+        self.central_caps = {str(c) for c in info["caps"]} if isinstance(info.get("caps"), list) else None
         via = str(info.get("print_via") or "")
         if not via or via == self.central_print_via:
             return
@@ -1869,7 +1876,8 @@ class CentralLink:
             # failed 를 finished 보다 먼저, 그리고 디스크에 — 다시 켜져도 '끝냈다 · 실패했다' 가 남는다
             self.journal.finish(cmd_id, ok, stage)
             self._beat_now.set()   # 끝냈다 — 중앙이 이 지시 뒤의 보고를 곧바로 받게
-        if ok and kind == "print" and isinstance(result, str):
+        if ok and kind == "print" and isinstance(result, str) and not isinstance(result, StillSpooling):
+            # 이 PC 큐가 아직 그리는 장은 윈도우 대기열에 없다 — 지켜보면 첫 번에 '빠졌다' 로 읽혀 신호만 하나 버렸다
             title = str(command.get("title") or "")
             if title:
                 self._watch_doc(str(command.get("printer") or ""), title)   # 윈도우 대기열에서 빠지면 곧바로 알린다
@@ -1896,9 +1904,11 @@ class CentralLink:
                 return
             if job.get("status") == "done":
                 self.journal.finish(cmd_id, True)
+                self._beat_now.set()   # 끝냈다 — 중앙이 곧바로 안다
                 return
             if job.get("status") == "error":
                 self.journal.finish(cmd_id, False)
+                self._beat_now.set()
                 self._say(f"늦게 넘기던 장이 실패했습니다 — {job.get('error') or ''}", logging.WARNING)
                 return
             time.sleep(1.0)   # _stop 은 중앙제어를 끄면 켜진 채라 기다리지 않고 돌아온다 — 쉬지 않고 돌던 것

@@ -44,6 +44,7 @@ class PapersTest(unittest.TestCase):
         self.link = CentralLink(Cfg(os.path.join(self.tmp, "config.json")), self.printers)
         self.link.client = mock.Mock(target="http://c")
         self.link.client.post_json.return_value = {}
+        self.link.client.get_json.return_value = {"caps": ["papers-kept", "caps"], "print_via": "agents"}   # /session
         self.link.central_caps = {"papers-kept", "caps"}
         self.link.central_id = "C1"
         self.link._local_ip = lambda: ""
@@ -87,6 +88,7 @@ class PapersTest(unittest.TestCase):
         self.link.heartbeat_once()
         self.assertEqual(self.sent(), {"P1": A4, "P2": CARD})
         self.link.central_caps = None
+        self.link.client.get_json.return_value = {"print_via": "agents"}                 # 옛 중앙 — 기능 목록 없음
         for _ in range(2):
             self.link.heartbeat_once()
             self.assertEqual(self.sent(), {"P1": A4, "P2": CARD})

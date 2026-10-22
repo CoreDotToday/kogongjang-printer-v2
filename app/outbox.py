@@ -151,12 +151,14 @@ class Outbox:
     def by_print_no(self, print_no, central_id=""):
         """중앙 번호로 — 그 중앙에 보낸(sent) 장의 기록 (central_id 를 주면 그 중앙 것만). 없으면 None.
         중앙이 돌려준 장(돌려받기, 개편 C)이나 사이트가 central-N 으로 묻는 장을 열쇠 기록과 잇는다."""
+        if int(print_no or 0) <= 0:
+            return None   # 0 = 초기화 전에 받은 장 (번호를 모름)
         with self._lock:
-            for meta in self._items.values():
-                if (meta.get("state") == "sent" and int(meta.get("print_no") or 0) == int(print_no)
-                        and (not central_id or meta.get("central_id") in ("", central_id))):
-                    return dict(meta)
-        return None
+            hits = [meta for meta in self._items.values()
+                    if meta.get("state") == "sent" and int(meta.get("print_no") or 0) == int(print_no)
+                    and (not central_id or meta.get("central_id") == central_id)]
+        # 초기화 뒤엔 번호가 다시 쓰인다 — 같은 (중앙, 번호) 가 둘이면 새 것이 지금 그 번호다
+        return dict(max(hits, key=lambda m: float(m.get("created") or 0))) if hits else None
 
     def from_this_run(self, key):
         """이 프로그램이 켜진 뒤에 넣은 장인가 (아니면 지난번 실행에서 남은 장)."""
@@ -244,4 +246,9 @@ class Outbox:
         while not self._stop.is_set():
             if self.waiting():
                 self.run_once()
+            else:
+                # 기다리는 장이 없어도 오래된 기록은 지운다 — 중앙에 바로 보낸 장마다 기록이 남아(D1-5), 연결이 좋은 날엔
+                # 다시 켤 때까지 하나도 안 지워져 수천 개가 쌓였다
+                with self._lock:
+                    self._forget_old()
             self._stop.wait(self.interval)

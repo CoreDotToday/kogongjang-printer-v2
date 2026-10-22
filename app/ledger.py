@@ -10,6 +10,7 @@
 폴더는 설정(exe) 옆 → LOCALAPPDATA\\CoreDotPrinter → 임시 폴더 가운데 처음 쓸 수 있는 곳의 outbox (예전 보낼 줄 폴더 그대로 —
 옛 판의 기록을 옮길 것이 없다). 판 내리기(이 판 → 2.10.6)는 보낼 줄이 빈 뒤에 — 옛 판은 commands.json 을 모른다.
 """
+import json
 import logging
 import os
 import shutil
@@ -60,12 +61,9 @@ def _gather(folder, candidates):
             except OSError as exc:
                 logger.warning("다른 폴더(%s)의 보낼 줄 기록 %s 을 옮기지 못했습니다: %s", other, stem, exc)
         journal = os.path.join(other, JOURNAL_NAME)
-        if os.path.exists(journal) and not os.path.exists(os.path.join(folder, JOURNAL_NAME)):
-            try:
-                shutil.move(journal, os.path.join(folder, JOURNAL_NAME))
-                logger.warning("다른 폴더(%s)에 남아 있던 지시 일지를 옮겼습니다", other)
-            except OSError as exc:
-                logger.warning("다른 폴더(%s)의 지시 일지를 옮기지 못했습니다: %s", other, exc)
+        if os.path.exists(journal):
+            # 이 폴더에도 있으면 합친다 — 예전엔 이쪽이 있으면 그쪽을 버려, 폴더가 오가는 사이 끝낸 기록을 잃었다
+            _absorb(journal, os.path.join(folder, JOURNAL_NAME), folder, after=None)
 
 
 def candidates(config_path):
@@ -106,27 +104,117 @@ def folder_for(config_path):
     raise OSError("보낼 줄 폴더를 쓸 수 없습니다")
 
 
+def _read_journal(path):
+    with open(path, encoding="utf-8-sig") as f:
+        data = json.load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: 일지 모양이 아닙니다")
+    return data
+
+
+def _union(first, then):
+    """차례를 지키며 합친다 — 앞의 것(오래된 쪽) 다음에 뒤의 것에만 있는 것."""
+    out = [str(x) for x in first or []]
+    seen = set(out)
+    for x in then or []:
+        if str(x) not in seen:
+            out.append(str(x))
+            seen.add(str(x))
+    return out
+
+
+def merge_journal(src, dst):
+    """src 일지를 dst 에 합친다 (dst 가 없으면 src 그대로) — 임시 파일에 쓰고 os.replace (디스크가 차도 반쯤 쓴 일지가 남지
+    않는다 — 반쯤 쓴 일지는 다음에 '못 읽음' 이 된다). 모든 목록은 합집합이 안전하다: 끝냄 · 실패는 더해도 그대로 참이고,
+    넘기는 중은 끝낸 것을 뺀다. dst 를 읽을 수 없으면(깨짐) 건드리지 않는다 — 그 신호(일지 잃음)는 그대로 중앙에 가야 한다."""
+    old = _read_journal(src)
+    cur = _read_journal(dst) if os.path.exists(dst) else {}
+    finished = _union(old.get("finished"), cur.get("finished"))
+    stages = {**(old.get("failed_stage") if isinstance(old.get("failed_stage"), dict) else {}),
+              **(cur.get("failed_stage") if isinstance(cur.get("failed_stage"), dict) else {})}
+    done = set(finished)
+    data = {"finished": finished, "failed": _union(old.get("failed"), cur.get("failed")), "failed_stage": stages,
+            "spooling": [i for i in _union(old.get("spooling"), cur.get("spooling")) if i not in done],
+            "withdraw": _union(old.get("withdraw"), cur.get("withdraw"))}
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst) or ".", prefix="commands.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+MERGED_NAME = "commands.merged.json"
+
+
+def _signature(path):
+    st = os.stat(path)
+    return [st.st_mtime_ns, st.st_size]
+
+
+def _absorb(src, dst, folder, after):
+    """다른 자리의 일지를 이 폴더의 일지에 합치고, 그 파일은 after 로 바꾸거나(None 이면 지운다). 바꾸기 · 지우기가 막히면
+    (쓰기 막힌 exe 폴더 · 백신 · OneDrive 잠금) 합친 그 모양(때 · 크기)을 적어 두어 다음에 또 합치지 않는다 — 그 파일이 바뀌면
+    (옛 판을 다시 켬) 다시 합친다."""
+    key = os.path.normcase(os.path.abspath(src))
+    merged_path = os.path.join(folder, MERGED_NAME)
+    try:
+        sig = _signature(src)
+        with open(merged_path, encoding="utf-8") as f:
+            merged = json.load(f)
+    except (OSError, ValueError):
+        merged = {}
+    if not isinstance(merged, dict):
+        merged = {}
+    if merged.get(key) == sig:
+        return
+    try:
+        merge_journal(src, dst)
+    except (OSError, ValueError) as exc:
+        logger.warning("지시 일지 %s 를 %s 에 합치지 못했습니다 — 다음 켤 때 다시 (%s)", src, dst, exc)
+        return
+    logger.warning("지시 일지 %s 를 %s 에 합쳤습니다", src, dst)
+    try:
+        if after:
+            os.replace(src, after)
+        else:
+            os.remove(src)
+        return
+    except OSError as exc:
+        logger.warning("합친 옛 일지 %s 를 치우지 못했습니다 — 다시 합치지 않게 적어 둡니다 (%s)", src, exc)
+    merged[key] = sig
+    try:
+        with open(merged_path, "w", encoding="utf-8") as f:
+            json.dump(merged, f)
+    except OSError:
+        pass
+
+
 def journal_path(config_path):
-    """지시 일지 — 기록 폴더의 commands.json. 설정 옆의 옛 central_journal.json 이 있으면 처음 한 번 옮기고 .bak 으로 남긴다
-    (새 일지가 이미 있으면 옛 것은 .bak 으로만 — 새 것이 더 최근이다). 설정 경로가 없으면(시험의 가짜 설정) None."""
+    """지시 일지 — 기록 폴더의 commands.json. 설정 옆의 옛 central_journal.json 이 있으면 합치고 .bak 으로 남긴다.
+    새 일지가 생긴 뒤로는 **늘 새 일지** — 예전엔 옛 파일을 .bak 으로 못 바꾸면 옛 자리를 다시 써, 쓰기 막힌 exe 폴더에서는
+    일지가 메모리에만 있었고(다시 켜면 끝낸 장을 중앙이 다시 보냄 — 두 장), 한 번 막혔다 풀리면 그 사이 기록을 잃었다.
+    설정 경로가 없으면(시험의 가짜 설정) None."""
     if not (isinstance(config_path, str) and config_path):
         return None
+    old = os.path.join(os.path.dirname(config_path) or ".", OLD_JOURNAL_NAME)
     try:
         folder = folder_for(config_path)
     except OSError as exc:
         logger.warning("지시 일지 폴더를 쓸 수 없습니다 — 설정 옆에 둡니다 (%s)", exc)
-        return os.path.join(os.path.dirname(config_path) or ".", OLD_JOURNAL_NAME)
+        return old
     new = os.path.join(folder, JOURNAL_NAME)
-    old = os.path.join(os.path.dirname(config_path) or ".", OLD_JOURNAL_NAME)
     if os.path.exists(old):
-        try:
-            if not os.path.exists(new):
-                shutil.copy2(old, new)
-                logger.warning("지시 일지를 %s 로 옮겼습니다 (옛 파일은 %s.bak)", new, OLD_JOURNAL_NAME)
-            os.replace(old, old + ".bak")
-        except OSError as exc:
-            logger.warning("옛 지시 일지를 옮기지 못했습니다 — 옛 자리를 그대로 씁니다 (%s)", exc)
-            return old
+        _absorb(old, new, folder, after=old + ".bak")
+        if not os.path.exists(new):
+            return old   # 합치지 못했고 새 일지도 없다 — 옛 일지를 그대로 (빈 일지로 시작하면 끝낸 기록을 잃는다)
     return new
 
 

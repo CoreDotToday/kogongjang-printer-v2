@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Windows 프린터 열거·연결 여부 조회·여백 없는 인쇄. Windows 전용."""
+import ctypes
 import logging
 import os
 
@@ -82,6 +83,30 @@ def _create_printer_dc(printer, devmode_blob=None):
     return hdc
 
 
+class _DOCINFOW(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_int), ("lpszDocName", ctypes.c_wchar_p), ("lpszOutput", ctypes.c_wchar_p),
+                ("lpszDatatype", ctypes.c_wchar_p), ("fwType", ctypes.c_ulong)]
+
+
+def _start_doc(hdc, doc_name, output=None):
+    """문서 시작 — 윈도우가 준 인쇄 작업 ID 를 돌려준다. pywin32 의 PyCDC.StartDoc 은 ID 를 버리고 None 을 돌려줘
+    (중앙 개편 D1-4 의 job-id 가 실제 프린터에서는 비어 있었다 — D1 끝 검토), 같은 GDI 의 StartDocW 를 직접 부른다.
+    MFC 의 CDC::StartDoc 도 ::StartDoc(m_hDC, …) 그대로라 뒤의 StartPage · EndDoc 은 그대로 쓴다. output 은 시험용 (파일로)."""
+    try:
+        start = ctypes.windll.gdi32.StartDocW
+        start.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DOCINFOW)]
+        start.restype = ctypes.c_int
+        handle = hdc.GetSafeHdc()
+    except (AttributeError, OSError):
+        hdc.StartDoc(doc_name)
+        return None
+    info = _DOCINFOW(ctypes.sizeof(_DOCINFOW), doc_name, output, None, 0)
+    job = start(handle, ctypes.byref(info))
+    if job <= 0:
+        raise win32ui.error(f"StartDoc 실패 ({ctypes.GetLastError()})")
+    return job
+
+
 def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offset=None):
     """여백 없이 이미지 인쇄. 실패 시 예외를 던지고 DC를 정리한다.
 
@@ -106,7 +131,7 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
             printable_area = hdc.GetDeviceCaps(110), hdc.GetDeviceCaps(111)
             printer_margins = (hdc.GetDeviceCaps(112), hdc.GetDeviceCaps(113))
 
-            win_job = hdc.StartDoc(doc_name)
+            win_job = _start_doc(hdc, doc_name)
             doc_started = True
             hdc.StartPage()
 

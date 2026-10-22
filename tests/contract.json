@@ -55,7 +55,12 @@
     "central.dispatch_wait_max": {
       "value": 180.0,
       "where": "backend/worker/worker.py DISPATCH_WAIT_MAX",
-      "meaning": "빈 프린터를 기다리는 상한"
+      "meaning": "같은 장을 이만큼 물고 있는 프린터는 아픈 대처럼 — 그 줄의 대기 장을 다른 대로 (D1-2. 개편 전엔 이 시간 뒤 바쁜 대에 그래도 넘겼다)"
+    },
+    "central.return_after": {
+      "value": 60.0,
+      "where": "backend/worker/assign.py RETURN_AFTER",
+      "meaning": "프린터가 꺼짐 · 오류 · 끊김인 지 이만큼이면 그 줄의 대기 장을 공용 줄 맨 앞으로 (되돌림, 사용자 결정 2026-10-20)"
     },
     "central.disconnected_wait_max": {
       "value": 1800.0,
@@ -70,7 +75,7 @@
     "central.undelivered_retry": {
       "value": 5.0,
       "where": "backend/worker/worker.py UNDELIVERED_RETRY",
-      "meaning": "전달 못 한 장을 다시 보내기까지"
+      "meaning": "받지 못한(거부 · 지시를 안 가져감) 프린터를 끊긴 것으로 보는 시간 — 그동안 다른 대로, 지나면 다시 그 대로도"
     },
     "central.worker_lease": {
       "value": 15,

@@ -18,7 +18,7 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, kiosk, outbox, printing, routing
+from . import VERSION, aliases, central, compose, devmode, kiosk, ledger, outbox, printing, routing
 from . import template as tpl
 from .config import get_config
 from .jobs import PrintJobQueue, QueueFull
@@ -280,6 +280,14 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
         logger.warning("[중앙제어] 중앙에 넘기지 못해 이 PC 에서 인쇄합니다 — %s", e)
         return None
     print_no = int(job.get("print_no") or 0)
+    if key:
+        # 중앙이 받았다 — 디스크에 (D1-5). 예전엔 메모리(Once, 10분)에만 남아, 다시 켠 뒤 링크가 꺼진 채 같은 열쇠가 오면
+        # 이 PC 에서 또 뽑았다 (중앙도 뽑았으면 두 장)
+        try:
+            _get_outbox().note(key, {"state": "sent", "print_no": print_no, "kind": job.get("kind") or kind or "",
+                                     "filename": filename or "card.png", "central_id": _central_id(link)})
+        except OSError as e:
+            logger.warning("[중앙제어] 중앙에 보낸 기록을 남기지 못했습니다: %s", e)
     return {
         "status": "queued",
         "file": filename,
@@ -345,72 +353,14 @@ OUTBOX_MAX_AGE = 15 * 60.0
 _STARTED = time.monotonic()
 
 
-def _probe_write(folder):
-    """정말 쓸 수 있는지 — 폴더가 이미 있는데 쓰기만 막힌 경우(OneDrive 잠금 · 제어된 폴더 액세스)는 만들기 · 읽기는
-    되므로 예전엔 그 폴더를 골라 줄에 넣을 때마다 503 이 났다."""
-    os.makedirs(folder, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix="probe.", suffix=".tmp")
-    os.close(fd)
-    os.remove(tmp)
-
-
-def _gather_outbox(folder, candidates):
-    """다른 실행이 다른 후보 폴더에 남긴 장을 이 폴더로 옮긴다 — 실행마다 고르는 폴더가 달라지면(처음엔 막혀
-    LOCALAPPDATA, 허용한 뒤엔 exe 옆) 그쪽의 '보낼 차례' 장은 다시 보내지 않아 빠지고, '보냄 · 직접 뽑음' 기록이
-    없어져 같은 열쇠를 다시 뽑았다. 그림(.bin)을 먼저, 상태(.json)를 나중에 — 상태만 오고 그림이 없는 장이 없게."""
-    import shutil
-
-    here = os.path.normcase(os.path.abspath(folder))
-    for other in candidates:
-        if os.path.normcase(os.path.abspath(other)) == here or not os.path.isdir(other):
-            continue
-        try:
-            names = os.listdir(other)
-        except OSError:
-            continue
-        for stem in sorted({n[:-5] for n in names if n.endswith(".json") and not n.startswith("item.")}):
-            if os.path.exists(os.path.join(folder, stem + ".json")):
-                continue   # 이 폴더에 이미 같은 열쇠 — 이쪽 기록을 둔다
-            try:
-                for ext in (".bin", ".json"):
-                    src = os.path.join(other, stem + ext)
-                    if os.path.exists(src):
-                        shutil.move(src, os.path.join(folder, stem + ext))
-                logger.warning("다른 폴더(%s)에 남아 있던 보낼 줄 기록 %s 을 옮겼습니다", other, stem)
-            except OSError as exc:
-                logger.warning("다른 폴더(%s)의 보낼 줄 기록 %s 을 옮기지 못했습니다: %s", other, stem, exc)
-
-
 def _get_outbox():
+    """중앙제어 기록의 열쇠 쪽 (보낼 줄 · 보냄 · 직접 뽑음) — app/ledger.py 가 고른 폴더. exe 폴더에 쓸 수 없으면(권한 · OneDrive
+    잠금) 다른 후보로 — 예전엔 여기서 OSError 가 나 열쇠가 있는 모든 /print-image 가 500 이었다."""
     global _outbox
     with _outbox_lock:
         if _outbox is None:
             path = getattr(get_config(), "path", None)
-            # exe 옆 → LOCALAPPDATA → 임시 폴더. exe 폴더에 쓸 수 없으면(권한 · OneDrive 잠금) 예전엔 여기서
-            # OSError 가 나 열쇠가 있는 모든 /print-image 가 500 — 인쇄 자체가 막혔다
-            places = [os.path.dirname(path)] if isinstance(path, str) and path else []
-            if os.environ.get("LOCALAPPDATA"):
-                places.append(os.path.join(os.environ["LOCALAPPDATA"], "CoreDotPrinter"))
-            places.append(tempfile.gettempdir())
-            folders = [os.path.join(base, "outbox") for base in places]
-            for i, folder in enumerate(folders):
-                try:
-                    _probe_write(folder)
-                    _gather_outbox(folder, folders)
-                    _outbox = outbox.Outbox(folder, _send_held)
-                    if i == len(folders) - 1 and len(folders) > 1:
-                        # 임시 폴더 — 윈도우 정리 · 디스크 정리로 지워질 수 있다. 중앙에 못 보낸 손님 카드가 사라진다 (B6)
-                        logger.warning("중앙으로 보낼 줄을 임시 폴더(%s)에 둡니다 — 이 프로그램 폴더와 LOCALAPPDATA 에 쓸 수 "
-                                       "없습니다. 윈도우 정리로 지워질 수 있으니 프로그램을 쓸 수 있는 폴더(OneDrive 밖)로 옮기세요",
-                                       folder)
-                    elif "onedrive" in folder.lower():
-                        logger.warning("중앙으로 보낼 줄이 OneDrive 안(%s)에 있습니다 — 동기화가 파일을 잠그면 보낼 줄 쓰기가 "
-                                       "실패할 수 있습니다. 프로그램을 OneDrive 밖(예: C:\\행사)에 두세요", folder)
-                    break
-                except OSError as exc:
-                    if i == len(folders) - 1:
-                        raise
-                    logger.warning("보낼 줄 폴더를 쓸 수 없습니다 (%s: %s) — 다른 곳에 둡니다", folder, exc)
+            _outbox = outbox.Outbox(ledger.folder_for(path if isinstance(path, str) else None), _send_held)
             central.outbox_stats = _outbox.stats   # 신호에 실어 중앙 대시보드가 '못 보낸 카드 N장' 을 알린다
             _outbox.start()
         return _outbox
@@ -443,6 +393,11 @@ def _norm_key(key):
 
 
 def _held_answer(meta):
+    if meta.get("state") == "sent" and int(meta.get("print_no") or 0):
+        # 중앙이 받은 장 — 처음 답과 같은 꼴 (사이트는 central-N 으로 상태를 묻는다)
+        return {"status": "queued", "file": meta.get("filename"), "printer": "중앙",
+                "job_id": f"central-{int(meta['print_no'])}", "print_no": int(meta["print_no"]), "kind": meta.get("kind"),
+                "central": True}
     return {"status": "queued", "file": meta.get("filename"), "printer": "중앙(보낼 줄)",
             "job_id": f"pending-{meta['key']}", "central": True, "pending": meta.get("state") == "waiting"}
 
@@ -687,7 +642,8 @@ def get_print_job_by_key(job_key: str):
         return JSONResponse(status_code=202, content={"job_id": None, "status": "processing"})
     held = _get_outbox().get(job_key)
     if held is not None:
-        return {"job_id": f"pending-{job_key}", "status": "queued"}
+        answer = _held_answer(held)   # 다시 켜져 Once 가 잊어도 — 중앙에 보낸 장은 central-N, 들고 있는 장은 pending-열쇠
+        return {"job_id": answer["job_id"], "status": "queued"}
     # 이 프로그램이 다시 켜져 잊었을 수 있다 — 중앙이 받았는지 묻는다
     state, job = central.lookup_by_key(central.get_link(), job_key)
     if state == "found":

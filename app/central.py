@@ -861,8 +861,10 @@ class CentralLink:
         # 끝낸 · 실패한 · 넘기는 중인 지시와 '직접 뽑았으니 빼 달라' 를 디스크에 — 다시 켜져도 남는다
         path = getattr(config, "path", None)
         path = path if isinstance(path, str) and path else None   # 시험의 가짜 설정 — 디스크에 쓰지 않는다
-        self.journal = Journal(os.path.join(os.path.dirname(path) or ".", "central_journal.json") if path else None,
-                               keep=FINISHED_KEEP)
+        # 일지는 보낼 줄과 같은 폴더의 commands.json (app/ledger.py — 옛 설정 옆 central_journal.json 은 처음 한 번 옮긴다)
+        from . import ledger
+
+        self.journal = Journal(ledger.journal_path(path) if path else None, keep=FINISHED_KEEP)
         self.finished = self.journal.finished
         self.failed = self.journal.failed   # finished 가운데 실패한 것 — 같은 신호에 싣는다
         self.boot = uuid.uuid4().hex[:12]   # 켤 때마다 — 중앙이 '다시 켜졌다' 를 안다

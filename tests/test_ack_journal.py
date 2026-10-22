@@ -110,7 +110,7 @@ class AckTest(unittest.TestCase):
         self.assertEqual(printers.printed, ["card-0002"])
         self.assertEqual(acks[0]["id"], "cmd00002")
         self.assertEqual(acks[0]["boot"], link.boot)
-        again = Journal(os.path.join(self.tmp, "central_journal.json"))   # 다시 켜졌다 치자
+        again = Journal(link.journal.path)   # 다시 켜졌다 치자 (일지는 보낼 줄 폴더의 commands.json — ledger)
         self.assertIn("cmd00002", again.finished)
         self.assertEqual(list(again.spooling), [])
 
@@ -140,7 +140,7 @@ class AckTest(unittest.TestCase):
         link.heartbeat_once()
         self.assertIn("cmd-q-1", beats[-1]["failed"])
         self.assertEqual(beats[-1]["failed_stage"], {"cmd-q-1": "queue"})
-        again = Journal(os.path.join(self.tmp, "central_journal.json"))   # 다시 켜졌다 치자
+        again = Journal(link.journal.path)   # 다시 켜졌다 치자 (일지는 보낼 줄 폴더의 commands.json — ledger)
         self.assertEqual(again.failed_stage, {"cmd-q-1": "queue"})
 
     def test_the_heartbeat_tells_the_central_it_acks_and_its_boot(self):
@@ -165,7 +165,7 @@ class WithdrawOnDiskTest(unittest.TestCase):
         self.assertEqual(list(again.withdraw), ["key-1"])
         again._send_withdrawals()
         self.assertEqual(list(again.withdraw), [])
-        self.assertEqual(list(Journal(os.path.join(tmp, "central_journal.json")).withdraw), [])
+        self.assertEqual(list(Journal(again.journal.path).withdraw), [])
 
 
 if __name__ == "__main__":

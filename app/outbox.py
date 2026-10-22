@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""중앙으로 보낼 줄 — 중앙에 닿지 않거나 받았는지 모를 때 카드를 버리지 않고 디스크에 들고 있다가 다시 보낸다.
+"""중앙제어로 받은 열쇠(job_key)마다 한 기록 — 보낼 줄, 그리고 중앙에 보낸 장 · 이 PC 에서 뽑은 장의 기록 (app/ledger.py).
+
+중앙에 닿지 않거나 받았는지 모를 때 카드를 버리지 않고 디스크에 들고 있다가 다시 보낸다.
 
 같은 열쇠(job_key)로 다시 보내므로 중앙이 이미 받아 두었으면 그 장을 돌려줄 뿐 두 장이 되지 않는다.
 예전엔 받았는지 모를 때 이 PC 에서 바로 뽑고 '빼 달라' 를 보냈는데, 중앙이 이미 프린터로 넘겼으면 두 장이 됐고
@@ -7,7 +9,8 @@
 
 카드마다 그림(.bin)과 상태(.json)를 남긴다 — 프로그램이 다시 켜져도 이어서 보낸다. 보낸 뒤엔 그림을 지우고
 상태만 하루 남긴다 (사이트가 `pending-<열쇠>` 로 상태를 묻는다).
-상태: waiting(보낼 차례) · sent(중앙이 받음, print_no) · local(이 PC 에서 뽑음, local_job) · failed(error)
+상태: waiting(보낼 차례) · sent(중앙이 받음, print_no · central_id — 바로 보낸 장도, D1-5) · local(이 PC 에서 뽑음, local_job) ·
+failed(error) · unknown(끝을 모름)
 """
 import hashlib
 import json
@@ -144,6 +147,16 @@ class Outbox:
         with self._lock:
             meta = self._items.get(key)
             return dict(meta) if meta else None
+
+    def by_print_no(self, print_no, central_id=""):
+        """중앙 번호로 — 그 중앙에 보낸(sent) 장의 기록 (central_id 를 주면 그 중앙 것만). 없으면 None.
+        중앙이 돌려준 장(돌려받기, 개편 C)이나 사이트가 central-N 으로 묻는 장을 열쇠 기록과 잇는다."""
+        with self._lock:
+            for meta in self._items.values():
+                if (meta.get("state") == "sent" and int(meta.get("print_no") or 0) == int(print_no)
+                        and (not central_id or meta.get("central_id") in ("", central_id))):
+                    return dict(meta)
+        return None
 
     def from_this_run(self, key):
         """이 프로그램이 켜진 뒤에 넣은 장인가 (아니면 지난번 실행에서 남은 장)."""

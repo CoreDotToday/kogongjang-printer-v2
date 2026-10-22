@@ -44,7 +44,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import VERSION, aliases
+from . import VERSION, aliases, pin_join
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +52,7 @@ AGENT_VERSION = f"coredot-{VERSION}"
 #: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
 CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
-        "failed-stage", "clock", "caps")
+        "failed-stage", "clock", "caps", "pin-join")
 HEARTBEAT_SECONDS = 3.0
 RETRY_SECONDS = 3.0
 POLL_TIMEOUT = 25.0            # 중앙의 긴 폴링 상한과 같다 — 응답 대기는 이보다 조금 길게
@@ -97,7 +97,7 @@ KEY_URL = "central_url"
 KEY_TOKEN = "central_token"
 KEY_HOST = "central_host"
 KEY_ROLE = "central_role"
-KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (예: K7Q2-M9XA-3PTR) — 넣으면 번호 없이 붙는다
+KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (숫자 4자리, 예: 4821) — 넣으면 번호 없이 붙는다
 KEY_DEVICE = "device_id"           # 이 PC 의 기기 ID — 같은 이름의 PC 가 둘이어도 중앙이 가린다
 KEY_DEVICE_MACHINE = "device_machine"   # 그 기기 ID 를 만든 PC 의 지문 — 설정째 다른 PC 로 옮기면 다르다 (B6)
 KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, url}} — 행사장을 오가도 다시 붙이지 않게
@@ -108,9 +108,7 @@ KEY_HERE = "central_here"          # 이 PC 를 중앙으로 — 켜면 이 PC �
 LOCAL_KEY_SECONDS = 30.0           # 이 PC 중앙의 연결 키를 이만큼마다 다시 묻는다 (키 바꾸기를 따라가게)
 ROW_ASK_AGAIN = 30.0   # 중앙이 [줄로 만들기] 를 되풀이해 보내도 이만큼 안에는 한 번만 만든다 (화면이 줄을 쓰는 사이)
 
-#: 연결 키 글자 — 중앙과 같다 (헷갈리는 0/O · 1/I/L 은 뺀다)
-JOIN_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-REDISCOVER_SECONDS = 45.0   # 저장된 주소에 이만큼 닿지 않으면 같은 네트워크에서 키의 중앙을 다시 찾는다
+REDISCOVER_SECONDS = 45.0   # 저장된 주소에 이만큼 닿지 않으면 같은 네트워크에서 붙었던 중앙을 다시 찾는다
 JOIN_WRONG_WAIT = 30.0      # 키가 틀렸을 때 다시 묻기까지
 
 # 프린터가 어디에 있나 — 중앙제어 탭에서 고른다
@@ -283,49 +281,33 @@ def parse_beacon_info(data, sender_ip):
 
 
 def normalize_join_key(text):
-    """'k7q2 m9xa 3ptr' · 'K7Q2M9XA3PTR' → 'K7Q2-M9XA-3PTR' (옛 8글자 키는 'K7Q2-M9XA'). 모양이 아니면 빈칸 (중앙과 같은 규칙)."""
-    raw = "".join(c for c in (text or "").upper() if c.isalnum())
-    if len(raw) not in (8, 12) or any(c not in JOIN_ALPHABET for c in raw):
-        return ""
-    return "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+    """연결 키 — 숫자 4자리 ('12 34' · '12-34' → '1234'). 모양이 아니면 빈칸 (중앙과 같은 규칙, pin_join.normalize_pin).
+
+    사용자 결정(2026-10-22): 'K7Q2-M9XA-3PTR' 같은 긴 키는 PC 마다 치기 힘들고 오래 걸린다 → 숫자 4자리. 키는 중앙에 보내지
+    않는다 — 붙을 때 짝 맞추기(pin_join, SPAKE2)로 서로 같은 키를 아는지만 확인한다. 예전 꼴(영문 · 8 · 12글자)은 빈칸."""
+    return pin_join.normalize_pin(text)
 
 
-#: 서명 열쇠를 늘리는 횟수 — 중앙 agents.PROOF_ROUNDS 와 같아야 한다
-PROOF_ROUNDS = 300_000
-_PROOF_KEYS = {}
+def pick_central(found, remembered=(), try_any=False):
+    """들린 중앙들 중 붙을 곳 — 예전에 붙었던 중앙, 없으면 하나뿐일 때만.
 
-
-def proof_key(join_key):
-    """중앙의 서명(proof)을 확인하는 열쇠 — PBKDF2-HMAC-SHA256(연결 키, 'coredot-join:'+중앙 ID, PROOF_ROUNDS) (중앙과 같은 규칙).
-
-    다시 점검(2026-10-22): /central/info 의 서명은 누구나 받아 갈 수 있어, 비밀 4글자 · 늘리지 않은 열쇠면 서명 하나로 0.2초 만에
-    키를 맞혔다. 비밀 8글자 + 늘린 열쇠면 몇 달."""
-    got = _PROOF_KEYS.get(join_key)
-    if got is None:
-        got = hashlib.pbkdf2_hmac("sha256", join_key.encode("utf-8"), f"coredot-join:{join_key[:4]}".encode("utf-8"),
-                                  PROOF_ROUNDS).hex()
-        if len(_PROOF_KEYS) > 16:
-            _PROOF_KEYS.clear()
-        _PROOF_KEYS[join_key] = got
-    return got
-
-
-def pick_central(found, want_id="", remembered=()):
-    """들린 중앙들 중 붙을 곳. 키가 있으면 그 키의 중앙만, 없으면 예전에 붙었던 중앙, 그래도 없으면 하나뿐일 때만.
-
-    중앙이 둘 이상 들리는데 고를 근거가 없으면 None — 아무 데나 붙지 않는다 (층마다 중앙이 있는 행사장).
+    연결 키가 있으면(try_any) 여럿이어도 차례로 해 본다 — 키에는 중앙 ID 가 없지만, 짝 맞추기가 그 키의 중앙인지 가려 준다
+    (아니면 그 주소를 빼고 다음). 키도 없이 중앙이 둘 이상 들리면 None — 아무 데나 붙지 않는다 (층마다 중앙이 있는 행사장).
     """
-    if want_id:
-        return next((f for f in found if f.get("id") == want_id), None)
     known = next((f for f in found if f.get("id") and f["id"] in remembered), None)
     if known:
         return known
     urls = {f["url"] for f in found}
-    return found[0] if len(urls) == 1 else None
+    if len(urls) == 1:
+        return found[0]
+    if try_any and found:
+        return min(found, key=lambda f: (not f.get("id"), f["url"]))   # ID 있는(새 판) 중앙 먼저, 늘 같은 차례로
+    return None
 
 
 def find_centrals(timeout, stop=None, port=None, want_id="", settle=2.5):
-    """timeout 초 동안 중앙의 방송을 모은다 → [{url, id, name}]. 찾는 ID 가 들리면 바로, 아니면 첫 방송 뒤 settle 초 더 듣는다."""
+    """timeout 초 동안 중앙의 방송을 모은다 → [{url, id, name}]. 찾는 ID 가 들리면 바로, 아니면 첫 방송 뒤 settle 초 더 듣는다
+    (여럿이 들리는 행사장에서 연결 키로 차례로 해 보려면 다 들어야 한다)."""
     port = DISCOVERY_PORT if port is None else port   # 기본값을 정의할 때 굳히지 않는다 — 포트를 바꾸면 따라가게
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -386,19 +368,21 @@ def clean_row_settings(value):
 
 
 def key_change_warning(old_key, new_key, current_central_id, waiting):
-    """바꾸기 전 점검 — 다른 중앙의 키로 바꾸는데 보낼 줄에 장이 있으면 물을 말, 아니면 None.
+    """바꾸기 전 점검 — 키를 바꾸는데 보낼 줄에 장이 있으면 물을 말, 아니면 None.
 
-    보낼 줄의 장은 지금 중앙에 보내려다 답을 못 받은 것이다 (받았을 수도 있다). 키를 바꾸면 그 장들은 새 중앙으로 보내지 않고
-    '모름' 으로 남긴다 (_send_held — 옛 중앙이 이미 받아 뽑았으면 두 장이 되므로). 같은 중앙의 키(앞 4자리가 같음)면 묻지 않는다.
+    보낼 줄의 장은 지금 중앙에 보내려다 답을 못 받은 것이다 (받았을 수도 있다). 다른 중앙의 키면 그 장들은 새 중앙으로 보내지
+    않고 '모름' 으로 남긴다 (_send_held — 옛 중앙이 이미 받아 뽑았으면 두 장이 되므로). 숫자 4자리 키에는 중앙 ID 가 없어
+    같은 중앙의 새 키인지 미리 알 수 없다 — 장이 있으면 묻는다 (같은 중앙이면 그대로 보낸다). 붙은 중앙도 옛 키도 없었으면 묻지 않는다.
     """
-    new_id = normalize_join_key(new_key)[:4]
-    old_id = normalize_join_key(old_key)[:4] or (current_central_id or "")
-    if not waiting or not new_id or not old_id or new_id == old_id:
+    new = normalize_join_key(new_key)
+    old = normalize_join_key(old_key)
+    if not waiting or not new or new == old or not (old or current_central_id):
         return None
-    return (f"보낼 줄에 {waiting}장이 있습니다 — 지금 중앙({old_id})으로 보내려다 답을 못 받은 장입니다.\n\n"
-            f"키를 바꾸면 이 장들은 새 중앙({new_id})으로 보내지 않고 '나왔는지 모름' 으로 남깁니다 (옛 중앙이 이미 받아 "
-            "뽑았으면 두 장이 되므로). 옛 중앙 대시보드에서 그 장들이 나왔는지 보고, 안 나온 장만 사이트에서 다시 인쇄하세요.\n\n"
-            "그래도 바꿀까요?")
+    where = f"지금 중앙({current_central_id})" if current_central_id else "지금 중앙"
+    return (f"보낼 줄에 {waiting}장이 있습니다 — {where}으로 보내려다 답을 못 받은 장입니다.\n\n"
+            "새 키가 다른 중앙의 키라면 이 장들은 그 중앙으로 보내지 않고 '나왔는지 모름' 으로 남깁니다 (옛 중앙이 이미 받아 "
+            "뽑았으면 두 장이 되므로). 옛 중앙 대시보드에서 그 장들이 나왔는지 보고, 안 나온 장만 사이트에서 다시 인쇄하세요. "
+            "같은 중앙에서 키만 바꾼 것이면 그대로 보냅니다.\n\n그래도 바꿀까요?")
 
 
 def describe_row_settings(row):
@@ -847,6 +831,8 @@ class CentralLink:
         self.host = self.base_host
         self._bad_urls = set()          # 서명이 맞지 않은 중앙 주소 — 다시 찾을 때 고르지 않는다 (가짜 중앙)
         self._signed_at = ""            # 마지막으로 본 서명의 '닿은 주소' (옮겨 온 서명 알림에)
+        self._pin_wrong = set()         # 이 연결 키를 모르는 중앙 주소 (짝 맞추기가 맞지 않음) — 켤 때(키를 바꾸면) 지운다
+        self._rejoin = False            # 화면에서 키를 새로 넣었다 — 토큰이 있어도 그 키로 붙어 본다 (다른 중앙으로 옮기기)
         self.client = None
         self.state = "off"
         self.code = ""
@@ -1055,6 +1041,7 @@ class CentralLink:
             self._stop.clear()
             self._unauthorized.clear()
             self._warned.clear()
+            self._pin_wrong.clear()
             self._thread = threading.Thread(target=self._run, args=(gen,), daemon=True, name=f"central-link-{gen}")
             self._thread.start()
 
@@ -1076,6 +1063,12 @@ class CentralLink:
         self._drop_token()
         self._unauthorized.set()
 
+    def key_changed(self):
+        """화면에서 연결 키를 새로 넣었다 — 다음 연결에서 토큰이 있어도 그 키로 붙어 본다. 키에 중앙 ID 가 없어, 같은 네트워크의
+        다른 중앙으로 옮기려고 넣은 키인지 알 수 없다 — 지금 중앙이 그 키를 알면 그대로(새 토큰), 모르면 키를 아는 중앙을 찾는다.
+        맞는 중앙이 없으면 '키 확인 필요' — 키를 지우면 예전 중앙에 토큰으로 다시 붙는다."""
+        self._rejoin = True
+
     # -- 실행 ---------------------------------------------------------------
     def _run(self, gen=None):
         gen = self._gen if gen is None else gen
@@ -1092,31 +1085,18 @@ class CentralLink:
                     if not self._current(gen):
                         break   # 그 사이 주소 · 키가 바뀌어 새 세대가 돈다 — 옛 연결로 덮지 않는다
                     self.client, self.central_id = client, central_id
-                if verdict in ("fake", "unsigned", "elsewhere"):
-                    # 이 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 — 키 · 토큰을 보내지 않고 다른 곳을 찾는다
+                if verdict in ("fake", "elsewhere"):
+                    # 서명하던 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 — 토큰을 보내지 않고 다른 곳을 찾는다
                     self._set_state("fake")
                     self._warn_once(f"fake-{url}", {
-                        "fake": f"{url} 의 중앙이 이 PC 의 연결 키 · 토큰으로 서명하지 못했습니다 — 가짜 중앙일 수 있어 키 · 토큰을 "
-                                "보내지 않고 같은 네트워크에서 다시 찾습니다",
-                        "unsigned": f"{url} 의 중앙이 연결 키의 ID 로 답하면서 서명을 하지 못합니다 — 같은 ID 를 흉내 내는 기기이거나 옛 판"
-                                    "(2.2.5 이하) 중앙입니다. 키를 보내지 않고 다시 찾습니다 (옛 판 중앙이면 중앙을 새 판으로 바꾸거나, "
-                                    "연결 키를 지우고 연결 번호로 붙으세요)",
+                        "fake": f"{url} 의 중앙이 이 PC 의 토큰으로 서명하지 못했습니다 — 가짜 중앙일 수 있어 토큰을 보내지 않고 "
+                                "같은 네트워크에서 다시 찾습니다",
                         "elsewhere": f"{url} 에서 받은 서명이 다른 주소({self._signed_at}) 의 것입니다 — 진짜 중앙의 서명을 옮겨 주는 기기"
-                                     "(또는 공유기의 포트 넘기기)라 키 · 토큰을 보내지 않고 같은 네트워크에서 다시 찾습니다",
+                                     "(또는 공유기의 포트 넘기기)라 토큰을 보내지 않고 같은 네트워크에서 다시 찾습니다",
                     }[verdict])
                     self._bad_urls.add(url)
                     self._rediscover = True
                     self._stop.wait(RETRY_SECONDS)
-                    continue
-                if verdict == "key-mismatch":
-                    # 키의 서명이 맞지 않는다 — 대부분 키를 잘못 넣었거나 옛 키다. 키를 보내지 않고 새 키를 기다린다
-                    # (예전엔 틀린 키를 중앙에 보내 403 을 받았다 — 그 주소가 가짜면 맞는 키도 그렇게 넘어갔다)
-                    self._set_state("key")
-                    self._say(f"연결 키가 {url} 의 중앙과 맞지 않습니다 — 중앙 PC 대시보드 설정 탭의 키를 넣고 [저장] 하세요 "
-                              "(맞게 넣었는데도 그러면 같은 ID 로 방송하는 다른 기기일 수 있습니다 — 키를 보내지 않았습니다)",
-                              logging.WARNING)
-                    while self._current(gen):
-                        self._stop.wait(1.0)
                     continue
                 self.host = self._host_for(central_id)
                 key = self.join_key
@@ -1148,14 +1128,9 @@ class CentralLink:
                     self._rediscover = True
                     self._stop.wait(RETRY_SECONDS)
                     continue
-                if key and self.central_id and self.central_id != key[:4]:
-                    # 주소로 찾아간 중앙이 키의 중앙이 아니다 — 행사장을 옮겼는데 옛 주소가 저장돼 있는 경우
-                    self._warn_once("other-central", f"{url} 의 중앙은 연결 키({key[:4]}…)의 중앙이 아닙니다 — "
-                                                     "같은 네트워크에서 키의 중앙을 찾습니다")
-                    self._rediscover = True
-                    self._stop.wait(RETRY_SECONDS)
-                    continue
                 self.client.token = self._token_for(self.central_id) if verdict != "token-unproven" else ""
+                if self._rejoin and key and self.local is None:
+                    self.client.token = ""   # 화면에서 키를 새로 넣었다 — 그 키로 붙어 본다 (맞으면 새 토큰, 다른 중앙이면 옮긴다)
                 if not self.client.token:
                     ok = self._join(gen) if key and self.central_id else self._pair(gen)
                     if not ok:
@@ -1168,13 +1143,12 @@ class CentralLink:
             self._say("꺼짐")
 
     def _probe_central(self, client):
-        """(그 주소의 중앙 ID, 닿았는지, 판정) — 키 · 토큰을 보내기 전에 그 중앙이 진짜인지 본다 (B6, 중앙 /central/info 의 서명).
+        """(그 주소의 중앙 ID, 닿았는지, 판정) — 토큰을 보내기 전에 그 중앙이 진짜인지 본다 (B6, 중앙 /central/info 의 토큰 서명).
 
-        판정 — ok: 서명 확인(또는 보낼 비밀이 없음) / old: 서명을 모르는 옛 중앙(처음 보는 ID) /
-        fake: 서명할 줄 알던 ID 가 서명 없이 답함 — 가짜가 확실하다 /
-        key-mismatch: 키의 서명이 맞지 않음 — 키를 잘못 넣었거나(대부분) 같은 ID 로 방송하는 다른 기기. 키를 보내지 않는다 /
+        판정 — ok: 서명 확인(또는 보낼 토큰이 없음) / old: 서명을 모르는 옛 중앙(처음 보는 ID) /
+        fake: 확인했던 ID 가 서명 없이 답함 — 가짜가 확실하다 / elsewhere: 다른 주소에서 받은 서명 /
         token-unproven: 토큰 서명이 맞지 않음 (해제됐거나 다른 기기) — 토큰을 보내지 않고 키로, 없으면 연결 번호로 붙는다.
-        서명이 틀린 것만으로는 '키가 틀림' 과 '가짜' 를 가를 수 없다 — 그래서 어느 쪽이든 비밀은 보내지 않는다."""
+        연결 키는 여기서 보지 않는다 — 숫자 4자리라 키로 만든 서명은 맞혀진다. 키로 붙을 때 짝 맞추기가 확인한다 (_join)."""
         nonce = secrets.token_hex(16)
         try:
             info = client.get_json(f"/central/info?nonce={nonce}&host={self._host_q}", timeout=5) or {}
@@ -1193,81 +1167,65 @@ class CentralLink:
                 info = again if isinstance(again, dict) else info
             except Exception:
                 pass
-        key = self.join_key
         token = self._token_for(central_id)
         known = self._centrals().get(central_id) if central_id else None
         pinned = isinstance(known, dict) and bool(known.get("proof"))
-        if "proof" not in info:
-            if pinned:
-                return central_id, True, "fake"
-            if key and central_id and key[:4] == central_id:
-                # 키의 중앙이라면서 서명이 없다 — 처음 붙는 PC 는 옛 판과 흉내를 가를 수 없으니 키를 보내지 않는다 (B 전체 검증에서 찾음:
-                # 예전엔 '옛 판' 으로 보고 키를 보냈다)
-                return central_id, True, "unsigned"
-            return central_id, True, "old"
+        if "addr" not in info:
+            return central_id, True, ("fake" if pinned else "old")
         addr = str(info.get("addr") or "")
         self._signed_at = addr
         if not addr_matches(client.target, addr):
             return central_id, True, "elsewhere"   # 서명은 이 PC 가 찾아간 주소의 것이 아니다 — 옮겨 온 서명
-        key_ok = None
-        if key and central_id and key[:4] == central_id:
-            key_ok = hmac.compare_digest(str(info.get("proof") or ""), central_proof(proof_key(key), nonce, addr))
-        if token:
-            secret = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            expected = central_proof(secret, nonce, f"{self._host_for(central_id)}|{addr}")
-            if hmac.compare_digest(str(info.get("token_proof") or ""), expected):
-                self._pin_proof(central_id)
-                if key_ok is False:
-                    why = ("중앙을 새 판으로 올려 키가 12글자가 됐습니다" if len(key) == 9   # 'XXXX-XXXX' — 올리기 전 중앙의 키
-                           else "중앙에서 키를 바꿨나 봅니다")
-                    self._warn_once(f"key-old-{central_id}", f"이 PC 의 연결 키가 중앙의 지금 키와 다릅니다 ({why}) — "
-                                                             "토큰으로 붙어 있어 그대로 되지만, 중앙 PC 대시보드 설정 탭의 새 키를 넣어 두세요")
-                return central_id, True, "ok"
-            if key_ok is None:
-                return central_id, True, "token-unproven"
-        if key_ok is False:
-            return central_id, True, "key-mismatch"
-        if key_ok:
+        if not token:
+            return central_id, True, "ok"
+        secret = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        expected = central_proof(secret, nonce, f"{self._host_for(central_id)}|{addr}")
+        if hmac.compare_digest(str(info.get("token_proof") or ""), expected):
             self._pin_proof(central_id)
-        return central_id, True, "token-unproven" if token else "ok"
+            return central_id, True, "ok"
+        return central_id, True, "token-unproven"
 
     def _find_url(self, gen=None):
         """저장된 주소, 없으면(또는 그 주소에 오래 닿지 않으면) 방송을 듣는다. stop 이 서면 빈 문자열.
 
-        연결 키가 있으면 그 키의 중앙만 고른다 — 같은 네트워크에 중앙이 여럿이어도, 행사장을 옮겨도.
-        키가 없으면 예전에 붙었던 중앙, 그래도 없으면 하나만 들릴 때만 붙는다 (아무 데나 붙지 않게).
+        예전에 붙었던 중앙을 먼저 고른다 — 같은 네트워크에 중앙이 여럿이어도, 행사장을 옮겨도. 없으면 하나만 들릴 때만 붙고,
+        연결 키가 있으면 여럿이어도 차례로 해 본다 (짝 맞추기가 맞지 않은 주소는 빼고 — 다 아니면 '키 확인 필요').
         """
         gen = self._gen if gen is None else gen
         if self.local is not None:
             return self.local.url   # 이 PC 를 중앙으로 — 찾을 것 없이 이 PC 의 중앙
         saved = normalize_url(self.config.get(KEY_URL, ""))
         rediscover, self._rediscover = self._rediscover, False
-        if saved and not rediscover:
+        key = self.join_key
+        if saved and not rediscover and not (key and saved in self._pin_wrong):
             return saved
         self._set_state("finding")
-        key = self.join_key
         if "finding" not in self._warned:
             self._warned.add("finding")
-            self._say("같은 네트워크에서 " + (f"연결 키의 중앙({key[:4]})을" if key else "중앙을")
-                      + f" 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초씩 계속)")
+            self._say(f"같은 네트워크에서 중앙을 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초씩 계속)")
         started = time.monotonic()
-        heard = find_centrals(DISCOVERY_WAIT_SECONDS, self._stop, want_id=key[:4] if key else "")
+        heard = find_centrals(DISCOVERY_WAIT_SECONDS, self._stop)
         heard = [h for h in heard if h.get("url") not in self._bad_urls]   # 서명이 틀렸던 주소(가짜 중앙)는 고르지 않는다
-        pick = pick_central(heard, key[:4] if key else "", set(self._centrals()))
+        if key:
+            fresh = [h for h in heard if h.get("url") not in self._pin_wrong]
+            if (heard and not fresh) or (not heard and saved and saved in self._pin_wrong):
+                return self._wait_for_right_key(gen)
+            heard = fresh
+        pick = pick_central(heard, set(self._centrals()), try_any=bool(key))
         if not pick and len(heard) > 1 and self._current(gen):
             names = ", ".join(f"{h.get('name') or '?'}({h['url']})" for h in heard)
-            self._warn_once("many-centrals", f"중앙이 여럿 들립니다 — {names}. 연결 키를 넣으면 그 중앙에 붙습니다")
+            self._warn_once("many-centrals", f"중앙이 여럿 들립니다 — {names}. 연결 키를 넣으면 그 키의 중앙에 붙습니다")
         found = pick["url"] if pick else ""
         if found:
             self._warned.discard("finding")
             self._warned.discard("no-beacon")
             self._say(f"중앙을 찾았습니다 — {pick.get('name') or ''} {found}".replace("  ", " "))
             if saved and found != saved:
-                # 저장해 둔 주소가 바뀌었다(행사장을 옮김 · 중앙 PC 의 주소가 바뀜) — 키로 확인한 새 주소로 바꿔 둔다
+                # 저장해 둔 주소가 바뀌었다(행사장을 옮김 · 중앙 PC 의 주소가 바뀜) — 새 주소로 바꿔 둔다
                 self.config.set(KEY_URL, found)
                 self._say(f"중앙 주소가 바뀌었습니다: {saved} → {found}")
             self.on_event("url", found)
-        elif saved:
+        elif saved and not (key and saved in self._pin_wrong):
             found = saved   # 방송으로 못 찾았다 — 저장된 주소로 다시 해 본다
         elif self._current(gen):
             self._warn_once("no-beacon", "중앙의 방송이 들리지 않습니다 — 중앙이 켜져 있는지 보거나 주소를 직접 적어 주세요 "
@@ -1277,47 +1235,76 @@ class CentralLink:
             self._stop.wait(DISCOVERY_WAIT_SECONDS if quick else RETRY_SECONDS)
         return found or ""
 
+    def _wait_for_right_key(self, gen):
+        """들리는 중앙 어느 것도 이 연결 키를 모른다 — 키를 잘못 넣었다(대부분). 새 키를 넣고 [저장] 하면 다시 시작한다."""
+        self._set_state("key")
+        self._say("연결 키가 맞는 중앙이 없습니다 — 중앙 PC 대시보드 설정 탭의 숫자 4자리를 넣고 [저장] 하세요"
+                  + (" (키를 지우면 예전에 붙었던 중앙에 다시 붙습니다)" if self._rejoin and self._centrals() else ""),
+                  logging.WARNING)
+        while self._current(gen):
+            self._stop.wait(1.0)
+        return ""
+
     def _join(self, gen=None):
-        """연결 키로 붙는다 — 토큰과 중앙이 정한 PC 이름을 받으면 저장하고 True. 키를 지우거나 stop 이 서면 False."""
+        """연결 키(숫자 4자리)로 붙는다 — 짝 맞추기(pin_join). 키는 보내지 않는다.
+
+        중앙의 확인값이 맞을 때(= 그 중앙이 이 키를 안다, 찾아간 주소의 중앙이다)만 끝 걸음을 보내 토큰과 중앙이 정한 PC 이름을
+        받는다 → 저장하고 True. 맞지 않으면 — 키가 틀렸거나, 같은 네트워크의 다른 중앙이거나, 가짜 — 빈 확인값으로 끝 걸음을
+        보내(진짜 중앙이면 기록한다) 그 주소를 빼고 다시 찾게 하고 False. 키를 지우거나 stop 이 서면 False."""
         gen = self._gen if gen is None else gen
         self._set_state("joining")
         while self._current(gen):
             key = self.join_key
             if not key:
                 return False   # 키를 지웠다 — 연결 번호로
+            target = self.client.target
+            x, x_hex = pin_join.pc_start(key, self.central_id)
             try:
-                answer = self.client.post_json("/agents/join", {
-                    "key": key, "host": self.host, "device_id": self.device_id, "version": AGENT_VERSION}, timeout=10)
+                started = self.client.post_json("/agents/join/start", {
+                    "host": self.host, "device_id": self.device_id, "version": AGENT_VERSION, "x": x_hex}, timeout=10)
             except urllib.error.HTTPError as e:
-                detail = _http_detail(e)
-                reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
-                if e.code == 403 and reason == "blocked":
-                    # 중앙에서 연결 해제한 PC — 운영자가 [다시 허용] 하면 붙는다. 막힌 시도는 잠금에 세지 않으니 천천히 계속 묻는다
-                    self._set_state("blocked")
-                    self._warn_once("join-blocked", f"중앙에서 이 PC 의 연결을 해제했습니다 — {detail}")
-                    self._stop.wait(JOIN_WRONG_WAIT)
+                if self._join_refused(e, gen, first=True):
                     continue
-                if e.code == 403:
-                    # 키가 틀렸다 — 같은 키로 다시 물어도 맞을 일이 없고, 되풀이하면 이 PC 가(여럿이면 모두가) 잠긴다.
-                    # 새 키를 넣고 [저장] 하면 연결을 다시 시작하므로 여기서는 기다리기만 한다
-                    self._set_state("key")
-                    self._say(f"연결 키가 맞지 않습니다 — {detail}. 중앙 PC 대시보드 설정 탭의 키를 넣고 [저장] 하세요",
-                              logging.WARNING)
-                    while self._current(gen):
-                        self._stop.wait(1.0)
-                    return False
-                if e.code == 429:
-                    self._set_state("locked")
-                    self._warn_once("join-429", f"연결 키로 붙지 못했습니다 — {detail}")
-                    self._stop.wait(JOIN_WRONG_WAIT * 2)
-                    continue
-                self._set_state("unreachable")   # 5xx — 중앙 쪽 사정
-                self._warn_once(f"join-{e.code}", f"연결 키로 붙지 못했습니다 — {detail}")
-                self._stop.wait(RETRY_SECONDS)
-                continue
+                return False
             except Exception as e:
                 self._set_state("unreachable")
-                self._warn_once("join-net", f"중앙({self.client.target})에 닿지 않습니다 — {e}")
+                self._warn_once("join-net", f"중앙({target})에 닿지 않습니다 — {e}")
+                self._stop.wait(RETRY_SECONDS)
+                continue
+            started = started if isinstance(started, dict) else {}
+            k = None
+            try:
+                if str(started.get("id") or "") == self.central_id and addr_matches(target, str(started.get("addr") or "")):
+                    k = pin_join.pc_finish(key, self.central_id, started["addr"], self.host, self.device_id, x, x_hex,
+                                           started["y"])
+            except (KeyError, TypeError, ValueError):
+                k = None
+            if k is None or not hmac.compare_digest(str(started.get("confirm") or ""), pin_join.confirm(k, "central")):
+                # 이 중앙은 이 키를 모른다 — 빈 확인값을 보내 진짜 중앙이면 '틀림' 을 기록하게 하고, 다른 중앙을 찾는다
+                try:
+                    self.client.post_json("/agents/join/finish", {"session": str(started.get("session") or "")[:64],
+                                                                  "confirm": ""}, timeout=5)
+                except Exception:
+                    pass
+                if self.local is not None:
+                    # 이 PC 의 중앙 — 키는 루프백으로 읽는다. 그 사이 [키 바꾸기] 를 했으면 다시 읽어 붙는다
+                    self._local_key = ("", 0.0)
+                    self._stop.wait(RETRY_SECONDS)
+                    continue
+                self._pin_wrong.add(target)
+                self._say(f"연결 키가 {target} 의 중앙과 맞지 않습니다 — 같은 네트워크의 다른 중앙을 찾아봅니다")
+                self._rediscover = True
+                return False
+            try:
+                answer = self.client.post_json("/agents/join/finish", {
+                    "session": started.get("session"), "confirm": pin_join.confirm(k, "pc")}, timeout=10)
+            except urllib.error.HTTPError as e:
+                if self._join_refused(e, gen, first=False):
+                    continue
+                return False
+            except Exception as e:
+                self._set_state("unreachable")
+                self._warn_once("join-net", f"중앙({target})에 닿지 않습니다 — {e}")
                 self._stop.wait(RETRY_SECONDS)
                 continue
             token = (answer or {}).get("token")
@@ -1328,9 +1315,50 @@ class CentralLink:
             self._adopt_host((answer or {}).get("host"))
             self.client.token = token
             self._remember(token, self.host)
+            self._pin_proof(self.central_id)   # 이 중앙은 키를 안다 — 다음부터 서명 없이 답하는 이 ID 는 가짜로 본다
+            self._rejoin = False
             self._say(f"연결 키로 붙었습니다 — 이 PC: {self.host}")
             return True
         return False
+
+    def _join_refused(self, e, gen, first):
+        """짝 맞추기 중 중앙이 거절했다 — 다시 해 볼 것이면 True (기다린 뒤), 그만둘 것이면 False."""
+        detail = _http_detail(e)
+        reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
+        if first and e.code in (404, 405):
+            # 숫자 4자리 키를 모르는 옛 판 중앙 (2.2.5 이하) — 키로는 붙을 수 없다. 연결 번호로 붙으려면 키를 지운다
+            # (키를 넣은 PC 는 저절로 번호로 빠지지 않는다 — 번호는 신청에 실려 가 가짜가 스스로 승인할 수 있다)
+            self._set_state("key")
+            self._say(f"{self.client.target} 의 중앙은 숫자 4자리 연결 키를 모르는 옛 판입니다 — 연결 키를 지우고 [저장] 하면 "
+                      "연결 번호로 붙습니다 (또는 중앙을 새 판으로)", logging.WARNING)
+            while self._current(gen):
+                self._stop.wait(1.0)
+            return False
+        if e.code == 410 and not first:
+            return True   # 절차가 오래됐다 — 처음부터
+        if e.code == 403 and reason == "blocked":
+            # 중앙에서 연결 해제한 PC — 운영자가 [다시 허용] 하면 붙는다. 막힌 시도는 세지 않으니 천천히 계속 묻는다
+            self._set_state("blocked")
+            self._warn_once("join-blocked", f"중앙에서 이 PC 의 연결을 해제했습니다 — {detail}")
+            self._stop.wait(JOIN_WRONG_WAIT)
+            return True
+        if e.code == 403:
+            # 중앙이 확인값을 받지 않았다 (중앙의 확인값은 맞았는데) — 되풀이하면 잠긴다. 새 키를 기다린다
+            self._set_state("key")
+            self._say(f"연결 키로 붙지 못했습니다 — {detail}. 중앙 PC 대시보드 설정 탭의 숫자 4자리를 넣고 [저장] 하세요",
+                      logging.WARNING)
+            while self._current(gen):
+                self._stop.wait(1.0)
+            return False
+        if e.code == 429:
+            self._set_state("locked")
+            self._warn_once(f"join-429-{reason}", f"연결 키로 붙지 못했습니다 — {detail}")
+            self._stop.wait(JOIN_WRONG_WAIT * 2)
+            return True
+        self._set_state("unreachable")   # 5xx · 400 — 중앙 쪽 사정이거나 이 판이 모르는 답
+        self._warn_once(f"join-{e.code}", f"연결 키로 붙지 못했습니다 — {detail}")
+        self._stop.wait(RETRY_SECONDS)
+        return True
 
     def _pair(self, gen=None):
         """연결 번호 절차 — 토큰을 받을 때까지. 받으면 저장하고 True, stop 이 서면 False."""

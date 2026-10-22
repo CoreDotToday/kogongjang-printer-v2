@@ -166,7 +166,7 @@ class FakeCentral:
                 if self.path == "/central/info":
                     return self._json({"id": "ABCD", "name": "here", "version": "2.2.5"})
                 if self.path == "/central/join-key":
-                    return self._json({"key": "ABCD-EFGH", "id": "ABCD"})
+                    return self._json({"key": "4821", "id": "ABCD"})
                 if self.path == "/admin/handover":
                     return self._json({"clear": False, "summary": "대기 1장"})
                 return self._json({}, 404)
@@ -249,7 +249,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.args, [host.exe_path, "--data", os.path.join(self.tmp, "중앙데이터"),
                                      "--port", str(self.central.port), "--no-browser", "--behind-coredot"])
         self.assertTrue(os.path.isdir(host.data_dir))
-        self.assertEqual(host.join_key(), "ABCD-EFGH")
+        self.assertEqual(host.join_key(), "4821")
         self.assertEqual(host.handover()["summary"], "대기 1장")
 
     def test_a_central_that_dies_is_started_again(self):
@@ -330,18 +330,18 @@ class LinkTest(unittest.TestCase):
 
     def test_the_link_goes_to_this_pcs_central_with_its_key(self):
         config = mock.Mock(get=lambda k, d=None: {central.KEY_URL: "http://192.168.0.9:8000",
-                                                  central.KEY_JOIN: "WXYZ-2345"}.get(k, d))
+                                                  central.KEY_JOIN: "7350"}.get(k, d))
         link = central.CentralLink(config, mock.Mock())
         local = mock.Mock(url="http://127.0.0.1:8100")
-        local.join_key.return_value = "ABCD-EFGH"
-        self.assertEqual(link.join_key, "WXYZ-2345")
+        local.join_key.return_value = "4821"
+        self.assertEqual(link.join_key, "7350")
         link.local = local
         self.assertEqual(link._find_url(), "http://127.0.0.1:8100")
-        self.assertEqual(link.join_key, "ABCD-EFGH")
+        self.assertEqual(link.join_key, "4821")
         link.join_key
         self.assertEqual(local.join_key.call_count, 1)   # 30초 동안은 다시 묻지 않는다
         link.local = None
-        self.assertEqual(link.join_key, "WXYZ-2345")
+        self.assertEqual(link.join_key, "7350")
 
 
 if __name__ == "__main__":

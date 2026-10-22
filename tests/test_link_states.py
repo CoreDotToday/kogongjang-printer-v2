@@ -42,7 +42,7 @@ class StateCentral(KeyCentral):
     def post_json(self, path, payload, timeout=None):
         if StateCentral.down:
             raise OSError("unreachable")
-        if path == "/agents/join" and StateCentral.answer:
+        if path == "/agents/join/start" and StateCentral.answer:
             self.joins.append(payload)
             code, reason = StateCentral.answer
             raise refused(code, "거절", reason)
@@ -81,16 +81,17 @@ class StatesTest(unittest.TestCase):
         return sum(len(f.joins) for f in self.fakes)
 
     def test_a_wrong_key_is_asked_once_and_then_waits_for_a_new_key(self):
-        cfg, link = self.make(**{KEY_JOIN: "K7Q2-AAAA-BBBB"})
-        link.start()
-        self.assertTrue(wait_until(lambda: link.state == "key"))
-        time.sleep(0.4)                       # 30초마다 다시 묻던 것 — 여기서는 0.05초마다였을 것
-        self.assertEqual(self.joins(), 0)     # 서명이 맞지 않으면 키를 아예 보내지 않는다 (B6 — 예전엔 한 번 보내 403)
-        cfg.set(KEY_JOIN, KEY)                # 새 키를 넣고 [저장] → 연결을 다시 시작
-        link.stop()
-        link.start()
-        self.assertTrue(wait_until(lambda: link.state == "connected"))
-        link.stop()
+        cfg, link = self.make(**{KEY_JOIN: "1111"})
+        with mock.patch.object(central, "find_centrals", return_value=[]),                 mock.patch.object(central, "DISCOVERY_WAIT_SECONDS", 0.05):
+            link.start()
+            self.assertTrue(wait_until(lambda: link.state == "key"))
+            time.sleep(0.4)                       # 30초마다 다시 묻던 것 — 여기서는 0.05초마다였을 것
+            self.assertEqual(self.joins(), 1)     # 한 번 붙어 보고(짝 맞추기가 틀림) 새 키를 기다린다 — 되풀이하면 잠긴다
+            cfg.set(KEY_JOIN, KEY)                # 새 키를 넣고 [저장] → 연결을 다시 시작
+            link.stop()
+            link.start()
+            self.assertTrue(wait_until(lambda: link.state == "connected"))
+            link.stop()
 
     def test_a_blocked_pc_says_so_and_comes_back_when_allowed(self):
         StateCentral.answer = (403, "blocked")

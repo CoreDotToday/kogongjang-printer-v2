@@ -696,11 +696,11 @@ class PrinterAPILauncher:
         row_key.pack(fill='x', padx=10, pady=(0, 4))
         ctk.CTkLabel(row_key, text="연결 키:", font=font).pack(side='left', padx=(0, 4))
         self.central_key_var = tk.StringVar(value=self.config.get(central.KEY_JOIN, "") or "")
-        ctk.CTkEntry(row_key, textvariable=self.central_key_var, font=ctk.CTkFont(family="Consolas", size=14),
-                     width=170, placeholder_text="K7Q2-M9XA-3PTR").pack(side='left', padx=2)
+        ctk.CTkEntry(row_key, textvariable=self.central_key_var, font=ctk.CTkFont(family="Consolas", size=16),
+                     width=90, placeholder_text="숫자 4자리").pack(side='left', padx=2)
         ctk.CTkButton(row_key, text="저장", command=self._save_central_key, font=font,
                       fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
-        ctk.CTkLabel(row_key, text="중앙 PC 대시보드의 설정 탭에 보이는 키 — 넣으면 번호 없이 붙고, 주소도 저절로 찾습니다",
+        ctk.CTkLabel(row_key, text="중앙 PC 대시보드의 설정 탭에 보이는 숫자 4자리 — 넣으면 번호 없이 붙고, 주소도 저절로 찾습니다",
                      font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=360,
                      justify='left').pack(side='left', padx=(8, 0))
         ctk.CTkLabel(row2, textvariable=self.central_host_var, font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
@@ -892,8 +892,8 @@ class PrinterAPILauncher:
         text = self.central_key_var.get().strip()
         key = central.normalize_join_key(text)
         if text and not key:
-            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA-3PTR' 처럼 12글자입니다 (영문 대문자 · 숫자).\n"
-                                           "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
+            messagebox.showwarning("연결 키", "연결 키는 숫자 4자리입니다.\n"
+                                           "중앙 PC 대시보드의 설정 탭에 보이는 숫자를 넣어 주세요.")
             return
         if key == (self.config.get(central.KEY_JOIN, "") or ""):
             self.central_key_var.set(key)
@@ -903,9 +903,11 @@ class PrinterAPILauncher:
             return
         self.central_key_var.set(key)
         self.config.set(central.KEY_JOIN, key)
-        self._append_log(f"연결 키 저장: {key[:4] + '-····' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
+        self._append_log(f"연결 키 저장: {'숫자 4자리' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
         if self.central_link and self.central_enabled_var.get():
             self.central_link.stop(timeout=1.0)
+            if key:
+                self.central_link.key_changed()   # 토큰이 있어도 이 키로 붙어 본다 (다른 중앙으로 옮기려고 넣은 키일 수 있다)
             self.central_link.start()
 
     def _refresh_central_role_hint(self):
@@ -937,8 +939,8 @@ class PrinterAPILauncher:
         text = self.central_key_var.get().strip()
         key = central.normalize_join_key(text)
         if text and not key:
-            messagebox.showwarning("연결 키", "연결 키는 'K7Q2-M9XA-3PTR' 처럼 12글자입니다 (영문 대문자 · 숫자).\n"
-                                           "중앙 PC 대시보드의 설정 탭에 보이는 키를 그대로 넣어 주세요.")
+            messagebox.showwarning("연결 키", "연결 키는 숫자 4자리입니다.\n"
+                                           "중앙 PC 대시보드의 설정 탭에 보이는 숫자를 넣어 주세요.")
             return False
         if key != (self.config.get(central.KEY_JOIN, "") or ""):
             if not self._confirm_key_change(key):
@@ -946,7 +948,9 @@ class PrinterAPILauncher:
                 return False
             self.central_key_var.set(key)
             self.config.set(central.KEY_JOIN, key)
-            self._append_log(f"연결 키 저장: {key[:4] + '-····' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
+            self._append_log(f"연결 키 저장: {'숫자 4자리' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
+            if key and self.central_link:
+                self.central_link.key_changed()
         url = central.normalize_url(self.central_url_var.get())
         saved = central.normalize_url(self.config.get(central.KEY_URL, ""))
         if url != saved and url != getattr(self, "_central_found_url", ""):

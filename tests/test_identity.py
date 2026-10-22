@@ -141,16 +141,15 @@ class FakeCentralTest(unittest.TestCase):
         self.assertTrue(all(not f.heartbeats and not f.offers for f in self.fakes))
         self.assertTrue(any("10.0.0.5:8000" in line for line in logs.output))
 
-    def test_a_central_of_the_key_that_cannot_sign_gets_neither_the_key_nor_a_code(self):
-        """처음 붙는 PC(이 ID 의 서명을 본 적 없음) 에게 키의 ID 로 답하면서 서명이 없다 — 예전엔 '옛 판 중앙' 으로 보고 키를 보냈다
-        (같은 ID 로 방송하는 가짜가 키를 받았다). 이제 키를 보내지 않고 연결 번호로 빠지지도 않는다 — 번호는 신청에 실려 가므로
-        가짜가 스스로 승인하면 손님 카드가 그쪽으로 간다. 옛 판(2.2.5 이하) 중앙이면 중앙을 새 판으로, 아니면 키를 지우고 번호로."""
+    def test_an_old_central_that_does_not_know_short_keys_gets_no_code_while_a_key_is_set(self):
+        """키를 넣은 PC 가 서명 · 짝 맞추기를 모르는 중앙(2.2.5 이하, 또는 그런 척하는 기기)을 만났다 — 키로는 붙을 수 없고, 연결
+        번호로 빠지지도 않는다 (번호는 신청에 실려 가므로 가짜가 스스로 승인하면 손님 카드가 그쪽으로 간다). 키를 지우면 번호로."""
         cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://fake"})
         KeyCentral.signs = False
         link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
         with mock.patch.object(central, "find_centrals", return_value=[]), self.assertLogs("app.central", "WARNING") as logs:
             link.start()
-            self.assertTrue(wait_until(lambda: "http://fake" in link._bad_urls))
+            self.assertTrue(wait_until(lambda: link.state == "key"))
             link.stop()
         self.assertEqual(self.joins(), 0)
         self.assertTrue(all(not f.heartbeats and not f.offers for f in self.fakes))
@@ -192,42 +191,16 @@ class FakeCentralTest(unittest.TestCase):
         self.assertFalse(match("http://10.0.0.5:8000", ""))                     # 주소를 안 적은 서명
         self.assertFalse(match("http://10.0.0.5:8000", "garbage::x"))
 
-    def test_a_signed_central_is_remembered_and_its_token_proof_lets_an_old_key_still_connect(self):
-        """중앙에서 키를 바꿨다 — PC 의 키는 옛것이지만 토큰 서명이 맞으니 진짜 중앙이다. 토큰으로 붙고 새 키를 넣으라고 알린다."""
+    def test_a_joined_central_is_remembered_and_its_token_keeps_working_after_the_key_changes(self):
+        """키로 붙은 중앙은 '확인한 중앙' 으로 기억된다. 중앙에서 키를 바꿔도(이미 붙은 PC 는 그대로) 토큰 서명으로 진짜인지
+        확인하고 키는 다시 쓰지 않는다."""
         cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://real"})
         link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         link.stop()
         self.assertTrue(cfg.get(KEY_CENTRALS)["K7Q2"].get("proof"))
-        KeyCentral.secret = "K7Q2-ZZZZ-ZZZZ"          # 중앙이 키를 바꿨다
-        link2 = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
-        joined_before = self.joins()
-        self.fakes[-1].host_tokens["KIOSK1-2"] = "tok-key"
-
-        def factory(url, token=""):
-            fake = self.factory(url, token)
-            fake.host_tokens["KIOSK1-2"] = "tok-key"
-            fake.valid_tokens.add("tok-key")
-            return fake
-
-        link2.client_factory = factory
-        with self.assertLogs("app.central", "WARNING") as logs:
-            link2.start()
-            self.assertTrue(wait_until(lambda: link2.state == "connected"))
-            link2.stop()
-        self.assertEqual(self.joins(), joined_before)      # 키를 다시 보내지 않았다 — 토큰으로
-        self.assertTrue(any("새 키" in line for line in logs.output))
-
-    def test_an_eight_letter_key_from_before_the_central_upgrade_keeps_the_token_and_says_why(self):
-        """중앙을 새 판으로 올리면 연결 키가 12글자로 길어진다 (다시 점검 2026-10-22) — PC 에 남은 8글자 키는 맞지 않지만 토큰 서명이
-        맞으니 그대로 붙고, '중앙을 새 판으로 올려 12글자가 됐다' 고 알린다 ('키를 바꿨나 봅니다' 는 운영자를 헷갈리게 한다)."""
-        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://real"})
-        link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
-        link.start()
-        self.assertTrue(wait_until(lambda: link.state == "connected"))
-        link.stop()
-        cfg.set(KEY_JOIN, KEY[:9])                         # 'K7Q2-M9XA' — 올리기 전 중앙의 키를 넣어 둔 PC
+        KeyCentral.secret = "5555"          # 중앙이 키를 바꿨다
 
         def factory(url, token=""):
             fake = self.factory(url, token)
@@ -237,14 +210,34 @@ class FakeCentralTest(unittest.TestCase):
 
         joined_before = self.joins()
         link2 = CentralLink(cfg, FakePrinters(), client_factory=factory)
-        with self.assertLogs("app.central", "WARNING") as logs:
-            link2.start()
-            self.assertTrue(wait_until(lambda: link2.state == "connected"))
-            link2.stop()
+        link2.start()
+        self.assertTrue(wait_until(lambda: link2.state == "connected"))
+        link2.stop()
+        self.assertEqual(self.joins(), joined_before)      # 키로 다시 붙지 않았다 — 토큰으로
+
+    def test_a_long_key_from_before_is_not_a_key_and_the_token_still_works(self):
+        """다시 점검 중의 12글자 · 2.2.5 이하의 8글자 키가 설정에 남은 PC — 숫자 4자리가 아니라 키로 읽지 않는다. 토큰이 있으면
+        그대로 붙고(키를 쓸 일이 없다), 토큰이 없으면 연결 번호로."""
+        cfg = FakeConfig(**{KEY_JOIN: KEY, central.KEY_URL: "http://real"})
+        link = CentralLink(cfg, FakePrinters(), client_factory=self.factory)
+        link.start()
+        self.assertTrue(wait_until(lambda: link.state == "connected"))
+        link.stop()
+        cfg.set(KEY_JOIN, "K7Q2-M9XA-3PTR")
+
+        def factory(url, token=""):
+            fake = self.factory(url, token)
+            fake.host_tokens["KIOSK1-2"] = "tok-key"
+            fake.valid_tokens.add("tok-key")
+            return fake
+
+        joined_before = self.joins()
+        link2 = CentralLink(cfg, FakePrinters(), client_factory=factory)
+        self.assertEqual(link2.join_key, "")
+        link2.start()
+        self.assertTrue(wait_until(lambda: link2.state == "connected"))
+        link2.stop()
         self.assertEqual(self.joins(), joined_before)
-        said = " ".join(logs.output)
-        self.assertIn("12글자", said)
-        self.assertNotIn("바꿨나 봅니다", said)
 
 
 class PrivateNetworkTest(unittest.TestCase):

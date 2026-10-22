@@ -105,24 +105,25 @@ class MakeRowTest(unittest.TestCase):
 
 
 class KeyChangeTest(unittest.TestCase):
-    """바꾸기 전 점검 — 보낼 줄의 장은 지금 중앙이 받았을 수도 있다. 다른 중앙으로 가면 두 장이 될 수 있다."""
+    """바꾸기 전 점검 — 보낼 줄의 장은 지금 중앙이 받았을 수도 있다. 다른 중앙으로 가면 두 장이 될 수 있다.
+    숫자 4자리 키에는 중앙 ID 가 없어 같은 중앙의 새 키인지 알 수 없다 — 장이 있으면 묻는다 (같은 중앙이면 그대로 보낸다)."""
 
-    def test_a_different_central_with_cards_waiting_asks(self):
-        message = central.key_change_warning("ABCD-EFGH", "WXYZ-2345", "ABCD", 3)
+    def test_a_new_key_with_cards_waiting_asks(self):
+        message = central.key_change_warning("4821", "7350", "ABCD", 3)
         self.assertIn("3장", message)
         self.assertIn("ABCD", message)
-        self.assertIn("WXYZ", message)
-        # 하는 대로 말한다 — 그 장들은 새 중앙으로 가지 않고 '모름' 으로 남는다 (_send_held). 예전 문구는 '새 중앙으로 간다' 였다
+        # 하는 대로 말한다 — 다른 중앙이면 그 장들은 새 중앙으로 가지 않고 '모름' 으로 남는다 (_send_held), 같은 중앙이면 그대로
         self.assertIn("보내지 않", message)
-        self.assertNotIn("새 중앙(WXYZ)으로 갑니다", message)
+        self.assertIn("같은 중앙에서 키만 바꾼 것이면 그대로 보냅니다", message)
 
-    def test_no_question_when_nothing_waits_or_it_is_the_same_central(self):
-        self.assertIsNone(central.key_change_warning("ABCD-EFGH", "WXYZ-2345", "ABCD", 0))
-        self.assertIsNone(central.key_change_warning("ABCD-EFGH", "ABCD-2345", "ABCD", 3))   # 같은 중앙의 키 바꾸기
-        self.assertIsNone(central.key_change_warning("", "WXYZ-2345", "", 3))                 # 붙은 중앙이 없었다
+    def test_no_question_when_nothing_waits_or_the_key_is_the_same(self):
+        self.assertIsNone(central.key_change_warning("4821", "7350", "ABCD", 0))
+        self.assertIsNone(central.key_change_warning("4821", "48 21", "ABCD", 3))     # 같은 키
+        self.assertIsNone(central.key_change_warning("", "7350", "", 3))              # 붙은 중앙이 없었다
+        self.assertIsNone(central.key_change_warning("4821", "", "ABCD", 3))          # 키를 지움 — 지금 중앙에 그대로
 
     def test_a_pc_that_joined_by_code_uses_the_central_it_is_on(self):
-        self.assertIsNotNone(central.key_change_warning("", "WXYZ-2345", "ABCD", 1))
+        self.assertIsNotNone(central.key_change_warning("", "7350", "ABCD", 1))
 
 
 if __name__ == "__main__":

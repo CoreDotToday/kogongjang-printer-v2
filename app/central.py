@@ -45,6 +45,7 @@ import urllib.request
 import uuid
 
 from . import VERSION, aliases, pin_join
+from .image_cache import ImageCache
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +53,12 @@ AGENT_VERSION = f"coredot-{VERSION}"
 #: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
 CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
-        "failed-stage", "clock", "caps", "pin-join", "job-id")
+        "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache")
 HEARTBEAT_SECONDS = 3.0
+#: 넘긴 문서가 윈도우 대기열에서 빠졌는지 보는 간격(초) — 빠지면 3초를 기다리지 않고 곧바로 신호 (중앙이 '나옴' 을 바로 안다, D1-8)
+BEAT_POLL = 0.5
+#: 이만큼(초) 지나도 빠지지 않는 문서는 더 지켜보지 않는다 (걸림 · 꺼짐 — 3초 신호가 알린다)
+WATCH_DOC_SECONDS = 600.0
 RETRY_SECONDS = 3.0
 POLL_TIMEOUT = 25.0            # 중앙의 긴 폴링 상한과 같다 — 응답 대기는 이보다 조금 길게
 PAIR_POLL_SECONDS = 3.0
@@ -629,6 +634,14 @@ class LocalPrinters:
                 break
         return result
 
+    def queue_docs(self, name):
+        """그 프린터의 윈도우 대기열에 있는 문서 이름들 (가짜 프린터면 가짜 대기열). 못 읽으면 None."""
+        from . import fake_printers
+
+        spool = fake_printers.active()
+        jobs = spool.jobs(name) if spool is not None else self._jobs(name)
+        return None if jobs is None else {str(j.get("doc", "")) for j in jobs}
+
     @staticmethod
     def _jobs(name):
         """윈도우 대기열의 작업들 `{doc, status}` — 중앙이 "그 카드가 나왔는가"를 판단하는 근거. 해석하지 않고 날것."""
@@ -874,10 +887,15 @@ class CentralLink:
         # 중앙이 거둬 갔다 (다른 포토카드 프린터가 없으면 '실패')
         self._lanes = {}
         self._lanes_lock = threading.Lock()
+        # 신호를 곧바로 보낼 일 — 지시를 끝냄 · 넘긴 문서가 윈도우 대기열에서 빠짐 (D1-8: 3초를 기다리지 않는다)
+        self._beat_now = threading.Event()
+        self._watch_docs = {}          # (프린터, 문서) → 지켜보기 시작한 때 (monotonic)
+        self._watch_lock = threading.Lock()
         # 중앙에 보냈다가 답을 못 받고 이 PC 에서 직접 뽑은 장의 열쇠 — 다시 붙으면 중앙에서 빼게 한다
         self.withdraw = self.journal.withdraw
         self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
         self.central_caps = None        # 중앙이 알려 온 기능 (/session 의 caps) — 옛 중앙은 None
+        self.images = ImageCache()      # 중앙에 넘긴 장의 그림 — 그 장의 지시가 오면 내려받지 않고 뽑는다 (D1-8)
         self._session_at = 0.0
         self._tls = threading.local()   # 스레드마다 그 스레드의 세대
         # 중앙의 [줄로 만들기] — 화면이 있으면 화면이 줄을 더한다(화면이 줄 목록의 주인). 없으면(시험 · 화면 없이) 설정에 바로
@@ -1663,7 +1681,49 @@ class CentralLink:
         session = session or threading.Event()
         while self._current(gen) and not self._unauthorized.is_set() and not session.is_set():
             self.heartbeat_once()
-            self._stop.wait(HEARTBEAT_SECONDS)
+            self._wait_beat()
+
+    def _wait_beat(self):
+        """다음 신호까지 — HEARTBEAT_SECONDS, 다만 지시를 끝냈거나 넘긴 문서가 윈도우 대기열에서 빠지면 곧바로 (그 장이 나왔다는
+        것을 중앙이 2~3초 늦게 알아 그동안 그 프린터가 '바쁨' 으로 잡혔다 — A6 측정)."""
+        deadline = time.monotonic() + HEARTBEAT_SECONDS
+        while not self._stop.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            if self._beat_now.wait(min(BEAT_POLL, left)):
+                self._beat_now.clear()
+                return
+            if self._watched_left():
+                return
+
+    def _watch_doc(self, printer, doc):
+        with self._watch_lock:
+            self._watch_docs[(printer, doc)] = time.monotonic()
+
+    def _watched_left(self):
+        """지켜보는 문서 가운데 윈도우 대기열에서 빠진 것이 있나 (있으면 지켜보기에서 뺀다)."""
+        with self._watch_lock:
+            now = time.monotonic()
+            for key in [k for k, at in self._watch_docs.items() if now - at > WATCH_DOC_SECONDS]:
+                del self._watch_docs[key]
+            printers = sorted({p for p, _ in self._watch_docs})
+        queue_docs = getattr(self.printers, "queue_docs", None)
+        if not printers or queue_docs is None:
+            return False
+        left = False
+        for printer in printers:
+            try:
+                docs = queue_docs(printer)
+            except Exception:
+                docs = None
+            if docs is None:
+                continue
+            with self._watch_lock:
+                for key in [k for k in self._watch_docs if k[0] == printer and k[1] not in docs]:
+                    del self._watch_docs[key]
+                    left = True
+        return left
 
     def _command_loop(self, gen=None, session=None):
         gen = self._gen if gen is None else gen
@@ -1764,6 +1824,11 @@ class CentralLink:
         elif cmd_id:
             # failed 를 finished 보다 먼저, 그리고 디스크에 — 다시 켜져도 '끝냈다 · 실패했다' 가 남는다
             self.journal.finish(cmd_id, ok, stage)
+            self._beat_now.set()   # 끝냈다 — 중앙이 이 지시 뒤의 보고를 곧바로 받게
+        if ok and kind == "print" and isinstance(result, str):
+            title = str(command.get("title") or "")
+            if title:
+                self._watch_doc(str(command.get("printer") or ""), title)   # 윈도우 대기열에서 빠지면 곧바로 알린다
         # 결과 알림은 따로 — 무선이 끊긴 동안 알림을 붙잡고 있으면 같은 프린터의 다음 지시가 '받았다' 를 못 보내
         # 중앙이 분실로 보고 다른 프린터로 돌렸다
         win_job = getattr(result, "win_job", None)
@@ -1851,8 +1916,10 @@ class CentralLink:
         title = str(command.get("title") or f"card-{print_no:04d}")
         self._say(f"지시 — #{print_no:04d} 을(를) {printer} 로")
         try:
-            # 지시 id 를 함께 — 그 사이 중앙이 초기화돼 번호가 다른 손님 것이면 410 (옛 지시로 남의 카드를 뽑지 않게)
-            data = self.client.download(f"/jobs/{print_no}/image?cmd={command.get('id') or ''}", timeout=60)  # 스티커는 20MB 가 넘는다
+            data = self._kept_image(command, print_no)
+            if data is None:
+                # 지시 id 를 함께 — 그 사이 중앙이 초기화돼 번호가 다른 손님 것이면 410 (옛 지시로 남의 카드를 뽑지 않게)
+                data = self.client.download(f"/jobs/{print_no}/image?cmd={command.get('id') or ''}", timeout=60)  # 스티커는 20MB 가 넘는다
             fd, path = tempfile.mkstemp(prefix=f"card_{print_no:04d}_", suffix=".png")
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
@@ -1867,6 +1934,20 @@ class CentralLink:
             raise CommandFailed("queue", e)
         except Exception as e:
             raise CommandFailed("spool", e)
+
+    def _kept_image(self, command, print_no):
+        """이 PC 가 중앙에 넘긴 그 장이면 들고 있는 그림 (없으면 None — 내려받는다).
+
+        지금 그 지시인지는 그림 없이 묻는다 (probe — 초기화 · 다시 보냄이면 410, 내려받을 때와 같은 막음).
+        옛 중앙(기능 목록에 image-cache 가 없음)에는 묻지 않는다 — probe 를 몰라 그림을 통째로 보낸다."""
+        sha = str(command.get("sha256") or "")
+        if not sha or not self.central_caps or "image-cache" not in self.central_caps:
+            return None
+        data = self.images.get(sha)
+        if data is None:
+            return None
+        self.client.download(f"/jobs/{print_no}/image?cmd={command.get('id') or ''}&probe=true", timeout=10)
+        return data
 
     def _do_cancel(self, command):
         """중앙이 강행 재출력한 장의 원래 장 — 이 PC 의 윈도우 대기열에서 지운다 (걸려 멈춘 장이 고친 뒤 또 나오지 않게)."""
@@ -1937,6 +2018,8 @@ class CentralLink:
         except Exception as e:
             raise CentralUnavailable(f"{type(e).__name__}: {e}", maybe_received=True)
         self._say(f"카드를 중앙으로 — #{int(job.get('print_no') or 0):04d} ({job.get('kind') or '종류 미정'})")
+        if not self.forward_only:
+            self.images.add(data)   # 넘기기만 하는 PC 는 뽑지 않는다 — 들고 있을 까닭이 없다
         return job
 
     def job_status(self, print_no, key=""):

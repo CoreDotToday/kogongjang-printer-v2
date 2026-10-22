@@ -439,6 +439,10 @@
         "since": "개편 D1",
         "meaning": "윈도우 작업 ID (StartDoc) 를 결과(job_id)와 신호(printers[].jobs[].id)에 싣는다 — 중앙은 문서 이름 대신 이것으로 그 장을 따라간다 (문서 이름을 바꾸는 드라이버)"
       },
+      "image-cache": {
+        "since": "개편 D1",
+        "meaning": "중앙에 넘긴 장의 그림을 잠시 들고 있다가, 지시의 sha256 이 같으면 내려받지 않고 그것으로 뽑는다 (그 전에 GET /jobs/{번호}/image?cmd=&probe=true 로 지금 지시인지 묻는다). 넘기기만 하는 PC 는 들고 있지 않는다"
+      },
       "caps": {
         "since": "개편 B2",
         "meaning": "이 목록 자체 — 신호에 caps 를 싣는다 (없으면 중앙이 판 번호로 짐작)"
@@ -484,6 +488,10 @@
       "lanes": {
         "since": "개편 D1",
         "meaning": "순서 바꾸는 대기열(종류마다 공용 줄) · 프린터 줄(대기 4장) · 프린터마다 넘기기 · 장마다 사건 기록 (GET /jobs/{번호}/history) · 보낼 때마다 다른 문서 이름(card-NNNN-지시꼬리)"
+      },
+      "image-cache": {
+        "since": "개편 D1",
+        "meaning": "인쇄 지시에 그림 지문(sha256, 받을 때 적은 fields.sha256)을 싣고, GET /jobs/{번호}/image?cmd=&probe=true 는 지시 대조만 하고 204 (X-Card-Sha256) — 그 장을 보낸 PC 가 들고 있는 그림으로 뽑는다"
       },
       "leave": {
         "planned": "C",

@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from unittest import mock
 
 from app import central, devmode
 from app.central import (
@@ -496,3 +497,29 @@ class MarkConfiguredTest(unittest.TestCase):
         out = central.mark_configured(entries, rows)
         self.assertEqual(out[0]["paper"], {"name": "10 x 15 cm", "width_mm": 101.6, "height_mm": 152.4})
         self.assertEqual(out[1]["paper"]["name"], "CR80")   # 줄에 용지를 안 정했으면 드라이버 기본값 그대로
+
+
+class QuickBeatTest(unittest.TestCase):
+    """넘긴 문서가 윈도우 대기열에서 빠지면 3초를 기다리지 않고 곧바로 신호 — 중앙이 '나옴' 을 바로 안다 (중앙 D1-8)."""
+
+    def test_a_doc_leaving_the_queue_wakes_the_heartbeat(self):
+        import threading
+
+        queue = {"P1": {"card-0001-ab12cd"}}
+        link = central.CentralLink.__new__(central.CentralLink)
+        link._stop = threading.Event()
+        link._beat_now = threading.Event()
+        link._watch_docs = {}
+        link._watch_lock = threading.Lock()
+        link.printers = type("P", (), {"queue_docs": lambda self, name: set(queue.get(name, set()))})()
+        link._watch_doc("P1", "card-0001-ab12cd")
+        started = time.monotonic()
+        threading.Timer(0.3, lambda: queue.__setitem__("P1", set())).start()   # 0.3초 뒤 나옴
+        with mock.patch.object(central, "HEARTBEAT_SECONDS", 3.0):            # 다른 시험이 0.05 로 둔 채일 수 있다
+            link._wait_beat()
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(link._watch_docs, {})
+        link._beat_now.set()                                                   # 지시를 끝냄 — 곧바로
+        started = time.monotonic()
+        link._wait_beat()
+        self.assertLess(time.monotonic() - started, 0.2)

@@ -422,8 +422,8 @@
         "meaning": "직접 뽑기 전에 중앙에 '이 열쇠는 내가 뽑음' 을 먼저 등록"
       },
       "job-id": {
-        "planned": "D",
-        "meaning": "윈도우 작업 ID 를 보고에 싣는다"
+        "since": "개편 D1",
+        "meaning": "윈도우 작업 ID (StartDoc) 를 결과(job_id)와 신호(printers[].jobs[].id)에 싣는다 — 중앙은 문서 이름 대신 이것으로 그 장을 따라간다 (문서 이름을 바꾸는 드라이버)"
       },
       "caps": {
         "since": "개편 B2",
@@ -468,8 +468,8 @@
         "meaning": "GET /timeline — 단계 시각 (지연 측정)"
       },
       "lanes": {
-        "planned": "D1",
-        "meaning": "순서 바꾸는 대기열 · 프린터 줄"
+        "since": "개편 D1",
+        "meaning": "순서 바꾸는 대기열(종류마다 공용 줄) · 프린터 줄(대기 4장) · 프린터마다 넘기기 · 장마다 사건 기록 (GET /jobs/{번호}/history) · 보낼 때마다 다른 문서 이름(card-NNNN-지시꼬리)"
       },
       "leave": {
         "planned": "C",

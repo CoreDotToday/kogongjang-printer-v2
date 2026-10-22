@@ -51,6 +51,7 @@ class FakeSpool:
         self._jobs = {}          # printer → [{doc, finish, stall_from, stall_until}]
         self._busy_until = {}    # printer → 그 프린터가 비는 때
         self.sent = 0
+        self._next_id = 1000     # 가짜 윈도우 작업 ID
 
     def print_file(self, path, printer, filename=None, **_extra):
         """인쇄 큐의 print_func 자리 — 윈도우 대신 가짜 대기열에 넣는다 (곧바로 돌아온다, 윈도우가 받아 주듯)."""
@@ -64,7 +65,8 @@ class FakeSpool:
             now = self.clock()
             start = max(now, self._busy_until.get(printer, 0.0))
             finish = start + self.rng.uniform(*self.seconds)
-            job = {"doc": doc, "finish": finish, "stall_from": 0.0, "stall_until": 0.0}
+            self._next_id += 1
+            job = {"doc": doc, "finish": finish, "stall_from": 0.0, "stall_until": 0.0, "id": self._next_id}
             if self.fault_rate > 0 and self.rng.random() < self.fault_rate:
                 job["stall_from"] = start + (finish - start) * 0.3
                 job["stall_until"] = job["stall_from"] + self.fault_seconds
@@ -72,6 +74,7 @@ class FakeSpool:
             self._busy_until[printer] = job["finish"]
             self._jobs.setdefault(printer, []).append(job)
             self.sent += 1
+            return job["id"]
 
     def _live(self, printer, now):
         live = [j for j in self._jobs.get(printer, []) if j["finish"] > now]
@@ -86,10 +89,11 @@ class FakeSpool:
         return bool(job["stall_until"]) and job["stall_from"] <= now < job["stall_until"]
 
     def jobs(self, printer):
-        """윈도우 대기열과 같은 모양 `[{doc, status}]` — 아직 안 나온 장. 걸린 장은 용지 없음 비트."""
+        """윈도우 대기열과 같은 모양 `[{doc, status, id}]` — 아직 안 나온 장. 걸린 장은 용지 없음 비트."""
         with self._lock:
             now = self.clock()
-            return [{"doc": j["doc"], "status": PAPER_OUT if self._stalled(j, now) else 0} for j in self._live(printer, now)]
+            return [{"doc": j["doc"], "status": PAPER_OUT if self._stalled(j, now) else 0, "id": j["id"]}
+                    for j in self._live(printer, now)]
 
     def status(self, printer):
         with self._lock:

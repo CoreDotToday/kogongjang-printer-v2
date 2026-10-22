@@ -42,9 +42,10 @@ class SpoolTest(unittest.TestCase):
     def test_a_paper_out_stalls_then_still_comes_out(self):
         clock = Clock()
         s = spool(clock, fault_rate=1.0, fault_seconds=45)
-        s.print_file("a.png", "P", "card-0001")
+        win_job = s.print_file("a.png", "P", "card-0001")
         clock.now += 10
-        self.assertEqual(s.jobs("P"), [{"doc": "card-0001", "status": PAPER_OUT}])   # 중앙은 '확인 필요' 로
+        # 중앙은 '확인 필요' 로 — 윈도우 작업 ID 도 진짜 대기열처럼 (print_file 이 돌려준 것과 같다)
+        self.assertEqual(s.jobs("P"), [{"doc": "card-0001", "status": PAPER_OUT, "id": win_job}])
         self.assertEqual(s.status("P")["state"], "error")
         clock.now += 45                                   # 1055 — 걸림은 1051 에 풀렸고, 1065 에 나온다
         self.assertEqual(s.jobs("P")[0]["status"], 0)

@@ -88,6 +88,7 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
     doc_name: Windows 인쇄 대기열에 표시될 문서명 (기본: 파일명). 임시 경로가 그대로 보이지 않게.
     devmode_blob: 이 인쇄에만 적용할 드라이버 설정 (용지·방향 등). 없으면 Windows 기본 설정.
     offset: (x, y) px — 그림 전체를 그만큼 옮겨 찍는다 (중앙제어가 프린터마다 지정한 위치 보정).
+    돌려주는 값: 윈도우 인쇄 작업 ID (StartDoc 이 준 것 — 중앙제어가 문서 이름 대신 이것으로 그 장을 따라간다). 모르면 None.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(path)
@@ -95,6 +96,7 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
     dx, dy = (int(offset[0]), int(offset[1])) if offset else (0, 0)
 
     image = Image.open(path)
+    win_job = None
     try:
         # CreatePrinterDC 실패 시 hdc는 네이티브 핸들이 없는 상태이므로
         # DeleteDC를 호출하면 오히려 예외가 난다 — 정리 범위는 attach 성공 이후부터가 맞다.
@@ -104,7 +106,7 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
             printable_area = hdc.GetDeviceCaps(110), hdc.GetDeviceCaps(111)
             printer_margins = (hdc.GetDeviceCaps(112), hdc.GetDeviceCaps(113))
 
-            hdc.StartDoc(doc_name)
+            win_job = hdc.StartDoc(doc_name)
             doc_started = True
             hdc.StartPage()
 
@@ -130,3 +132,4 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
             hdc.DeleteDC()
     finally:
         image.close()   # 임시 파일 핸들 해제 (삭제가 실패하지 않도록)
+    return win_job if isinstance(win_job, int) and win_job > 0 else None

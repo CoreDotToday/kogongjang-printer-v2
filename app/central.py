@@ -52,7 +52,7 @@ AGENT_VERSION = f"coredot-{VERSION}"
 #: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
 CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
-        "failed-stage", "clock", "caps", "pin-join")
+        "failed-stage", "clock", "caps", "pin-join", "job-id")
 HEARTBEAT_SECONDS = 3.0
 RETRY_SECONDS = 3.0
 POLL_TIMEOUT = 25.0            # 중앙의 긴 폴링 상한과 같다 — 응답 대기는 이보다 조금 길게
@@ -140,6 +140,15 @@ class CentralRefused(Exception):
         self.status = status
         self.detail = detail
         self.reason = reason
+
+
+class Printed(str):
+    """윈도우에 넘긴 장 — 장부 문자열에 윈도우 인쇄 작업 ID 를 붙여 둔다 (결과에 job_id 로 싣는다)."""
+
+    def __new__(cls, ledger, win_job):
+        obj = super().__new__(cls, ledger)
+        obj.win_job = win_job
+        return obj
 
 
 class StillSpooling(str):
@@ -633,7 +642,9 @@ class LocalPrinters:
                 win32print.ClosePrinter(handle)
         except Exception:
             return None   # 못 읽었다 — 빈 목록이면 중앙이 넘긴 장을 모두 '나왔다' 로 읽는다
-        return [{"doc": str(j.get("pDocument", "")), "status": int(j.get("Status", 0) or 0)} for j in jobs]
+        # id = 윈도우 인쇄 작업 ID — 문서 이름을 바꾸는 드라이버에서도 중앙이 그 장을 따라간다
+        return [{"doc": str(j.get("pDocument", "")), "status": int(j.get("Status", 0) or 0), "id": int(j.get("JobId", 0) or 0)}
+                for j in jobs]
 
     def _current_paper(self, name, devmode):
         """드라이버의 지금 기본 용지 (60초 캐시). paper_info 는 드라이버를 깨워 프린터마다 수백 ms —
@@ -753,7 +764,7 @@ class LocalPrinters:
             if job is None:
                 raise RuntimeError("인쇄 작업이 사라졌습니다")
             if job["status"] == "done":
-                return ledger
+                return Printed(ledger, job.get("win_job"))
             if job["status"] == "error":
                 if job.get("error") == __import__("app.jobs", fromlist=["x"]).CANCELLED_MESSAGE:
                     raise NotSpooled("앱 종료로 이 PC 의 큐에서 취소됐습니다 — 윈도우에 넘기기 전이라 다시 보내도 됩니다")
@@ -1753,7 +1764,8 @@ class CentralLink:
             self.journal.finish(cmd_id, ok, stage)
         # 결과 알림은 따로 — 무선이 끊긴 동안 알림을 붙잡고 있으면 같은 프린터의 다음 지시가 '받았다' 를 못 보내
         # 중앙이 분실로 보고 다른 프린터로 돌렸다
-        threading.Thread(target=self._report, args=(cmd_id, ok, str(result), error, stage), daemon=True,
+        win_job = getattr(result, "win_job", None)
+        threading.Thread(target=self._report, args=(cmd_id, ok, str(result), error, stage, win_job), daemon=True,
                          name="central-report").start()
 
     SPOOL_WATCH_SECONDS = 6 * 3600
@@ -1807,7 +1819,7 @@ class CentralLink:
                 return False   # 끄는 중 — 뽑지 않는다. 중앙은 확인이 없으니 다른 프린터로, 다시 켜지면 기록이 없으니 다시 보낸다
             self._stop.wait(self.ACK_RETRY_SECONDS)
 
-    def _report(self, cmd_id, ok, result, error, stage=""):
+    def _report(self, cmd_id, ok, result, error, stage="", win_job=None):
         """결과를 알린다 — 와이파이가 잠깐 끊겨도 RESULT_RETRY_SECONDS 동안 계속 (끄는 중이면 몇 번만).
 
         못 알려도 두 장은 안 된다: 중앙은 가져간 명령의 결과가 없으면 '넘긴 것'으로 두고 다음 신호로 판단한다.
@@ -1817,9 +1829,10 @@ class CentralLink:
         while True:
             attempt += 1
             try:
-                self.client.post_json(f"/agents/{self._host_q}/result",
-                                      {"id": cmd_id, "ok": ok, "result": result, "error": error, "stage": stage},
-                                      timeout=10)
+                body = {"id": cmd_id, "ok": ok, "result": result, "error": error, "stage": stage}
+                if isinstance(win_job, int):
+                    body["job_id"] = win_job   # 윈도우 인쇄 작업 ID (옛 중앙은 모르는 칸을 버린다)
+                self.client.post_json(f"/agents/{self._host_q}/result", body, timeout=10)
                 return
             except Exception as e:
                 if attempt == 1:

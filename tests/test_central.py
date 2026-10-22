@@ -432,6 +432,37 @@ class LocalQueueTest(unittest.TestCase):
         self.assertEqual(printed, [])
         self.assertFalse(os.path.exists(path))
 
+    def test_the_windows_job_id_rides_from_the_queue_to_the_result(self):
+        """StartDoc 이 준 윈도우 작업 ID 가 결과에 실린다 — 중앙이 문서 이름 대신 그것으로 그 장을 따라간다 (중앙 D1-4)."""
+        import tempfile
+        import threading
+
+        from app.jobs import PrintJobQueue
+
+        q = PrintJobQueue(print_func=lambda *a, **k: 4242)
+        printers = central.LocalPrinters(q.submit, q.get_job, lambda k, d=None: d, cancel=q.cancel)
+        printers.devmode_for = lambda printer, paper: None
+        fd, path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", printers.print_file(path, "P1", "card-0001-ab12cd")))
+        t.start()
+        while not q._queue.qsize():
+            pass
+        q._process(*q._queue.get_nowait())
+        t.join(5)
+        self.assertEqual(out["r"].win_job, 4242)
+        self.assertIn("doc=card-0001-ab12cd", out["r"])
+        sent = []
+        link = central.CentralLink.__new__(central.CentralLink)
+        link.client = type("C", (), {"post_json": lambda self, path, body, timeout=0: sent.append(body)})()
+        link.host = "KIOSK1"
+        link._stop = threading.Event()
+        link._report("c1", True, str(out["r"]), "", "", out["r"].win_job)
+        self.assertEqual(sent[0]["job_id"], 4242)
+        link._report("c2", True, "ok", "", "", None)
+        self.assertNotIn("job_id", sent[1])   # 모르면 싣지 않는다 (옛 중앙도 그대로)
+
 
 if __name__ == "__main__":
     unittest.main()

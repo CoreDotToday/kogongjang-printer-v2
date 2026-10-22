@@ -105,12 +105,14 @@ class PrintJobQueue:
             cancelled += 1
         return cancelled
 
-    def _set_status(self, job_id, status, error=None):
+    def _set_status(self, job_id, status, error=None, win_job=None):
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
                 job["status"] = status
                 job["error"] = error
+                if win_job is not None:
+                    job["win_job"] = win_job   # 윈도우 인쇄 작업 ID — 중앙제어 결과에 싣는다
             if status in (DONE, ERROR):
                 self._trim_locked()
 
@@ -150,8 +152,8 @@ class PrintJobQueue:
             from . import fake_printers
 
             spool = fake_printers.active()   # 가짜 프린터(부하 시험)면 윈도우 대신 가짜 대기열로
-            (spool.print_file if spool else self._print_func)(path, printer, filename or None, **extra)
-            self._set_status(job_id, DONE)
+            win_job = (spool.print_file if spool else self._print_func)(path, printer, filename or None, **extra)
+            self._set_status(job_id, DONE, win_job=win_job if isinstance(win_job, int) else None)
         except Exception as e:
             logger.warning("인쇄 실패 (job %s, printer %s): %s", job_id, printer, e)
             self._set_status(job_id, ERROR, str(e))

@@ -128,10 +128,63 @@ def print_taken(box, key):
         _say(f"돌려받은 #{no:04d} 을 이 PC 에서 뽑지 못했습니다 ({detail}) — 중앙은 '완료' 로 뒀습니다. 중앙 대시보드에서 "
              "다시 인쇄하세요", logging.ERROR)
         return False
+    # 그림은 이 PC 의 큐가 그 장을 다 뽑을 때까지 남긴다 — 그 전에 프로그램을 닫으면 taken 으로 되돌려 다음에 켤 때 뽑는다
+    # (before_exit; 지우기는 tidy). 예전엔 넣자마자 지워, 창을 닫으면 큐에서 취소된 장이 '완료' 로만 남았다
     box.update(key, state="local", local_job=job_id)
-    box.drop_image(key)
     _say(f"돌려받은 #{no:04d} 을 이 PC 에서 뽑습니다")
     return True
+
+
+def tidy(box, get_job):
+    """이 PC 에서 뽑은(local) 돌려받은 장 · 되찾은 장의 그림을 — 이 PC 의 큐가 끝냈으면(나옴 · 실패 · 다시 켜져 모름) 지운다."""
+    for m in box.records("local"):
+        if not (m.get("returned") or m.get("direct")) or not box.has_image(m["key"]):
+            continue
+        job = get_job(m.get("local_job") or "")
+        if job is None or job.get("status") not in ("queued", "printing"):
+            box.drop_image(m["key"])
+
+
+def pending_local(box, get_job):
+    """이 PC 의 큐에서 아직 안 나온 돌려받은 장 · 되찾은 장 수 — 창을 닫기 전에 기다린다."""
+    n = 0
+    for m in box.records("local"):
+        if m.get("returned") or m.get("direct"):
+            job = get_job(m.get("local_job") or "")
+            if job is not None and job.get("status") in ("queued", "printing"):
+                n += 1
+    return n
+
+
+def before_exit(box, get_job, cancel, link=None):
+    """프로그램을 닫기 직전 — 이 PC 의 큐에서 아직 시작하지 않은 돌려받은 장은 큐에서 빼고 taken 으로 (다음에 켤 때 뽑는다 —
+    중앙은 이미 '완료' 로 뒀다). 되찾은 장(direct)은 '빼 달라' 가 아직 안 갔으면 sent 로 되돌리고, 이미 갔으면 실패로 드러낸다.
+    뽑기 시작한 장(printing)은 그대로 — 나왔을 수 있다. 되돌린 수."""
+    back = 0
+    for m in box.records("local"):
+        key = m["key"]
+        if not (m.get("returned") or m.get("direct")):
+            continue
+        job = get_job(m.get("local_job") or "")
+        if job is None or job.get("status") != "queued" or not cancel(m.get("local_job")):
+            continue
+        no = int(m.get("print_no") or 0)
+        if m.get("returned"):
+            box.update(key, expect=("local",), state="taken")
+            _say(f"돌려받은 #{no:04d} 이 아직 이 PC 에서 안 나와 다음에 켤 때 뽑습니다", logging.WARNING)
+            back += 1
+            continue
+        withdraws = getattr(link, "withdraw", None) if link is not None else None
+        if withdraws is not None and key in withdraws:
+            link.journal.drop_withdraw(key)
+            box.update(key, expect=("local",), state="sent", direct=False, kept=True, kept_at=time.time())
+            _say(f"되찾은 #{no:04d} 이 아직 안 나와 중앙에 맡긴 장으로 되돌립니다", logging.WARNING)
+        else:
+            box.update(key, expect=("local",), state="failed",
+                       error="이 PC 에서 뽑기 전에 프로그램을 닫았습니다 — 나오지 않았습니다. 다시 인쇄하세요")
+            _say(f"되찾은 #{no:04d} 을 뽑기 전에 닫았습니다 — 다시 인쇄하세요", logging.ERROR)
+        back += 1
+    return back
 
 
 def _take(link, no, job_key="", epoch=None):
@@ -203,10 +256,12 @@ def take_one(link, box, card, name, central_id, epoch=None):
     return "printed" if print_taken(box, key) else "failed"
 
 
-def leave(link, box, progress=None):
+def leave(link, box, progress=None, stop_when=None):
     """중앙제어를 끄기 전에 — 돌려받아 뽑고, 넘긴 장의 끝을 알린다 (화면이 따로 스레드에서). 요약 dict.
     할 수 없으면(옛 중앙 · 넘기기만 하는 PC · 끊김) None — 부르는 쪽은 예전처럼 바로 끈다."""
     say = progress or (lambda text: None)
+    # 멈출 때 — 다시 켰다 (화면의 끄기). 창을 닫으며 정리할 때는 켜짐 설정이 그대로라 부르는 쪽이 따로 준다
+    stop_when = stop_when or (lambda: link.enabled)
     if not link.can_leave():
         return None
     link._leaving_sent.clear()
@@ -220,7 +275,7 @@ def leave(link, box, progress=None):
     seen = set()
     try:
         for _ in range(ROUNDS):
-            if link.enabled:
+            if stop_when():
                 break   # 그 사이 다시 켰다 — 남은 장은 중앙이 그대로 (아래 done 이 돌려받기 줄을 푼다)
             answer = link.client.post_json(f"/agents/{link._host_q}/leave", {}, timeout=CALL_TIMEOUT) or {}
             cards = [c for c in answer.get("cards") or [] if isinstance(c, dict) and int(c.get("print_no") or 0) > 0
@@ -249,7 +304,7 @@ def leave(link, box, progress=None):
                                           timeout=CALL_TIMEOUT) or {}).get("held") or []
             summary["gone"] += [n for n in fit if n not in held]
             for i, no in enumerate(held, 1):
-                if link.enabled:
+                if stop_when():
                     break   # 다시 켰다 — 아직 안 가져간 장은 done 이 공용 줄로 되돌린다 (중앙이 이 PC 의 프린터로 뽑는다)
                 say(f"돌려받는 중 {i}/{len(held)} — #{int(no):04d}")
                 card, name = fit[int(no)]
@@ -266,7 +321,7 @@ def leave(link, box, progress=None):
         _say(f"정리하고 끄기를 끝까지 하지 못했습니다 ({summary['error']}) — 돌려받지 못한 장은 중앙이 2분 뒤 다시 맡습니다",
              logging.WARNING)
     say("넘긴 장의 끝을 알리는 중")
-    left = drain(link)
+    left = drain(link, stop_when=stop_when)
     text = f"정리하고 끔 — 돌려받아 이 PC 에서 뽑은 장 {summary['printed']}장"
     if summary["here"]:
         text += f", 이미 이 PC 에서 뽑은 장 {summary['here']}장은 중앙에서 뺌"
@@ -292,6 +347,20 @@ def leave(link, box, progress=None):
 _turning_off = threading.Lock()
 
 
+def leave_for_exit(link, box, progress=None):
+    """창을 닫을 때(X) — 중앙제어 켜짐 설정은 그대로 두고(다음에 켜면 이어서) 정리하고 끈다 (사용자 결정 2026-10-22, 16-3 #6).
+    돌려받은 장은 이 PC 의 큐에 넣는다 — 부르는 쪽(화면)이 큐가 다 뽑을 때까지 기다린 뒤 닫는다 (pending_local · before_exit)."""
+    with _turning_off:
+        summary = None
+        if link.can_leave():
+            try:
+                summary = leave(link, box, progress, stop_when=lambda: False)
+            except Exception:
+                logger.exception("[중앙제어] 창을 닫으며 정리하다 예외")
+        link.stop(timeout=3.0)
+        return summary
+
+
 def turn_off(link, box, progress=None):
     """중앙제어 끄기 (화면 · 무선 시험 공용) — 설정의 '켜짐' 은 부르는 쪽이 먼저 끈다(새 장은 곧바로 이 PC 에서). 정리하고 끌 수
     있으면 돌려받고 넘긴 장의 끝을 알린 뒤 끊는다. 그 사이 다시 켜졌으면 끊지 않는다 (다음 신호가 중앙의 '정리 중' 을 푼다).
@@ -310,13 +379,14 @@ def turn_off(link, box, progress=None):
         return summary
 
 
-def drain(link, limit=None):
+def drain(link, limit=None, stop_when=None):
     """이미 넘긴 장의 끝(윈도우 대기열에서 빠짐 · 결과 · '빼 달라')을 중앙에 알릴 때까지 — 신호는 계속 간다. 남은 일 수."""
     deadline = time.monotonic() + (DRAIN_SECONDS if limit is None else limit)
+    stop_when = stop_when or (lambda: link.enabled)
     while True:
         left = link.pending_work() + len(link.withdraw)
         # 다시 켰으면 기다리지 않는다 — 그동안 이 PC 의 프린터가 중앙에서 '멈춤' 으로 남는다 (무선 시험 T 에서 찾음)
-        if not left or time.monotonic() >= deadline or not link.connected or link.enabled:
+        if not left or time.monotonic() >= deadline or not link.connected or stop_when():
             return left
         link._beat_now.set()
         time.sleep(0.5)

@@ -118,6 +118,8 @@ class EntrustedTest(unittest.TestCase):
         self.assertEqual(self.printed, [(1, b"pic-1")])
         meta = self.box.get("k1")
         self.assertEqual((meta["state"], meta["direct"], meta["local_job"]), ("local", True, "local-1"))
+        self.assertTrue(os.path.exists(self.box.image_path("k1")))            # 큐가 다 뽑을 때까지 남긴다 (닫으면 되돌림)
+        giveback.tidy(self.box, lambda job_id: {"status": "done"})
         self.assertFalse(os.path.exists(self.box.image_path("k1")))
         self.assertIn("k1", self.link.withdraw)                                 # 중앙이 돌아오면 '빼 달라'
         self.assertEqual(entrusted.print_here(self.box, self.link, ["k1"]), 0)  # 두 번 뽑지 않는다

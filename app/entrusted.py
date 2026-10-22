@@ -75,7 +75,8 @@ def follow_once(box, link, now=None):
     for m in box.kept():
         key = m["key"]
         if m.get("state") != "sent":
-            if m.get("state") not in ("back", "taking", "taken"):   # 돌려받는 중이면 그 그림을 쓴다 (개편 C-5)
+            # 돌려받는 중 · 이 PC 에서 뽑는 중(local — 큐가 끝내면 giveback.tidy 가 지운다)이면 그 그림을 쓴다
+            if m.get("state") not in ("back", "taking", "taken", "submitting", "local"):
                 box.unkeep(key)
             continue
         done_at = float(m.get("final_at") or 0)
@@ -97,9 +98,12 @@ def follow_once(box, link, now=None):
 
 
 def _follow_loop(box, get_link):
+    from . import api
+
     while True:
         try:
             follow_once(box, get_link())
+            giveback.tidy(box, api.jobs.get_job)
         except Exception:
             logger.exception("[중앙제어] 맡긴 장을 따라가다 예외")
         time.sleep(FOLLOW_EVERY)
@@ -192,8 +196,8 @@ def print_here(box, link, keys):
             _say(f"맡긴 #{no:04d} 을 이 PC 에서 뽑지 못했습니다 — {getattr(e, 'detail', None) or e}", logging.WARNING)
             continue
         handed = m.get("last_status") in HANDED
+        # 그림은 이 PC 의 큐가 다 뽑을 때까지 남긴다 (창을 닫으면 before_exit 이 되돌린다 — 지우기는 giveback.tidy)
         box.update(key, state="local", local_job=job_id, direct=True, kept=False)
-        box.drop_image(key)
         if link is not None:
             link.note_direct_print(key)   # 중앙이 돌아오면 '빼 달라' — 이미 넘겼으면 중앙이 '두 장' 경고
         _say(f"중앙에 맡긴 #{no:04d} 을 이 PC 에서 뽑았습니다" + (" — 나왔을 수 있는 장이었습니다 (두 장인지 확인하세요)" if handed

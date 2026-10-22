@@ -3015,9 +3015,38 @@ class PrinterAPILauncher:
         self.root.wait_window(dialog)
         return choice["value"]
 
+    LOCAL_WAIT_SECONDS = 300.0
+
     def on_closing(self):
         """프로그램 종료 시 처리"""
-        if self.central_host and self.central_host.state not in ("off", "failed"):
+        if getattr(self, "_closing_flow", "") == "leaving":
+            # 정리하고 끄는 중에 다시 X — 기다리지 않고 닫을지
+            if messagebox.askyesno("닫기", "정리하고 끄는 중입니다. 기다리지 않고 바로 닫을까요?\n\n"
+                                         "이 PC 에서 아직 안 나온 돌려받은 장은 다음에 켤 때 뽑습니다. 아직 돌려받지 못한 장은 "
+                                         "중앙이 2분 뒤 다시 맡습니다."):
+                self._finish_closing()
+            return
+        link = self.central_link
+        hosting = self.central_host and self.central_host.state not in ("off", "failed")
+        if link and not hosting and link.can_leave():
+            # 중앙제어가 켜진 채 닫는다 — 정리하고 끄기 (사용자 결정 2026-10-22): 아직 안 넘긴 이 PC 의 장을 돌려받아 이 PC 에서
+            # 뽑고, 넘긴 장의 끝을 알리고, 그 장들이 이 PC 의 큐에서 다 나온 뒤 닫는다. 켜짐 설정은 그대로 — 다음에 켜면 이어서
+            if self.is_running:
+                if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?\n\n"
+                                                 "중앙에 맡겨 둔, 아직 안 넘긴 이 PC 의 장을 돌려받아 이 PC 에서 뽑은 뒤 닫습니다."):
+                    return
+                self.stop_server()   # 새 장을 받지 않는다 — 정리하는 동안 사이트의 장이 중앙으로 새로 가지 않게
+            self._closing_flow = "leaving"
+            self._append_log("중앙제어를 정리하고 닫는 중 — 아직 안 넘긴 이 PC 의 장을 돌려받아 뽑은 뒤 닫습니다 (X 를 한 번 더 "
+                             "누르면 바로 닫음)\n")
+            from .api import _get_outbox
+
+            def run():
+                giveback.leave_for_exit(link, _get_outbox(), progress=lambda text: self._post_central_event("leave", text))
+                self._gui_calls.put(lambda: self._wait_local_then_close(time.monotonic() + self.LOCAL_WAIT_SECONDS))
+            threading.Thread(target=run, daemon=True, name="central-leave-exit").start()
+            return
+        if hosting:
             # 이 PC 의 중앙이 돌고 있다 — 같이 끈다 (뒤에서 몰래 도는 프로그램이 없게). 창만 내릴 수도 있다
             choice = self._confirm_close_with_central()
             if choice is None:
@@ -3032,6 +3061,33 @@ class PrinterAPILauncher:
             if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?"):
                 return
             self.stop_server()
+        self._finish_closing()
+
+    def _wait_local_then_close(self, deadline):
+        """돌려받은 장이 이 PC 의 큐에서 다 나오면 닫는다 (상한 LOCAL_WAIT_SECONDS — 넘으면 남은 장은 다음에 켤 때 뽑는다)."""
+        from .api import _get_outbox
+
+        if getattr(self, "_closing", False):
+            return
+        left = giveback.pending_local(_get_outbox(), jobs.get_job)
+        if not left or time.monotonic() >= deadline:
+            self._finish_closing()
+            return
+        self.central_status_label.configure(text=f"중앙제어: 돌려받은 장 {left}장이 이 PC 에서 나오면 닫힙니다", text_color="#FFC107")
+        self.root.after(500, lambda: self._wait_local_then_close(deadline))
+
+    def _finish_closing(self):
+        if getattr(self, "_closing", False):
+            return
+        if self.is_running:
+            self.stop_server()
+        try:
+            from .api import _get_outbox
+
+            # 이 PC 의 큐에서 아직 시작하지 않은 돌려받은 장 · 되찾은 장 — 큐에서 빼고 되돌린다 (다음에 켤 때 뽑는다)
+            giveback.before_exit(_get_outbox(), jobs.get_job, jobs.cancel, self.central_link)
+        except Exception:
+            logger.exception("닫기 전에 돌려받은 장을 되돌리지 못했습니다")
         if self.central_link:
             # 링크 스레드가 "나 간다"를 보낼 시간을 조금 준다 — 중앙 대시보드에서 이 PC 가 바로 '끊김'으로
             self.central_link.stop(timeout=3.0)

@@ -123,7 +123,9 @@ class GiveBackTest(_Base):
         self.assertEqual(self.link.client.calls[-1][1], {"printed": 1, "kept": [2], "failed": []})
         record = self.box.get("k1")
         self.assertEqual((record["state"], record["local_job"], record["print_no"]), ("local", "local-1", 1))
-        self.assertFalse(os.path.exists(self.box.image_path("k1")))           # 뽑았으면 그림은 지운다
+        self.assertTrue(os.path.exists(self.box.image_path("k1")))            # 이 PC 의 큐가 다 뽑을 때까지는 남긴다
+        giveback.tidy(self.box, lambda job_id: {"status": "done"})
+        self.assertFalse(os.path.exists(self.box.image_path("k1")))           # 다 뽑았으면 지운다
         self.assertEqual(self.printed, [(1, b"\x89PNG-card")])
 
     def test_a_card_the_central_already_handed_over_is_not_printed(self):
@@ -248,6 +250,47 @@ class EndReviewTest(_Base):
         self.assertEqual((record["state"], record["print_no"]), ("local", 1))  # 중앙에서 돌려받아 한 번 — 보낼 줄은 다시 안 뽑는다
         self.assertEqual(len(self.printed), 1)
         self.assertEqual(self.box.waiting(), [])
+
+
+class CloseWindowTest(_Base):
+    """창을 닫을 때(X) 정리하고 끄기 (사용자 결정 2026-10-22) — 켜짐 설정은 그대로, 돌려받은 장은 이 PC 의 큐가 뽑을 때까지 기다리고,
+    그 전에 닫으면 다음에 켤 때 뽑는다."""
+
+    def test_closing_gives_back_even_though_the_link_stays_enabled(self):
+        self.link.config.set("central_enabled", True)                           # 닫아도 켜짐 그대로 (다음에 켜면 이어서)
+        self.link.client = FakeCentral([card(1)])
+        with mock.patch.object(self.link, "stop"):
+            summary = giveback.leave_for_exit(self.link, self.box)
+        self.assertEqual(summary["printed"], 1)                                 # 켜져 있어도 멈추지 않는다
+        self.assertTrue(self.link.config.get("central_enabled"))
+
+    def test_a_returned_card_still_queued_here_is_kept_for_the_next_start(self):
+        jobs = {"j1": {"status": "queued"}, "j2": {"status": "printing"}, "j3": {"status": "done"}}
+        for i in (1, 2, 3):
+            self.box.keep_returned(f"k{i}", b"x", {"print_no": i, "central_id": "C1"})
+            self.box.update(f"k{i}", state="local", local_job=f"j{i}")
+        self.assertEqual(giveback.pending_local(self.box, jobs.get), 2)
+        cancelled = []
+        giveback.before_exit(self.box, jobs.get, lambda job_id: cancelled.append(job_id) or True)
+        self.assertEqual(cancelled, ["j1"])
+        self.assertEqual(self.box.get("k1")["state"], "taken")                 # 다음에 켤 때 resume 이 뽑는다
+        self.assertTrue(self.box.has_image("k1"))
+        self.assertEqual(self.box.get("k2")["state"], "local")                 # 뽑기 시작했다 — 나왔을 수 있다
+        giveback.tidy(self.box, jobs.get)
+        self.assertFalse(self.box.has_image("k3"))                             # 다 뽑은 장의 그림은 지운다
+        self.assertTrue(self.box.has_image("k2"))
+
+    def test_an_entrusted_card_not_yet_out_goes_back_or_shows_as_failed(self):
+        jobs = {"j1": {"status": "queued"}, "j2": {"status": "queued"}}
+        for i in (1, 2):
+            self.box.note(f"k{i}", {"state": "sent", "print_no": i, "central_id": "C1"})
+            self.box.keep_image(f"k{i}", b"x")
+            self.box.update(f"k{i}", state="local", local_job=f"j{i}", direct=True)
+        self.link.note_direct_print("k1")                                       # '빼 달라' 가 아직 안 갔다
+        giveback.before_exit(self.box, jobs.get, lambda job_id: True, self.link)
+        self.assertEqual(self.box.get("k1")["state"], "sent")                  # 다시 맡긴 장 — 중앙이 뽑는다
+        self.assertNotIn("k1", self.link.withdraw)
+        self.assertEqual(self.box.get("k2")["state"], "failed")                # 이미 빠졌다 — 실패로 드러낸다
 
 
 class StatusAfterOffTest(unittest.TestCase):

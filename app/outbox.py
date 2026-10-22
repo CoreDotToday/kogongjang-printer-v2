@@ -281,6 +281,14 @@ class Outbox:
             return sorted((dict(m) for m in self._items.values() if m.get("kept")),
                           key=lambda m: float(m.get("kept_at") or 0))
 
+    def records(self, *states):
+        """그 상태의 기록들 (사본)."""
+        with self._lock:
+            return [dict(m) for m in self._items.values() if m.get("state") in states]
+
+    def has_image(self, key):
+        return os.path.exists(self._paths(key)[1])
+
     def returning(self, *states):
         """돌려받기 중인 기록 (states 를 주면 그 상태만) — 받은 차례대로."""
         want = states or RETURNING

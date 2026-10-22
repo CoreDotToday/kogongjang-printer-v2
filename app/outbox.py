@@ -11,6 +11,8 @@
 상태만 하루 남긴다 (사이트가 `pending-<열쇠>` 로 상태를 묻는다).
 상태: waiting(보낼 차례) · sent(중앙이 받음, print_no · central_id — 바로 보낸 장도, D1-5) · local(이 PC 에서 뽑음, local_job) ·
 failed(error) · unknown(끝을 모름)
+돌려받기 (개편 C-5, app/giveback.py): back(돌려받을 그림을 받아 둠 — 중앙엔 아직 '가져감' 안 알림) · taking('가져감' 을 보냄,
+답을 모름) · taken(중앙이 가져감을 받음 — 이 PC 에서 뽑을 차례) → local. 그 셋은 하루가 지나도 지우지 않는다 (끝을 봐야 한다).
 """
 import hashlib
 import json
@@ -23,6 +25,8 @@ import time
 logger = logging.getLogger(__name__)
 
 KEEP_DONE_SECONDS = 24 * 3600
+#: 돌려받기 중인 상태 — 끝을 보기 전에는 지우지 않는다
+RETURNING = ("back", "taking", "taken")
 MAX_BYTES = 1024 * 1024 * 1024   # 1GB — 스티커 한 장이 20MB 남짓
 
 
@@ -98,7 +102,9 @@ class Outbox:
     def _forget_old(self):
         now = self.clock()
         for key, meta in list(self._items.items()):
-            if meta.get("state") != "waiting" and now - float(meta.get("done_at") or now) > KEEP_DONE_SECONDS:
+            if meta.get("state") in ("waiting", *RETURNING):
+                continue
+            if now - float(meta.get("done_at") or now) > KEEP_DONE_SECONDS:
                 for path in self._paths(key):
                     try:
                         os.remove(path)
@@ -148,14 +154,66 @@ class Outbox:
             meta = self._items.get(key)
             return dict(meta) if meta else None
 
+    # -- 돌려받기 (개편 C-5) ------------------------------------------------------------
+    def image_path(self, key):
+        return self._paths(key)[1]
+
+    def keep_returned(self, key, data, meta):
+        """중앙이 돌려준 장의 그림을 디스크에 — 상태 back. 그 열쇠의 기록(sent)이 있으면 그 기록을 이어 쓴다.
+        이미 돌려받는 중(back · taking · taken)이거나 이 PC 에서 뽑은(local) 기록이면 그대로 두고 None."""
+        with self._lock:
+            current = self._items.get(key)
+            if current is not None and current.get("state") not in ("sent", "unknown", "failed"):
+                return None
+        _, image = self._paths(key)
+        with open(image, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        with self._lock:
+            current = self._items.get(key) or {"key": key, "created": self.clock(), "attempts": 0}
+            record = {**current, **meta, "key": key, "state": "back", "size": len(data), "returned": True,
+                      "returned_at": self.clock()}
+            record.pop("done_at", None)
+            self._save(record)
+            self._items[key] = record
+            return dict(record)
+
+    def update(self, key, **changes):
+        """기록 하나를 고친다 (없으면 None). 끝난 상태가 되면 done_at 을 적는다 — 하루 뒤 지운다."""
+        with self._lock:
+            current = self._items.get(key)
+            if current is None:
+                return None
+            record = {**current, **changes}
+            if record.get("state") not in ("waiting", *RETURNING):
+                record.setdefault("done_at", self.clock())
+            self._save(record)
+            self._items[key] = record
+            return dict(record)
+
+    def drop_image(self, key):
+        try:
+            os.remove(self._paths(key)[1])
+        except OSError:
+            pass
+
+    def returning(self, *states):
+        """돌려받기 중인 기록 (states 를 주면 그 상태만) — 받은 차례대로."""
+        want = states or RETURNING
+        with self._lock:
+            return sorted((dict(m) for m in self._items.values() if m.get("state") in want),
+                          key=lambda m: float(m.get("returned_at") or 0))
+
     def by_print_no(self, print_no, central_id=""):
         """중앙 번호로 — 그 중앙에 보낸(sent) 장의 기록 (central_id 를 주면 그 중앙 것만). 없으면 None.
         중앙이 돌려준 장(돌려받기, 개편 C)이나 사이트가 central-N 으로 묻는 장을 열쇠 기록과 잇는다."""
         if int(print_no or 0) <= 0:
             return None   # 0 = 초기화 전에 받은 장 (번호를 모름)
         with self._lock:
+            # 돌려받은 장(back · taking · taken · 뽑은 local)도 — 사이트는 central-N 으로 계속 묻는다 (개편 C-5)
             hits = [meta for meta in self._items.values()
-                    if meta.get("state") == "sent" and int(meta.get("print_no") or 0) == int(print_no)
+                    if (meta.get("state") == "sent" or meta.get("returned")) and int(meta.get("print_no") or 0) == int(print_no)
                     and (not central_id or meta.get("central_id") == central_id)]
         # 초기화 뒤엔 번호가 다시 쓰인다 — 같은 (중앙, 번호) 가 둘이면 새 것이 지금 그 번호다
         return dict(max(hits, key=lambda m: float(m.get("created") or 0))) if hits else None

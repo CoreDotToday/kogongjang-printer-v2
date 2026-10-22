@@ -53,8 +53,10 @@ AGENT_VERSION = f"coredot-{VERSION}"
 #: 이 프로그램이 하는 것 (판 · 기능 목록, tests/contract.json 의 coredotprinter 가운데 since 가 있는 것과 같아야 한다).
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
 CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
-        "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache")
+        "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache", "leave", "return-cards")
 HEARTBEAT_SECONDS = 3.0
+#: 중앙제어를 끈 뒤 보기 전용으로 상태를 묻다 실패하면 이만큼(초) 묻지 않는다 — 사이트의 상태 묻기를 붙잡지 않게 (개편 C-5)
+READONLY_RETRY = 15.0
 #: 넘긴 문서가 윈도우 대기열에서 빠졌는지 보는 간격(초) — 빠지면 3초를 기다리지 않고 곧바로 신호 (중앙이 '나옴' 을 바로 안다, D1-8)
 BEAT_POLL = 0.5
 #: 이만큼(초) 지나도 빠지지 않는 문서는 더 지켜보지 않는다 (걸림 · 꺼짐 — 3초 신호가 알린다)
@@ -924,6 +926,11 @@ class CentralLink:
         self._last_ok = 0.0
         self._unreachable_since = 0.0   # 중앙 주소에 처음 닿지 않은 때 (붙기 전)
         self._poll_error_said = False   # 지시 받기 실패를 이미 알렸는지 (되풀이를 한 번만)
+        # 정리하고 끄는 중 (개편 C-5, app/giveback.py) — 신호에 leaving 을 싣는다. 중앙은 이 PC 의 프린터에 새 장을 보내지 않는다
+        self.leaving = False
+        self._handling = 0              # 지금 처리 중인 지시 수 (정리하고 끌 때 다 끝나기를 기다린다)
+        self._handling_lock = threading.Lock()
+        self._readonly_failed_at = -READONLY_RETRY   # 끈 뒤 보기 전용으로 묻다 실패한 때 (실패하면 잠시 묻지 않는다)
 
     # -- 상태 ---------------------------------------------------------------
     @property
@@ -1084,6 +1091,7 @@ class CentralLink:
             self._gen += 1
             gen = self._gen
             self._stop.clear()
+            self.leaving = False
             self._unauthorized.clear()
             self._warned.clear()
             self._pin_wrong.clear()
@@ -1561,7 +1569,9 @@ class CentralLink:
                    # 이 PC 의 시계 — 중앙이 자기 시계와 견줘 틀리면 대시보드에 알린다 (보낼 줄 나이 · 사이트 대장이 이 시계로 잰다)
                    "now": time.time(),
                    # 판 · 기능 목록 — 중앙이 모르는 지시를 보내지 않게 (판 번호는 개편 동안 그대로라 그것으로는 못 가린다)
-                   "caps": list(CAPS)}
+                   "caps": list(CAPS),
+                   # 정리하고 끄는 중 — 끝까지 싣는다. 싣지 않은 신호(다시 켬)가 중앙의 '정리 중' 을 푼다 (개편 C-5)
+                   "leaving": bool(self.leaving)}
         try:
             reply = self.client.post_json("/agents/heartbeat", payload, timeout=10)
             self._note(True)
@@ -1693,6 +1703,22 @@ class CentralLink:
         """중앙에 보냈다가 답을 못 받아 이 PC 에서 직접 뽑았다 — 다시 붙으면 중앙에 알려 그 장을 빼게 한다."""
         if job_key:
             self.journal.note_withdraw(job_key)
+
+    def can_leave(self):
+        """정리하고 끄기를 할 수 있나 (개편 C-5) — 붙어 있고, 프린터가 이 PC 에 있고, 중앙이 그 기능을 안다고 **알려 왔다**
+        (모르는 중앙 · 옛 중앙은 예전처럼 바로 끊는다)."""
+        return bool(self.client and self.connected and not self.forward_only and self.central_caps is not None
+                    and "leave" in self.central_caps)
+
+    def pending_work(self):
+        """아직 끝을 알리지 않은 일 — 처리 중인 지시 · 줄에 선 지시 · 윈도우 대기열에서 지켜보는 문서 · 넘기던 지시."""
+        with self._lanes_lock:
+            queued = sum(q.qsize() for q in self._lanes.values())
+        with self._watch_lock:
+            watched = len(self._watch_docs)
+        with self._handling_lock:
+            handling = self._handling
+        return queued + watched + handling + len(self.journal.spooling)
 
     def central_has(self, cap):
         """중앙이 그 기능을 하는지 — 모르면(옛 중앙 · 아직 못 물음) True: 예전처럼 불러 보고 404 로 가린다."""
@@ -1837,10 +1863,15 @@ class CentralLink:
                         self._lanes.pop(printer, None)
                         return
                 continue
+            with self._handling_lock:
+                self._handling += 1
             try:
                 self.handle(command)
             except Exception:   # handle 은 스스로 실패를 알린다 — 여기까지 오면 줄이 죽지 않게만
                 logger.exception("[중앙제어] 지시 처리 중 예외 — %s", printer)
+            finally:
+                with self._handling_lock:
+                    self._handling -= 1
 
     # -- 명령 ---------------------------------------------------------------
     def handle(self, command):
@@ -2085,18 +2116,30 @@ class CentralLink:
 
         key(사이트의 열쇠)를 주면 중앙이 그 열쇠의 장인지 대조한다 — 초기화로 번호가 다시 쓰였으면 다른 손님의 장이다.
         중앙이 그 장을 모르면(404) status 'unknown' — 사이트가 '확인 필요' 로 운영자에게 맡긴다."""
-        if not self.client or not self.connected:
-            return None   # 끊긴 동안 10초씩 붙잡지 않는다 (사이트의 5초 상태 묻기가 밀렸다)
+        client = self.client
+        readonly = False
+        if not client or not self.connected:
+            # 중앙제어를 끈 뒤에도 중앙에 남은 장(이 PC 에 맞는 줄이 없어 돌려받지 않은 장 · 끄기 전에 보낸 장)은 보기 전용으로
+            # 상태를 계속 묻는다 (16-10 #1) — 이번에 붙어 서명을 확인한 그 중앙에, 그 토큰으로. 켜진 채 끊긴 동안은 묻지 않는다
+            # (10초씩 붙잡지 않는다 — 사이트의 5초 상태 묻기가 밀렸다). 실패하면 READONLY_RETRY 동안 묻지 않는다
+            if (not client or not getattr(client, "token", "") or self.enabled or self.state != "off"
+                    or time.monotonic() - self._readonly_failed_at < READONLY_RETRY):
+                return None
+            readonly = True
         query = f"?key={urllib.parse.quote(key)}" if key else ""
         try:
-            job = self.client.get_json(f"/jobs/{int(print_no)}{query}", timeout=4)
+            job = client.get_json(f"/jobs/{int(print_no)}{query}", timeout=3 if readonly else 4)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return {"id": f"central-{int(print_no)}", "status": "unknown", "print_no": int(print_no),
                         "printer": "중앙", "file": "", "central_status": None,
                         "error": "중앙에 이 장이 없습니다 (중앙이 초기화됐을 수 있습니다) — 나왔는지 직접 확인하세요"}
+            if readonly:
+                self._readonly_failed_at = time.monotonic()
             return None
         except Exception:
+            if readonly:
+                self._readonly_failed_at = time.monotonic()
             return None
         if not isinstance(job, dict):
             return None

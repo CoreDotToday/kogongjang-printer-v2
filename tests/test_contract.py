@@ -8,7 +8,7 @@ import os
 import re
 import unittest
 
-from app import api, central, once
+from app import api, central, giveback, once
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -38,6 +38,8 @@ ACTUAL = {
     "cdp.outbox_local_after": api.OUTBOX_LOCAL_AFTER,
     "cdp.outbox_max_age": api.OUTBOX_MAX_AGE,
     "cdp.max_upload": api.MAX_UPLOAD_BYTES,
+    "cdp.return_fetch_timeout": giveback.FETCH_TIMEOUT,
+    "cdp.leave_drain": giveback.DRAIN_SECONDS,
 }
 
 

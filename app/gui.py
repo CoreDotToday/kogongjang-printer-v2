@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, fake_printers, firewall, infopage
+from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, fake_printers, firewall, giveback, infopage
 from . import kiosk, touch
 from . import compose
 from . import template as tpl
@@ -964,15 +964,44 @@ class PrinterAPILauncher:
         if enabled and not self._apply_typed_central_inputs():
             self.central_enabled_var.set(False)
             return
+        link = self.central_link
+        if not enabled and link and link.forward_only and not messagebox.askyesno(
+                "중앙제어 끄기",
+                "이 PC 는 프린터가 중앙 PC 에 있는 '넘기기만' PC 입니다.\n\n"
+                "중앙제어를 끄면 이 PC 키오스크의 카드가 중앙으로 가지 않고 이 PC 에서 뽑으려 합니다 — "
+                "이 PC 에 맞는 프린터 줄이 없으면 카드가 나오지 않습니다.\n\n정말 끌까요?"):
+            self.central_enabled_var.set(True)   # 넘기기만 PC 끄기 경고 창 — 확인해야 꺼진다 (user 281)
+            return
         self.config.set(central.KEY_ENABLED, enabled)
-        if not self.central_link:
+        if not link:
             return
         if enabled:
             self._append_log("중앙제어를 켭니다...\n")
-            self.central_link.start()
+            link.start()
+        elif link.can_leave():
+            # 정리하고 끄기 (개편 C-5) — 새 장은 이미 이 PC 에서(KEY_ENABLED 를 껐다). 아직 안 넘긴 이 PC 의 장을 돌려받아 뽑고,
+            # 넘긴 장의 끝을 알린 뒤 끊는다. 화면을 붙잡지 않게 따로 스레드에서
+            self._append_log("중앙제어를 끕니다 — 아직 프린터로 안 넘긴 이 PC 의 장을 돌려받아 이 PC 에서 뽑은 뒤 끊습니다...\n")
+            threading.Thread(target=self._leave_then_stop, args=(link,), daemon=True, name="central-leave").start()
         else:
             self._append_log("중앙제어를 끕니다 — 이 PC 에서 바로 인쇄합니다.\n")
-            self.central_link.stop(timeout=1.0)
+            link.stop(timeout=1.0)
+
+    def _leave_then_stop(self, link):
+        from .api import _get_outbox
+
+        try:
+            summary = giveback.leave(link, _get_outbox(),
+                                     progress=lambda text: self._post_central_event("leave", text))
+        except Exception:
+            logger.exception("[중앙제어] 정리하고 끄기 중 예외")
+            summary = None
+        if self.config.get(central.KEY_ENABLED, False):
+            link.leaving = False   # 그 사이 다시 켰다 — 끊지 않는다 (다음 신호가 중앙의 '정리 중' 을 푼다)
+        else:
+            link.stop(timeout=1.0)
+        if summary:
+            self._post_central_event("leave", summary.get("text") or "정리하고 끔")
 
     def _save_central_url(self):
         url = central.normalize_url(self.central_url_var.get())
@@ -1029,6 +1058,9 @@ class PrinterAPILauncher:
                 self.tabview.set("중앙제어")
             else:
                 self.central_code_frame.pack_forget()
+        elif kind == "leave":
+            self.central_status_label.configure(text=f"중앙제어: {value}", text_color="#FFC107")
+            self._append_log(f"[중앙제어] {value}\n")
         elif kind == "url":
             self._central_found_url = value   # 켤 때 '사람이 친 주소' 와 가르려고
             self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)

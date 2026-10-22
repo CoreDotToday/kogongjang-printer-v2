@@ -18,7 +18,7 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, kiosk, ledger, outbox, printing, routing
+from . import VERSION, aliases, central, compose, devmode, giveback, kiosk, ledger, outbox, printing, routing
 from . import template as tpl
 from .config import get_config
 from .jobs import PrintJobQueue, QueueFull
@@ -363,6 +363,10 @@ def _get_outbox():
             _outbox = outbox.Outbox(ledger.folder_for(path if isinstance(path, str) else None), _send_held)
             central.outbox_stats = _outbox.stats   # 신호에 실어 중앙 대시보드가 '못 보낸 카드 N장' 을 알린다
             _outbox.start()
+            try:
+                giveback.resume(_outbox, central.get_link)   # 지난번 정리하고 끄다 멈춘 장 (개편 C-5)
+            except Exception:
+                logger.exception("[중앙제어] 지난번 돌려받던 장을 이어 보지 못했습니다")
         return _outbox
 
 
@@ -421,6 +425,9 @@ def _held_status(key):
         link = central.get_link()
         job = link.job_status(int(meta.get("print_no") or 0), key=key) if link else None
         return job if job is not None else {**base, "status": "queued", "print_no": meta.get("print_no")}
+    if state in ("back", "taking", "taken"):
+        return {**base, "status": "queued", "printer": "이 PC (중앙에서 돌려받음)", "print_no": meta.get("print_no"),
+                "detail": "정리하고 끄며 중앙에서 돌려받아 이 PC 에서 뽑을 차례"}
     if state == "local":
         job = jobs.get_job(meta.get("local_job") or "")
         # 이 PC 의 큐는 다시 켜지면 잊는다 — 나왔는지 모른다 (예전엔 '완료' 로 답했다)
@@ -669,6 +676,11 @@ def get_print_job(job_id: str, key: Optional[str] = None):
         number = job_id[len("central-"):]
         if link is None or not (number.isascii() and number.isdigit()):
             raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        if _outbox is not None:
+            # 정리하고 끄며 돌려받은 장 — 이제 이 PC 의 것이다 (중앙은 '완료 — 돌려받아 직접 인쇄') (개편 C-5)
+            mine = _outbox.by_print_no(int(number), _central_id(link))
+            if mine is not None and mine.get("returned") and mine.get("state") != "sent":
+                return {**_held_status(mine["key"]), "id": job_id}
         job = link.job_status(int(number), key=_norm_key(key or ""))
         if job is None:
             raise HTTPException(status_code=502, detail="중앙에 닿지 않아 작업 상태를 알 수 없습니다.")

@@ -72,6 +72,11 @@
       "where": "backend/worker/worker.py OUTAGE_GAP",
       "meaning": "끊김 시계 — 이만큼 끊김을 못 보면 새 끊김"
     },
+    "central.return_hold": {
+      "value": 120.0,
+      "where": "settings.return_hold_seconds",
+      "meaning": "정리하고 끄는 PC 가 돌려받기 줄의 장을 이만큼 안 가져가면(take) 공용 줄 맨 앞으로 (그 PC 가 죽었다)"
+    },
     "central.undelivered_retry": {
       "value": 5.0,
       "where": "backend/worker/worker.py UNDELIVERED_RETRY",
@@ -116,6 +121,16 @@
       "value": 30.0,
       "where": "app/api.py OUTBOX_LOCAL_AFTER",
       "meaning": "받았을 수도 있는 장을 이 PC 에서 뽑기까지 (프린터가 있는 PC)"
+    },
+    "cdp.return_fetch_timeout": {
+      "value": 60.0,
+      "where": "app/giveback.py FETCH_TIMEOUT",
+      "meaning": "정리하고 끄며 돌려받는 장 그림 한 장을 받는 상한"
+    },
+    "cdp.leave_drain": {
+      "value": 60.0,
+      "where": "app/giveback.py DRAIN_SECONDS",
+      "meaning": "정리하고 끌 때 이미 넘긴 장의 끝을 알리기를 기다리는 상한 — 넘으면 그대로 끊는다 (넘긴 장은 그대로 나온다)"
     },
     "cdp.outbox_max_age": {
       "value": 900.0,
@@ -284,6 +299,14 @@
       "op": "<=",
       "right": "central.max_artwork",
       "why": "코어닷프린트가 받은 그림을 중앙이 거절하지 않음"
+    },
+    {
+      "left": [
+        "cdp.return_fetch_timeout"
+      ],
+      "op": "<",
+      "right": "central.return_hold",
+      "why": "돌려받는 장의 그림을 받는 동안 중앙이 그 장을 공용 줄로 되돌리지 않음 (hold · take 마다 중앙의 시계가 다시 시작)"
     }
   ],
   "central_reasons": {
@@ -371,6 +394,7 @@
     "host",
     "ip",
     "journal_lost",
+    "leaving",
     "logs",
     "mode",
     "now",
@@ -416,12 +440,12 @@
         "meaning": "일지를 못 읽었으면 journal_lost"
       },
       "leave": {
-        "planned": "C",
-        "meaning": "정리하고 끄기 — 중앙에 '그만 씀' 을 알리고 돌려받기"
+        "since": "개편 C",
+        "meaning": "정리하고 끄기 — 중앙제어를 끌 때 중앙에 '그만 씀'(POST /agents/{host}/leave)을 알리고, 신호에 leaving 을 끝까지 싣고, 넘긴 장을 끝까지 알린 뒤 bye"
       },
       "return-cards": {
-        "planned": "C",
-        "meaning": "돌려받은 장(그 PC 출신, 아직 안 넘긴 장)을 이 PC 의 맞는 프린터로"
+        "since": "개편 C",
+        "meaning": "돌려받은 장(그 PC 출신, 아직 안 넘긴 장)을 이 PC 의 맞는 프린터 줄로 — 그림을 받아 디스크에 적고, 뽑기 전에 take"
       },
       "driver-dialog": {
         "planned": "C",
@@ -498,8 +522,8 @@
         "meaning": "신호에 papers 를 싣지 않은 프린터는 지난 용지 목록을 그대로 쓴다 — 코어닷프린트는 바뀔 때 · 1분마다만 싣는다. 지난 목록이 없으면 답에 need_papers: true (다음 신호에 다 싣는다)"
       },
       "leave": {
-        "planned": "C",
-        "meaning": "PC 의 '그만 씀' 을 받아 돌려주기"
+        "since": "개편 C",
+        "meaning": "PC 의 '그만 씀' 을 받아 돌려주기 — POST /agents/{host}/leave · /return/hold · /return/take · /return/done, GET /jobs/{번호}/image?ret=true, 정리 중인 PC 의 프린터는 새 장을 받지 않음"
       },
       "caps": {
         "since": "개편 B2",

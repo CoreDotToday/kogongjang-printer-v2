@@ -1,0 +1,222 @@
+# -*- coding: utf-8 -*-
+"""정리하고 끄기 · 돌려받기 (개편 C-5).
+
+- 이 PC 의 줄로 뽑을 수 있는 장만 돌려받는다 (용지 · 이름 — 기본 프린터로 보내지 않고, 이름이 맞아도 용지가 다르면 중앙에)
+- 그림을 디스크에 적은 **뒤** '가져감'(take), 가져감이 된 **뒤** 뽑는다 — take 답을 못 받으면 뽑지 않고 다시 묻는다
+- 켤 때: 가져감 전(back)은 중앙에 맡기고(sent), 가져감 뒤(taken)는 반드시 뽑는다
+- 끈 뒤에도 중앙에 남긴 장의 상태는 보기 전용으로 묻는다 (16-10 #1), 사이트가 central-N 으로 물으면 돌려받은 장은 이 PC 의 것
+"""
+import os
+import tempfile
+import unittest
+import urllib.error
+from unittest import mock
+
+from app import api, giveback, ledger, outbox
+from app.central import CentralLink
+
+
+class Cfg:
+    def __init__(self, path):
+        self.path = path
+        self.v = {}
+
+    def get(self, k, d=None):
+        return self.v.get(k, d)
+
+    def set(self, k, val):
+        self.v[k] = val
+
+
+def row(alias, printer, paper=None):
+    if paper:
+        return {"alias": alias, "printer": printer, "devmode": "blob",
+                "paper": {"name": "", "width_mm": paper[0], "height_mm": paper[1]}}
+    return {"alias": alias, "printer": printer, "devmode": None, "paper": None}
+
+
+ROWS = [row("포토카드, card", "IDP", (101.6, 152.4))]
+PHOTO = {"print_no": 1, "status": "queued", "kind": "photocard", "kind_label": "포토카드",
+         "names": ["photocard", "포토카드", "card"], "paper_mm": [101.6, 152.4], "size_mm": "", "paper": "", "job_key": "k1"}
+
+
+def card(no, **kw):
+    return {**PHOTO, "print_no": no, "job_key": f"k{no}", **kw}
+
+
+class FakeCentral:
+    """중앙의 돌려받기 길 — 부른 차례를 적는다."""
+
+    def __init__(self, cards, take=lambda no: "taken"):
+        self.cards = cards
+        self.take = take
+        self.calls = []
+        self.token = "t"
+
+    def post_json(self, path, payload, timeout=None):
+        self.calls.append((path.rsplit("/", 1)[-1] if "return" not in path else path.split("/agents/")[1].split("/", 1)[1],
+                           payload))
+        if path.endswith("/leave"):
+            return {"cards": self.cards, "hold_seconds": 120}
+        if path.endswith("/return/hold"):
+            return {"held": list(payload["print_nos"]), "refused": []}
+        if path.endswith("/return/take"):
+            answer = self.take(payload["print_no"])
+            if isinstance(answer, Exception):
+                raise answer
+            return {"result": answer, "print_no": payload["print_no"]}
+        return {}
+
+    def download(self, path, timeout=None):
+        self.calls.append(("image", path))
+        return b"\x89PNG-card"
+
+
+class GiveBackTest(unittest.TestCase):
+    def setUp(self):
+        ledger.forget_folders()
+        self.tmp = tempfile.mkdtemp()
+        self.box = outbox.Outbox(os.path.join(self.tmp, "box"), lambda m, p: None)
+        self.link = CentralLink(Cfg(os.path.join(self.tmp, "config.json")), mock.Mock())
+        self.link.state = "connected"
+        self.link.central_caps = {"leave"}
+        self.link.central_id = "C1"
+        self.printed = []
+        patches = [mock.patch.object(giveback.aliases, "load_rows", return_value=ROWS),
+                   mock.patch.object(giveback.printing, "printer_exists", return_value=True),
+                   mock.patch.object(giveback, "_submit", side_effect=self._submit),
+                   mock.patch.object(giveback.time, "sleep")]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _submit(self, record, image_path):
+        with open(image_path, "rb") as f:
+            self.printed.append((record["print_no"], f.read()))
+        self.link.client.calls.append(("printed", record["print_no"]))
+        return f"local-{record['print_no']}"
+
+    def test_only_cards_this_pc_can_print_on_the_right_paper_are_taken(self):
+        self.assertEqual(giveback.route_name(ROWS, PHOTO), "photocard")
+        a4 = {**PHOTO, "names": ["a4", "A4", "plan"], "paper_mm": [210.0, 297.0]}
+        self.assertIsNone(giveback.route_name(ROWS, a4))                       # 맞는 줄이 없다 — 첫 줄로 보내지 않는다
+        wrong = {**PHOTO, "size_mm": "210x297"}                               # 이름은 포토카드인데 보낸 용지가 A4
+        self.assertIsNone(giveback.route_name(ROWS, wrong))
+        self.assertEqual(giveback.route_name(ROWS, {**PHOTO, "names": [], "size_mm": "152x102"}), "")   # 크기만으로 (방향 무관)
+        bare = [row("포토카드, card", "IDP")]                                  # 줄에 용지를 안 정해 둠 — 이름으로
+        self.assertEqual(giveback.route_name(bare, {**PHOTO, "paper_mm": None}), "포토카드")
+
+    def test_leave_writes_to_disk_takes_then_prints_and_keeps_what_does_not_fit(self):
+        a4 = card(2, names=["a4", "A4"], paper_mm=[210.0, 297.0])
+        self.link.client = FakeCentral([card(1), a4])
+        summary = giveback.leave(self.link, self.box)
+        self.assertTrue(self.link.leaving)
+        self.assertEqual((summary["printed"], summary["kept"]), (1, [2]))
+        order = [c[0] for c in self.link.client.calls]
+        self.assertEqual(order, ["leave", "return/hold", "image", "return/take", "printed", "leave", "return/done"])
+        self.assertEqual(self.link.client.calls[1][1], {"print_nos": [1]})
+        self.assertEqual(self.link.client.calls[-1][1], {"printed": 1, "kept": [2], "failed": []})
+        record = self.box.get("k1")
+        self.assertEqual((record["state"], record["local_job"], record["print_no"]), ("local", "local-1", 1))
+        self.assertFalse(os.path.exists(self.box.image_path("k1")))           # 뽑았으면 그림은 지운다
+        self.assertEqual(self.printed, [(1, b"\x89PNG-card")])
+
+    def test_a_card_the_central_already_handed_over_is_not_printed(self):
+        self.link.client = FakeCentral([card(1)], take=lambda no: "gone")
+        summary = giveback.leave(self.link, self.box)
+        self.assertEqual((summary["printed"], summary["gone"]), (0, [1]))
+        self.assertEqual(self.box.get("k1")["state"], "sent")
+        self.assertEqual(self.printed, [])
+
+    def test_a_lost_take_answer_never_prints_until_the_central_confirms(self):
+        self.link.client = FakeCentral([card(1)], take=lambda no: urllib.error.URLError("끊김"))
+        with mock.patch.object(giveback, "resolve_later"):
+            summary = giveback.leave(self.link, self.box)
+        self.assertEqual(summary["unknown"], [1])
+        self.assertEqual(self.box.get("k1")["state"], "taking")
+        self.assertEqual(self.printed, [])                                     # 가져갔는지 모른다 — 뽑지 않는다
+        self.link.client.take = lambda no: "taken"                             # 다시 붙어 물음 — 같은 답(taken)
+        with mock.patch.object(giveback.time, "time", return_value=0), \
+                mock.patch.object(giveback, "RESOLVE_EVERY", 0), \
+                mock.patch.object(giveback.time, "sleep", side_effect=lambda s: None):
+            giveback._resolve_loop(self.box, lambda: self.link)
+        self.assertEqual(self.box.get("k1")["state"], "local")
+        self.assertEqual([p[0] for p in self.printed], [1])
+
+    def test_on_start_a_card_not_yet_taken_goes_back_to_the_central_and_a_taken_one_is_printed(self):
+        self.box.keep_returned("kb", b"x", {"print_no": 7, "central_id": "C1", "filename": "card_0007.png"})
+        self.box.keep_returned("kt", b"y", {"print_no": 8, "central_id": "C1", "filename": "card_0008.png"})
+        self.box.update("kt", state="taken")
+        self.link.client = FakeCentral([])
+        again = outbox.Outbox(os.path.join(self.tmp, "box"), lambda m, p: None)   # 다시 켬
+        with mock.patch.object(giveback, "resolve_later"):
+            giveback.resume(again, lambda: None)
+        self.assertEqual(again.get("kb")["state"], "sent")
+        self.assertFalse(os.path.exists(again.image_path("kb")))
+        self.assertEqual(again.get("kt")["state"], "local")
+        self.assertEqual(self.printed, [(8, b"y")])
+
+    def test_a_card_this_pc_already_printed_itself_is_only_withdrawn(self):
+        self.box.note("k1", {"state": "local", "local_job": "j0"})            # 중앙에 닿지 않아 이 PC 가 이미 뽑은 장
+        self.link.client = FakeCentral([card(1)])
+        summary = giveback.leave(self.link, self.box)
+        self.assertEqual((summary["here"], summary["printed"]), (1, 0))
+        self.assertEqual(self.printed, [])
+        self.assertIn("return/take", [c[0] for c in self.link.client.calls])
+
+    def test_an_old_central_or_a_forward_pc_does_not_leave(self):
+        self.link.client = FakeCentral([card(1)])
+        self.link.central_caps = None                                          # 기능을 알려 오지 않은 중앙 — 예전처럼 바로 끈다
+        self.assertIsNone(giveback.leave(self.link, self.box))
+        self.link.central_caps = {"leave"}
+        self.link.config.set("central_role", "forward")
+        with mock.patch.object(type(self.link), "forward_only", new_callable=mock.PropertyMock, return_value=True):
+            self.assertIsNone(giveback.leave(self.link, self.box))
+        self.assertEqual(self.link.client.calls, [])
+
+    def test_the_heartbeat_says_leaving(self):
+        import inspect
+
+        from app import central
+
+        self.assertIn('"leaving": bool(self.leaving)', inspect.getsource(central.CentralLink))
+
+
+class StatusAfterOffTest(unittest.TestCase):
+    def setUp(self):
+        ledger.forget_folders()
+        self.tmp = tempfile.mkdtemp()
+        self.link = CentralLink(Cfg(os.path.join(self.tmp, "config.json")), mock.Mock())
+        self.link.client = mock.Mock(token="t")
+        self.link.client.get_json.return_value = {"status": "queued", "print_no": 3, "fields": {}}
+
+    def test_after_turning_off_the_status_is_still_asked_read_only(self):
+        self.link.state = "off"
+        job = self.link.job_status(3)
+        self.assertEqual(job["status"], "queued")
+        self.link.client.get_json.side_effect = OSError("닿지 않음")
+        self.assertIsNone(self.link.job_status(3))
+        self.link.client.get_json.reset_mock()
+        self.assertIsNone(self.link.job_status(3))                             # 실패 뒤엔 잠시 묻지 않는다
+        self.link.client.get_json.assert_not_called()
+
+    def test_while_on_but_disconnected_it_does_not_hang_the_site(self):
+        self.link.config.set("central_enabled", True)
+        self.link.state = "disconnected"
+        self.assertIsNone(self.link.job_status(3))
+        self.link.client.get_json.assert_not_called()
+
+    def test_the_site_asking_central_n_for_a_returned_card_gets_this_pcs_job(self):
+        box = outbox.Outbox(os.path.join(self.tmp, "box"), lambda m, p: None)
+        box.keep_returned("k5", b"x", {"print_no": 5, "central_id": "C1"})
+        box.update("k5", state="local", local_job="j5")
+        self.link.central_id = "C1"
+        with mock.patch.object(api, "_outbox", box), mock.patch.object(api.central, "get_link", return_value=self.link), \
+                mock.patch.object(api.jobs, "get_job", return_value={"id": "j5", "status": "printing"}):
+            job = api.get_print_job("central-5")
+        self.assertEqual((job["status"], job["id"]), ("printing", "central-5"))
+        self.link.client.get_json.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

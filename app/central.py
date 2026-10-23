@@ -122,6 +122,10 @@ LOCAL_KEY_SECONDS = 30.0           # 이 PC 중앙의 연결 키를 이만큼마
 ROW_ASK_AGAIN = 30.0   # 중앙이 [줄로 만들기] 를 되풀이해 보내도 이만큼 안에는 한 번만 만든다 (화면이 줄을 쓰는 사이)
 
 REDISCOVER_SECONDS = 45.0   # 저장된 주소에 이만큼 닿지 않으면 같은 네트워크에서 붙었던 중앙을 다시 찾는다
+#: 중앙이 아니었던 · 가짜였던 주소를 방송에서 고르지 않는 시간(초). 끌 때까지 막으면, 그 주소를 나중에 진짜 중앙이 쓰게
+#: 됐을 때(공유기가 IP 를 다시 줌 · 포트를 바꿔 켬) 방송으로만 찾는 PC 는 껐다 켤 때까지 붙지 못했다 (D2 검토).
+#: 다시 묻는 것(/central/info)에는 키도 토큰도 싣지 않는다 — 가짜면 또 막을 뿐이다
+BAD_URL_SECONDS = 600.0
 JOIN_WRONG_WAIT = 30.0      # 키가 틀렸을 때 다시 묻기까지
 
 # 프린터가 어디에 있나 — 중앙제어 탭에서 고른다
@@ -843,7 +847,7 @@ class CentralLink:
         # 이 PC 의 이름 — 설정에 적어 둔 것(KEY_HOST), 없으면 윈도우 이름. 중앙이 '-2' 를 붙여 준 이름은 그 중앙에서만 쓴다
         self.base_host = host_name_of(config.get(KEY_HOST, "") or "") if config.get(KEY_HOST, "") else default_host()
         self.host = self.base_host
-        self._bad_urls = set()          # 서명이 맞지 않은 중앙 주소 — 다시 찾을 때 고르지 않는다 (가짜 중앙)
+        self._bad_urls = {}             # 중앙이 아니었던 · 서명이 맞지 않은 주소 → 그때(monotonic) — BAD_URL_SECONDS 동안 고르지 않는다
         self._signed_at = ""            # 마지막으로 본 서명의 '닿은 주소' (옮겨 온 서명 알림에)
         self._pin_wrong = set()         # 이 연결 키를 모르는 중앙 주소 (짝 맞추기가 맞지 않음) — 켤 때(키를 바꾸면) 지운다
         self._rejoin = False            # 화면에서 키를 새로 넣었다 — 토큰이 있어도 그 키로 붙어 본다 (다른 중앙으로 옮기기)
@@ -1068,6 +1072,7 @@ class CentralLink:
             self._unauthorized.clear()
             self._warned.clear()
             self._pin_wrong.clear()
+            self._bad_urls.clear()      # 켤 때 다시 본다 — 묻기만 하는 것이라 가짜면 또 막힌다
             self._thread = threading.Thread(target=self._run, args=(gen,), daemon=True, name=f"central-link-{gen}")
             self._thread.start()
 
@@ -1126,7 +1131,7 @@ class CentralLink:
                         "elsewhere": f"{url} 에서 받은 서명이 다른 주소({self._signed_at}) 의 것입니다 — 진짜 중앙의 서명을 옮겨 주는 기기"
                                      "(또는 공유기의 포트 넘기기)라 토큰을 보내지 않고 같은 네트워크에서 다시 찾습니다",
                     }[verdict])
-                    self._bad_urls.add(url)
+                    self._bad_urls[url] = time.monotonic()
                     self._rediscover = True
                     self._stop.wait(RETRY_SECONDS)
                     continue
@@ -1160,6 +1165,16 @@ class CentralLink:
                 self._set_code("")
                 self._set_state("off")
             self._say("꺼짐")
+
+    def _is_bad(self, url):
+        """그 주소를 막아 둔 지 BAD_URL_SECONDS 안인가 — 지났으면 풀고 다시 묻게 한다."""
+        at = self._bad_urls.get(url)
+        if at is None:
+            return False
+        if time.monotonic() - at < BAD_URL_SECONDS:
+            return True
+        self._bad_urls.pop(url, None)
+        return False
 
     def _probe_central(self, client):
         """(그 주소의 중앙 ID, 닿았는지, 판정) — 토큰을 보내기 전에 그 중앙이 진짜인지 본다 (B6, 중앙 /central/info 의 토큰 서명).
@@ -1226,7 +1241,7 @@ class CentralLink:
             self._say(f"같은 네트워크에서 중앙을 찾는 중… ({int(DISCOVERY_WAIT_SECONDS)}초씩 계속)")
         started = time.monotonic()
         heard = find_centrals(DISCOVERY_WAIT_SECONDS, self._stop)
-        heard = [h for h in heard if h.get("url") not in self._bad_urls]   # 서명이 틀렸던 주소(가짜 중앙)는 고르지 않는다
+        heard = [h for h in heard if not self._is_bad(h.get("url"))]   # 중앙이 아니었던 · 가짜였던 주소는 한동안 고르지 않는다
         if key:
             fresh = [h for h in heard if h.get("url") not in self._pin_wrong]
             if (heard and not fresh) or (not heard and saved and saved in self._pin_wrong):

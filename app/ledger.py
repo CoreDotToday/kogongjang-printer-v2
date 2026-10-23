@@ -196,15 +196,22 @@ def _absorb(src, dst, folder, after):
 
 
 def journal_path(config_path):
-    """지시 일지 — 기록 폴더의 commands.json (어느 후보 폴더도 쓸 수 없으면 설정 옆). 설정 경로가 없으면(시험의 가짜 설정) None."""
+    """지시 일지 — 기록 폴더의 commands.json (어느 후보 폴더도 쓸 수 없으면 설정 옆). 설정 경로가 없으면(시험의 가짜 설정) None.
+
+    설정 옆에 둔 일지는 다음에 기록 폴더를 쓸 수 있게 되면 그 폴더의 일지에 합친다 — 예전엔 기록 폴더의 일지만 합쳐, 설정
+    옆에 적어 둔 '끝낸 지시' 를 잃었다 (다시 켠 뒤 중앙이 넘긴 장을 '끝내지 못한 것' 으로 보고 다시 보내 두 장, D2 검토)."""
     if not (isinstance(config_path, str) and config_path):
         return None
+    beside = os.path.join(os.path.dirname(config_path) or ".", JOURNAL_NAME)
     try:
         folder = folder_for(config_path)
     except OSError as exc:
         logger.warning("지시 일지 폴더를 쓸 수 없습니다 — 설정 옆에 둡니다 (%s)", exc)
-        return os.path.join(os.path.dirname(config_path) or ".", JOURNAL_NAME)
-    return os.path.join(folder, JOURNAL_NAME)
+        return beside
+    path = os.path.join(folder, JOURNAL_NAME)
+    if os.path.normcase(os.path.abspath(beside)) != os.path.normcase(os.path.abspath(path)) and os.path.exists(beside):
+        _absorb(beside, path, folder, after=None)
+    return path
 
 
 def forget_folders():

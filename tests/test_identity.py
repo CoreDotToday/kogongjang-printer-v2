@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -39,12 +40,14 @@ class NotACentral(FakeCentral):
 
 
 class IdlessAnswer(FakeCentral):
-    """/central/info 에 답은 하지만 ID 도 닿은 주소도 없다 — 중앙인 척하는 다른 프로그램."""
+    """/central/info 에 답하고 닿은 주소까지 싣지만 ID 가 없다 — 중앙인 척하는 다른 프로그램. 닿은 주소가 있으니 ID 를 보지
+    않으면 '확인됨' 으로 지나가 연결 번호를 낸다 (변이 P2 — 주소도 없는 답은 주소 검사가 따로 막아 ID 검사를 가리지 못했다)."""
 
     def get_json(self, path, timeout=None):
-        if path.startswith("/central/info"):
-            return {"name": "CENTRAL", "version": "2.2.5"}
-        return super().get_json(path, timeout)
+        info = super().get_json(path, timeout)
+        if path.startswith("/central/info") and isinstance(info, dict):
+            info = {k: v for k, v in info.items() if k != "id"}
+        return info
 
 
 class SecretTest(unittest.TestCase):
@@ -339,3 +342,22 @@ class IdlessFakeTest(unittest.TestCase):
             link.stop()
         self.assertTrue(all(not f.heartbeats and not f.offers for f in fakes))
         self.assertTrue(all(f.token != "tok-real" for f in fakes))
+
+
+class BadUrlTest(unittest.TestCase):
+    """중앙이 아니었던 · 가짜였던 주소는 한동안만 고르지 않는다 — 그 주소를 나중에 진짜 중앙이 쓰게 되면(공유기가 IP 를 다시 줌)
+    방송으로만 찾는 PC 가 껐다 켤 때까지 붙지 못했다 (D2 검토). 다시 묻는 것에는 키도 토큰도 싣지 않는다."""
+
+    def test_a_bad_address_is_tried_again_after_a_while_and_on_restart(self):
+        link = CentralLink(FakeConfig(), FakePrinters())
+        link._bad_urls["http://x:8000"] = time.monotonic()
+        self.assertTrue(link._is_bad("http://x:8000"))
+        self.assertFalse(link._is_bad("http://y:8000"))
+        link._bad_urls["http://x:8000"] = time.monotonic() - central.BAD_URL_SECONDS - 1
+        self.assertFalse(link._is_bad("http://x:8000"))
+        self.assertNotIn("http://x:8000", link._bad_urls)
+        link._bad_urls["http://z:8000"] = time.monotonic()
+        with mock.patch.object(central, "find_centrals", return_value=[]):
+            link.start()
+            link.stop()
+        self.assertEqual(link._bad_urls, {})

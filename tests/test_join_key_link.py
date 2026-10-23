@@ -6,6 +6,7 @@
 """
 import hashlib
 import json
+import re
 import time
 import unittest
 import urllib.parse
@@ -149,8 +150,14 @@ class JoinTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         self.assertEqual(self.fake.offers, [])                              # 번호를 내지 않았다
         self.assertEqual(self.fake.joins[0]["device_id"], link.device_id)
-        # 키는 오가지 않는다 — 첫 걸음에는 짝 맞추기 값(x)뿐
-        self.assertNotIn(KEY, json.dumps([f.joins + f.finishes for f in self.fakes]))
+        # 키는 오가지 않는다 — 첫 걸음에는 짝 맞추기 값(x)뿐. 16진수 덩어리(x · 기기 ID · 세션)에는 숫자 4자리가 우연히 들어 있을
+        # 수 있다 — 글자 그대로 키인 칸이 없고, 16진수가 아닌 칸에 키가 없는지만 본다 (예전 검사는 1% 남짓 거짓으로 틀렸다)
+        for sent in (m for f in self.fakes for m in f.joins + f.finishes):
+            for name, value in sent.items():
+                text = json.dumps(value)
+                self.assertNotIn(KEY, {str(value), str(value).replace(" ", "")}, name)
+                if not (isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F-]+", value)):
+                    self.assertNotIn(KEY, text, name)
         self.assertEqual(len(self.fake.joins[0]["x"]), 512)
         # 중앙이 붙여 준 '-2' 는 그 중앙에서만 (B6) — 이 PC 의 이름(KEY_HOST)은 그대로, 다른 중앙에는 원래 이름으로
         self.assertEqual((link.host, cfg.get(KEY_HOST)), ("KIOSK1-2", "KIOSK1"))

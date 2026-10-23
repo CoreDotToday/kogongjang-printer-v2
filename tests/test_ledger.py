@@ -82,3 +82,28 @@ class LedgerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FallbackJournalTest(unittest.TestCase):
+    """기록 폴더를 하나도 쓸 수 없으면 일지는 설정 옆 — 다음에 기록 폴더를 쓸 수 있으면 거기에 합친다 (D2 검토: 예전엔 기록
+    폴더의 일지만 합쳐, 설정 옆에 적은 '끝낸 지시' 를 잃고 다시 켠 뒤 넘긴 장을 다시 받아 두 장을 뽑을 수 있었다)."""
+
+    def setUp(self):
+        ledger.forget_folders()
+        self.tmp = tempfile.mkdtemp()
+        self.config = os.path.join(self.tmp, "config.json")
+
+    def tearDown(self):
+        ledger.forget_folders()
+
+    def test_a_journal_kept_beside_the_config_is_merged_when_the_folder_works_again(self):
+        with mock.patch.object(ledger, "folder_for", side_effect=OSError("막힘")):
+            beside = ledger.journal_path(self.config)
+        self.assertEqual(os.path.dirname(beside), self.tmp)
+        first = central.Journal(beside)
+        first.finish("cmd-1", True)
+        ledger.forget_folders()
+        path = ledger.journal_path(self.config)
+        self.assertNotEqual(os.path.normcase(path), os.path.normcase(beside))
+        self.assertIn("cmd-1", central.Journal(path).finished)
+        self.assertFalse(os.path.exists(beside))

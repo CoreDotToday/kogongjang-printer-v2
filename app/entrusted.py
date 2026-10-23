@@ -30,10 +30,9 @@ KEEP_AFTER_DONE = 600.0
 #: 맡긴 그림을 남기는 상한 — 끝을 끝내 못 들은 장
 KEEP_MAX = 2 * 3600.0
 FOLLOW_EVERY = 10.0
-#: 중앙의 상태 — 아직 프린터에 넘기지 않음 · 넘김(나왔을 수 있음)
+#: 중앙의 상태 — 넘김(나왔을 수 있음). 그 밖(issued · queued)은 아직 프린터에 넘기지 않음
 #: processing 은 '넘김' 으로 본다 — 중앙의 처리 중은 그 PC 가 지시를 가져가 윈도우에 넘기는 동안이다 (결과는 늦게 온다). 안 넘긴
 #: 장으로 미리 골라 두면 정전 직전에 넘긴 장이 두 장이 됐다 (C 끝 검토)
-NOT_HANDED = {"issued", "queued"}
 HANDED = {"processing", "printing", "check"}
 #: 중앙이 죽었다고 볼 상태 — 연결 번호 · 키 확인 · 막힘(중앙은 살아 있을 수 있다)에는 내놓지 않는다
 DOWN_STATES = {"disconnected", "unreachable", "finding"}

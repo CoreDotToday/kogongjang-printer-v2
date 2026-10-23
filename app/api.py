@@ -164,9 +164,8 @@ api.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Print-Reason"],   # 사이트가 '같은 열쇠를 아직 처리 중'(409)을 가려 읽게 — 다른 출처라 열어 줘야 보인다
-    # 배포된 HTTPS 키오스크 사이트가 이 PC(localhost)를 부를 때 크롬이 먼저 묻는 사전 요청에 '사설망 허용' 으로 답한다
-    # (예전 중계기 kiosk.exe 가 하던 일, B6). 예전엔 이 요청을 400 'Disallowed CORS private-network' 로 막았다.
-    # 사전 요청에만 붙는다 — 부하 시험 도구는 /health 응답의 이 헤더로 중계기를 가린다.
+    # 배포된 HTTPS 키오스크 사이트가 이 PC(localhost)를 부를 때 크롬이 먼저 묻는 사전 요청에 '사설망 허용' 으로 답한다 (B6).
+    # 예전엔 이 요청을 400 'Disallowed CORS private-network' 로 막았다.
     # 크롬 142 부터는 이 헤더 대신 '로컬 네트워크 기기 연결' 허용 창을 띄운다 (한 번 허용하면 그 크롬 프로필에 남는다)
     allow_private_network=True,
 )
@@ -273,7 +272,7 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
                 raise HTTPException(status_code=503, detail=f"중앙이 이 인쇄를 받지 못했습니다 — {e}")
             logger.warning("[중앙제어] 중앙에 그 종류 프린터가 없어 이 PC 에서 인쇄합니다 — %s", e)
             return None
-        if key and (forward_only or e.maybe_received) and getattr(link, "central_id", "x"):
+        if key and (forward_only or e.maybe_received):
             # 받았을 수도 있다(시간 초과 · 끊김 · 5xx) — 여기서 뽑으면 중앙도 뽑아 두 장이 될 수 있다. 같은 열쇠로 다시 보낸다.
             # 넘기기만 하는 PC 는 확실히 못 보냈어도 들고 있다 (뽑을 프린터가 없다)
             return _hold(tmp_path, filename, printer, kind, name, ref, tag, str(e), maybe=e.maybe_received)

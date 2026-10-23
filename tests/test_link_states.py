@@ -15,7 +15,7 @@ import urllib.error
 from unittest import mock
 
 from app import central
-from app.central import CentralLink, KEY_HOST, KEY_JOIN, KEY_TOKEN
+from app.central import CentralLink, KEY_CENTRALS, KEY_HOST, KEY_JOIN
 from tests.test_central import FakeConfig, FakePrinters, wait_until
 from tests.test_join_key_link import KEY, KeyCentral
 
@@ -101,7 +101,7 @@ class StatesTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.joins() >= 3))     # 천천히 계속 묻는다 (잠금에 세지 않는다)
         StateCentral.answer = None                                 # 중앙에서 [다시 허용]
         self.assertTrue(wait_until(lambda: link.state == "connected"))
-        self.assertEqual(cfg.get(KEY_TOKEN), "tok-key")
+        self.assertEqual(cfg.get(KEY_CENTRALS)["K7Q2"]["token"], "tok-key")
         link.stop()
 
     def test_a_lockout_is_shown_as_such(self):
@@ -122,7 +122,7 @@ class StatesTest(unittest.TestCase):
                 link.stop()
 
     def test_a_central_still_starting_is_not_taken_for_an_old_one(self):
-        """/central/info 가 5xx — 옛 판(404)으로 보면 키가 있어도 연결 번호로 빠졌다."""
+        """/central/info 가 5xx — 중앙이 아닌 것(404)으로 보면 다시 고르지 않았을 것이다. 닿지 않은 것으로 보고 기다린다."""
         StateCentral.info_error = 500
         cfg, link = self.make(**{KEY_JOIN: KEY})
         link.start()
@@ -229,7 +229,7 @@ class KeepsCentralWhileDownTest(unittest.TestCase):
         from app import entrusted
 
         StateCentral.down = True
-        cfg, link = self.make(**{KEY_TOKEN: "tok-key", central.KEY_CENTRALS: {
+        cfg, link = self.make(**{central.KEY_CENTRALS: {
             "K7Q2": {"token": "tok-key", "host": "KIOSK1", "url": "http://127.0.0.1:8000", "proof": True}}})
         link.start()
         try:

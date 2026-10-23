@@ -3,7 +3,7 @@
 
 - 지난 목록을 이어 쓰는 중앙에만 — 바뀌지 않은 목록은 빼고, 바뀌면 · 1분마다 · 중앙이 바뀌면 다시 싣는다
 - 보내지 못한 신호의 목록은 '보냈다' 로 치지 않는다 · 중앙이 need_papers 로 답하면 다음 신호에 다 싣는다
-- 옛 중앙(기능 목록 없음 · papers-kept 없음)에는 늘 싣는다 — 빠진 목록을 '용지 없음' 으로 읽는다
+- papers-kept 를 모르는(또는 아직 못 물은) 중앙에는 늘 싣는다 — 빠진 목록을 '용지 없음' 으로 읽는다
 """
 import os
 import tempfile
@@ -44,7 +44,7 @@ class PapersTest(unittest.TestCase):
         self.link = CentralLink(Cfg(os.path.join(self.tmp, "config.json")), self.printers)
         self.link.client = mock.Mock(target="http://c")
         self.link.client.post_json.return_value = {}
-        self.link.client.get_json.return_value = {"caps": ["papers-kept", "caps"], "print_via": "agents"}   # /session
+        self.link.client.get_json.return_value = {"caps": ["papers-kept", "caps"]}   # /session
         self.link.central_caps = {"papers-kept", "caps"}
         self.link.central_id = "C1"
         self.link._local_ip = lambda: ""
@@ -82,13 +82,13 @@ class PapersTest(unittest.TestCase):
         self.link.heartbeat_once()
         self.assertEqual(self.sent(), {"P1": A4, "P2": CARD})                    # 새로 띄운 중앙 — 다 싣는다
 
-    def test_another_central_or_an_old_one_always_gets_the_lists(self):
+    def test_another_central_or_one_without_the_feature_always_gets_the_lists(self):
         self.link.heartbeat_once()
         self.link.central_id = "C2"
         self.link.heartbeat_once()
         self.assertEqual(self.sent(), {"P1": A4, "P2": CARD})
         self.link.central_caps = None
-        self.link.client.get_json.return_value = {"print_via": "agents"}                 # 옛 중앙 — 기능 목록 없음
+        self.link.client.get_json.return_value = {"caps": ["caps"]}                       # 그 기능(papers-kept)이 없는 중앙
         for _ in range(2):
             self.link.heartbeat_once()
             self.assertEqual(self.sent(), {"P1": A4, "P2": CARD})

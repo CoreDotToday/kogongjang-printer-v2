@@ -191,7 +191,7 @@ def check(link, config=None, local=None, driver_of=None, connected=None, papers_
     keep_kinds = set()
     if not down:
         # 중앙에 닿는다(또는 잠깐 끊겼다) — 이미 켠 줄만, 중앙에 그 종류를 뽑을 프린터가 아직 없으면 켜 둔다 (옮겨 꽂은 프린터는
-        # 중앙 PC 에 없다). 그 답을 모르면(옛 중앙 · 다시 닿은 뒤 첫 답 전) 예전처럼 끈다
+        # 중앙 PC 에 없다). 그 답을 아직 모르면(다시 닿은 뒤 첫 답 전) 끈다
         keep_kinds = set(active_kinds()) - set(ready) if ready is not None else set()
         if not keep_kinds:
             _off(config, "중앙에 다시 닿아" if ready is None else "중앙에 그 종류를 뽑을 프린터가 돌아와")

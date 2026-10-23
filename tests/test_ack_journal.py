@@ -143,12 +143,12 @@ class AckTest(unittest.TestCase):
         again = Journal(link.journal.path)   # 다시 켜졌다 치자 (일지는 보낼 줄 폴더의 commands.json — ledger)
         self.assertEqual(again.failed_stage, {"cmd-q-1": "queue"})
 
-    def test_the_heartbeat_tells_the_central_it_acks_and_its_boot(self):
+    def test_the_heartbeat_tells_the_central_its_boot_and_what_it_spools(self):
         beats = []
         link = make(Printers(), self.tmp, lambda path, payload, timeout=None: beats.append(payload) or {})
         link.journal.spool("cmd-x")
         link.heartbeat_once()
-        self.assertTrue(beats[0]["acks"])
+        self.assertNotIn("acks", beats[0])                         # 받았다(ack)는 늘 — 칸이 없다
         self.assertEqual(beats[0]["boot"], link.boot)
         self.assertEqual(beats[0]["spooling"], ["cmd-x"])
         other = make(Printers(), self.tmp, lambda *a, **k: {})

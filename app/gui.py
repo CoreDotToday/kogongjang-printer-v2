@@ -1066,7 +1066,7 @@ class PrinterAPILauncher:
     def _refresh_central_role_hint(self):
         forward = self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
         self.central_role_hint.configure(text=(
-            "이 PC 는 인쇄를 중앙으로 넘기기만 합니다 (예전 중계기 자리) — 이 PC 의 프린터는 중앙에 알리지 않습니다. "
+            "이 PC 는 인쇄를 중앙으로 넘기기만 합니다 — 이 PC 의 프린터는 중앙에 알리지 않습니다. "
             "중앙에 닿지 않으면 카드를 들고 있다가 닿는 대로 보냅니다 (이 PC 기본 프린터로 새지 않게, 꺼도 남습니다)"
             if forward else
             "이 PC 의 프린터를 중앙이 씁니다 — 중앙 대시보드에 나타나고 중앙의 지시로 뽑습니다. "
@@ -1588,7 +1588,7 @@ class PrinterAPILauncher:
             "서버 시작 실패",
             f"포트 {port}에서 서버를 시작하지 못했습니다.\n\n"
             f"다른 프로그램이 해당 포트를 사용 중일 수 있습니다.\n"
-            f"같은 PC 에 중앙 프로그램(central.exe)이나 키오스크 중계기(kiosk.exe)가 돌면 그쪽이 8000 을 씁니다 —\n"
+            f"같은 PC 에 중앙 프로그램(central.exe)을 따로 켜 두면 그쪽이 8000 을 씁니다 —\n"
             f"이 프로그램의 포트를 8001 로 바꾸세요. (중앙제어는 서버를 켜지 않아도 돕니다)"
         )
 
@@ -1694,9 +1694,7 @@ class PrinterAPILauncher:
         self._saved_kiosk_args = ([a for a in saved_args if isinstance(a, str) and not kiosk.is_builtin_saved_arg(a)]
                                   if isinstance(saved_args, list) else [])
         active_args = self.config.get("kiosk_args", [])
-        if isinstance(active_args, str):
-            active_args = [active_args]
-        elif not isinstance(active_args, list):
+        if not isinstance(active_args, list):
             active_args = []
         active_args = [a.strip() for a in active_args if isinstance(a, str) and a.strip()]
         if active_args:

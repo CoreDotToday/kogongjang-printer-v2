@@ -76,14 +76,6 @@ def http_fetch(url, timeout=30.0):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def sha256_of(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(CHUNK), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
 def parse_digest(text):
     """GitHub 의 'sha256:abcd…' → 'abcd…'. 다른 모양이면 빈칸."""
     text = str(text or "")

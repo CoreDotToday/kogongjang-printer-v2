@@ -19,7 +19,6 @@ import time
 NAMES = ("가짜 프린터 1", "가짜 프린터 2")
 PAPERS = [{"name": "4x6", "id": 1001, "width_mm": 101.6, "height_mm": 152.4},
           {"name": "A4", "id": 9, "width_mm": 210.0, "height_mm": 297.0}]
-PAPER = {"name": "4x6", "width_mm": 101.6, "height_mm": 152.4}
 PAPER_OUT = 0x40   # JOB_STATUS_PAPEROUT — 중앙이 '확인 필요' 로 읽는다
 
 _active = None

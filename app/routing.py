@@ -23,8 +23,6 @@ from . import aliases
 # A4(210×297) 와 Letter(216×279) 는 여전히 갈린다. 중앙과 코어닷프린트가 같은 값을 쓴다 (kind_rules.json)
 PAPER_TOLERANCE_MM = 5.0
 RATIO_TOLERANCE = 0.02
-#: 옛 키오스크가 보내던 종류 — 아무것도 안 보낸 것으로 본다
-LEGACY_NAMES = {"general", "vip"}
 
 
 def _norm(text):
@@ -88,8 +86,6 @@ class Choice:
 def choose_rows(rows, name="", width_mm=None, height_mm=None, image_px=None):
     usable = [r for r in rows if r.get("printer")]
     text = str(name or "").strip()
-    if text.lower() in LEGACY_NAMES:
-        text = ""
     want = _norm(text)
     named = [r for r in usable if want and want in {_norm(n) for n in aliases.names_of(r)}]
     first = usable[:1]

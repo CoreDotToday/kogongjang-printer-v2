@@ -168,7 +168,6 @@ class Outbox:
             self._save(meta)
             self._items[key] = meta
             self._mono[key] = time.monotonic()
-        self._wake()
         return dict(meta)
 
     def note(self, key, meta):
@@ -366,7 +365,7 @@ class Outbox:
                 continue
             _, image = self._paths(meta["key"])
             if not os.path.exists(image):
-                # 그림이 없다 (지우는 사이 꺼졌던 옛 판) — 보낼 수 없다. 끝을 모르는 장으로 남긴다
+                # 그림이 없다 (지우는 사이 꺼졌거나 누가 지움) — 보낼 수 없다. 끝을 모르는 장으로 남긴다
                 update = {"state": "unknown", "error": "보낼 그림이 없어졌습니다 — 나왔는지 직접 확인하세요"}
                 with self._lock:
                     current = self._items.get(meta["key"])
@@ -419,9 +418,6 @@ class Outbox:
 
     def stop(self):
         self._stop.set()
-
-    def _wake(self):
-        pass   # 다음 차례(interval)에 보낸다 — 넣자마자 같은 실패를 되풀이하지 않게
 
     def _loop(self):
         while not self._stop.is_set():

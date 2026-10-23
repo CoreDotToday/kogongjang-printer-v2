@@ -113,7 +113,7 @@ class EmergencyTest(unittest.TestCase):
         self.cfg.set("printer_rows", [{"alias": "포토카드", "printer": "IDP", "devmode": "QUFBQQ==", "paper": None}])
         printers = [{"name": "IDP", "configured": True}]
         self.link.central_caps = None
-        self.assertEqual(self.link._attach_devmodes(printers), (printers, {}))  # 옛 중앙 — 싣지 않는다
+        self.assertEqual(self.link._attach_devmodes(printers), (printers, {}))  # 그 기능을 모르는 중앙 — 싣지 않는다
         self.link.central_caps = {"emergency-rows"}
         out, carried = self.link._attach_devmodes(printers)
         self.assertEqual(out[0]["devmode"], "QUFBQQ==")
@@ -228,7 +228,7 @@ class EmergencyRecheckTest(unittest.TestCase):
         noted = []
         real_note = self.link._note
         self.link._note = lambda ok: noted.append(set(self.link.kinds_ready or ())) or real_note(ok)
-        with mock.patch.object(self.link, "_check_central_mode"), mock.patch.object(self.link, "_send_withdrawals"):
+        with mock.patch.object(self.link, "_check_session"), mock.patch.object(self.link, "_send_withdrawals"):
             self.link.heartbeat_once()
         self.assertEqual(sent["emergency_kinds"], ["photocard"])
         self.assertEqual(noted, [{"a4"}])                                       # '닿음' 을 적을 때 이미 새 답

@@ -218,7 +218,7 @@ class SecondPassTest(unittest.TestCase):
     def test_a_waiting_card_without_its_picture_ends_as_unknown(self):
         box = outbox.Outbox(os.path.join(self.folder, "box"), lambda m, p: None)
         box.put("k", png(), {"filename": "x.png"})
-        os.remove(box._paths("k")[1])                               # 지우는 사이 꺼졌던 옛 판
+        os.remove(box._paths("k")[1])                               # 지우는 사이 꺼졌거나 누가 지움
         box.run_once()
         self.assertEqual(box.get("k")["state"], "unknown")          # 예외로 영영 멈추지 않는다
 

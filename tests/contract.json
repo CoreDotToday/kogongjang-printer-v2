@@ -47,11 +47,6 @@
       "where": "backend/worker/agent_printers.py AgentPrinters.ACK_GRACE",
       "meaning": "가져간 지시에 '받았다'가 이만큼 없으면 분실로 못 박고 다른 프린터로"
     },
-    "central.report_grace": {
-      "value": 5.0,
-      "where": "backend/worker/agent_printers.py AgentPrinters.REPORT_GRACE",
-      "meaning": "after 를 모르는 옛 대행 — 넘긴 뒤 이만큼의 보고는 믿지 않음"
-    },
     "central.dispatch_wait_max": {
       "value": 180.0,
       "where": "backend/worker/worker.py DISPATCH_WAIT_MAX",
@@ -386,7 +381,6 @@
     "pivot"
   ],
   "heartbeat_fields": [
-    "acks",
     "after",
     "boot",
     "caps",

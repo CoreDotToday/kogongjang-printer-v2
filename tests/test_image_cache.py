@@ -3,7 +3,7 @@
 
 - 넘길 때 그림을 들고 있다가, 지시의 sha256 이 같으면 그것으로 뽑는다 — 중앙에는 지금 그 지시인지만 묻는다 (probe)
 - probe 가 410(초기화 · 다시 보냄)이면 뽑지 않는다 — 내려받을 때와 같은 막음
-- 옛 중앙(기능 목록에 image-cache 없음) · 지문 없는 지시 · 들고 있지 않은 그림 → 예전처럼 내려받는다
+- image-cache 를 모르는(또는 아직 못 물은) 중앙 · 지문 없는 지시 · 들고 있지 않은 그림 → 내려받는다
 - 넘기기만 하는 PC 는 들고 있지 않는다 · 오래된 것 · 넘치는 것은 버린다
 """
 import hashlib
@@ -118,14 +118,14 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(self.printers.printed, [])
         self.assertEqual(self.link.journal.failed_stage.get("cmd-1"), "download")
 
-    def test_an_old_central_or_an_unknown_picture_is_downloaded_as_before(self):
+    def test_a_central_without_the_feature_or_an_unknown_picture_is_downloaded(self):
         self.link.forward_print(self.data, "card.png", kind="sticker")
         self.link.client.download.return_value = b"from-central"
-        self.link.central_caps = None                                             # 옛 중앙 — probe 를 모른다
+        self.link.central_caps = None                                             # 아직 못 물었다 — probe 를 묻지 않는다
         self.link.handle(self.command())
         self.link.central_caps = {"image-cache"}
         self.link.handle(self.command(id="cmd-2", sha256="0" * 64))               # 다른 PC 가 보낸 장
-        self.link.handle(self.command(id="cmd-3", sha256=""))                     # 지문 없는 지시 (옛 장)
+        self.link.handle(self.command(id="cmd-3", sha256=""))                     # 지문 없는 지시
         self.assertEqual(self.printers.printed, [b"from-central"] * 3)
         self.assertEqual(self.urls(), ["/jobs/7/image?cmd=cmd-1", "/jobs/7/image?cmd=cmd-2", "/jobs/7/image?cmd=cmd-3"])
 

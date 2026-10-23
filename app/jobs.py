@@ -44,10 +44,6 @@ class PrintJobQueue:
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
-    def queued_count(self):
-        with self._lock:
-            return sum(1 for j in self._jobs.values() if j["status"] == QUEUED)
-
     def submit(self, path, printer, filename="", devmode_blob=None, offset=None, on_start=None):
         """작업을 큐에 넣고 job_id를 반환한다. 대기 상한 초과면 QueueFull (파일은 호출자 소유).
 

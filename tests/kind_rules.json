@@ -200,12 +200,6 @@
       "warn": false
     },
     {
-      "say": "옛 키오스크의 general",
-      "kind": "general",
-      "expect": "photocard",
-      "warn": false
-    },
-    {
       "say": "아무것도 없음 — 기본 종류",
       "kind": "",
       "expect": "photocard",

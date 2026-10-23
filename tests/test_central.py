@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """중앙제어(app.central) — 가짜 중앙·가짜 프린터로 연결·페어링·명령·전달 흐름을 검증 (win32 불필요)."""
+import hashlib
 import json
 import os
 import struct
@@ -7,14 +8,30 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from unittest import mock
 
 from app import central, devmode
 from app.central import (
-    CentralClient, CentralLink, CentralRefused, CentralUnavailable, KEY_ENABLED, KEY_TOKEN, KEY_URL,
-    central_job_status, encode_multipart, host_name_of, kind_for_request, new_pair_code, normalize_url,
+    CentralClient, CentralLink, CentralRefused, CentralUnavailable, KEY_CENTRALS, KEY_ENABLED, KEY_URL,
+    central_job_status, host_name_of, kind_for_request, multipart_parts, new_pair_code, normalize_url,
     parse_beacon,
 )
+
+#: 가짜 중앙의 ID · 기능 (약속 파일의 중앙 기능 — 지금 중앙처럼)
+CENTRAL_ID = "C1"
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "contract.json"), encoding="utf-8") as _f:
+    CENTRAL_CAPS = sorted(n for n, i in json.load(_f)["capabilities"]["central"].items() if i.get("since"))
+
+
+def paired(token="tok-1", central_id=CENTRAL_ID):
+    """그 중앙에 이미 붙어 있던 PC 의 설정 — 중앙마다의 토큰."""
+    return {KEY_CENTRALS: {central_id: {"token": token}}}
+
+
+def token_of(cfg, central_id=CENTRAL_ID):
+    known = (cfg.get(KEY_CENTRALS, {}) or {}).get(central_id)
+    return known.get("token", "") if isinstance(known, dict) else ""
 
 
 class FakeConfig:
@@ -55,10 +72,18 @@ def http_error(code, detail="nope"):
 
 
 class FakeCentral(CentralClient):
-    """중앙 흉내 — 라우트 몇 개만. approve 를 부르면 다음 status 에 토큰을 준다."""
+    """중앙 흉내 — 라우트 몇 개만. approve 를 부르면 다음 status 에 토큰을 준다.
+
+    지금 중앙처럼 /central/info 에 ID · 닿은 주소 · 그 PC 토큰의 서명(token_proof)을 싣고, /session 에 기능 목록을 싣는다.
+    default_token: 이 중앙이 (따로 적지 않은) PC 마다 들고 있는 토큰 — 서명에 쓴다."""
+
+    central_id = CENTRAL_ID
+    caps = None             # None 이면 약속 파일의 중앙 기능 모두
+    default_token = "tok-1"
 
     def __init__(self, target, token="", timeout=30.0):
         super().__init__(target, token, timeout)
+        self.host_tokens = {}
         self.offers = []
         self.approved = None
         self.reachable = True
@@ -98,13 +123,17 @@ class FakeCentral(CentralClient):
         if not self.reachable:
             raise OSError("unreachable")
         if path.startswith("/central/info"):
-            raise http_error(404, "Not Found")   # 연결 키 · 서명을 모르는 옛 중앙 — 연결 번호로 붙는다
+            return self._info(path)
         if path.startswith("/agents/pair/status?"):
             if self.approved and f"code={self.approved}" in path:
                 self.approved = None
+                host = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query)).get("host", "")
+                self.host_tokens[host] = "tok-1"
                 return {"paired": True, "token": "tok-1"}
             return {"paired": False}
         self._auth()
+        if path == "/session":
+            return {"version": "2.2.5", "caps": list(CENTRAL_CAPS if self.caps is None else self.caps)}
         if path.endswith("/poll"):
             if self.commands:
                 return self.commands.pop(0)
@@ -113,6 +142,21 @@ class FakeCentral(CentralClient):
         if path.startswith("/jobs/"):
             return {"print_no": 7, "status": "completed", "print_job": "gdi -> P", "fields": {"artwork": "card_0007.png"}}
         raise AssertionError(path)
+
+    def _addr(self):
+        parts = urllib.parse.urlsplit(self.target)
+        return parts.hostname + (f":{parts.port}" if parts.port else "")
+
+    def _info(self, path):
+        """중앙의 /central/info — 그 이름의 PC 토큰으로 서명 (붙지 않은 이름에는 아무도 맞힐 수 없는 값)."""
+        info = {"id": self.central_id, "name": "CENTRAL", "version": "2.2.5", "addr": self._addr()}
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
+        host = query.get("host", "")
+        if query.get("nonce") and host:
+            token = self.host_tokens.get(host, self.default_token)
+            secret = hashlib.sha256((token if token in self.valid_tokens else f"unpaired|{host}").encode()).hexdigest()
+            info["token_proof"] = central.central_proof(secret, query["nonce"], f"{host}|{info['addr']}")
+        return info
 
     def download(self, path, timeout=None):
         self._auth()
@@ -167,7 +211,8 @@ class PureLogicTest(unittest.TestCase):
         self.assertEqual(central_job_status("queued"), "queued")
 
     def test_multipart_body_carries_fields_and_file(self):
-        header, body = encode_multipart({"kind": "포토카드", "name": "", "ref": "db-1"}, "file", "a.png", b"PNGDATA")
+        header, parts, _ = multipart_parts({"kind": "포토카드", "name": "", "ref": "db-1"}, "file", "a.png", b"PNGDATA")
+        body = b"".join(parts)
         self.assertTrue(header.startswith("multipart/form-data; boundary="))
         self.assertIn(b'name="kind"\r\n\r\n\xed\x8f\xac', body)   # 포토카드 (UTF-8)
         self.assertNotIn(b'name="name"', body)                     # 빈 값은 보내지 않는다
@@ -176,8 +221,6 @@ class PureLogicTest(unittest.TestCase):
     def test_the_multipart_goes_in_pieces_without_copying_the_picture(self):
         """그림은 받은 그대로 한 조각 — 길이를 주어 chunked 가 아니고, 받는 쪽에는 이어 붙인 본문과 같다 (중앙 개편 D1-9)."""
         import http.server
-
-        from app.central import multipart_parts
 
         got = {}
 
@@ -271,7 +314,7 @@ class CentralLinkTest(unittest.TestCase):
 
         self.fake.approved = code          # 운영자가 대시보드에서 번호를 쳤다
         self.assertTrue(wait_until(lambda: link.state == "connected"))
-        self.assertEqual(cfg.get(KEY_TOKEN), "tok-1")
+        self.assertEqual(token_of(cfg), "tok-1")
         self.assertEqual(link.code, "")
         self.assertTrue(self.fake.heartbeats and self.fake.heartbeats[0]["printers"][0]["name"] == "가짜-1")
         link.stop()
@@ -279,14 +322,14 @@ class CentralLinkTest(unittest.TestCase):
 
     def test_a_central_that_says_it_cannot_withdraw_is_not_asked(self):
         """판 · 기능 목록 — 중앙이 /session 의 caps 로 '빼기' 를 안 한다고 알렸으면 부르지 않는다 (부르면 404 를 받아야 알던 것)."""
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.client = self.factory("http://127.0.0.1:8000")
         link.central_caps = {"by-key"}
         link.journal.note_withdraw("k-1")
         link._send_withdrawals()                      # FakeCentral 은 모르는 길이면 AssertionError — 부르면 줄에 남는다
         self.assertEqual(list(link.withdraw), [])
         self.assertTrue(link.central_has("by-key") and not link.central_has("withdraw"))
-        link.central_caps = None                      # 옛 중앙 (caps 를 모름) — 예전처럼 불러 본다
+        link.central_caps = None                      # 아직 못 물었다 — 불러 보고 답으로 가린다
         self.assertTrue(link.central_has("withdraw"))
 
     def test_a_korean_pc_name_still_gets_commands(self):
@@ -308,14 +351,14 @@ class CentralLinkTest(unittest.TestCase):
             return fake
 
         self.factory = factory
-        cfg, link = self.make(central_token="tok-1", central_host="키오스크1")
+        cfg, link = self.make(**paired(), central_host="키오스크1")
         link.start()
         self.assertTrue(wait_until(lambda: any(p.endswith("/poll") for p in paths)))
         link.stop()
         self.assertIn("/agents/%ED%82%A4%EC%98%A4%EC%8A%A4%ED%81%AC1/poll", paths)
 
     def test_saved_token_skips_pairing_and_stop_says_bye(self):
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         self.assertEqual(self.fake.offers, [])
@@ -324,14 +367,15 @@ class CentralLinkTest(unittest.TestCase):
         self.assertEqual(link.state, "off")
 
     def test_revoked_token_falls_back_to_pairing(self):
-        cfg, link = self.make(central_token="tok-old")
+        """중앙이 그 토큰으로 서명하지 못한다(연결 해제됨) — 토큰을 보내지 않고 연결 번호로."""
+        cfg, link = self.make(**paired("tok-old"))
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "pairing" and link.code, timeout=5))
-        self.assertEqual(cfg.get(KEY_TOKEN), "")
+        self.assertEqual(self.fake.heartbeats, [])
         link.stop()
 
     def test_forget_token_restarts_pairing(self):
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         link.forget_token()
@@ -339,7 +383,7 @@ class CentralLinkTest(unittest.TestCase):
         link.stop()
 
     def test_print_command_downloads_and_prints_then_reports(self):
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         self.fake.commands.append({"id": "abcdefgh", "type": "print", "print_no": 7, "printer": "가짜-1",
@@ -353,7 +397,7 @@ class CentralLinkTest(unittest.TestCase):
         link.stop()
 
     def test_test_print_and_unknown_command(self):
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         self.fake.commands.append({"id": "11111111", "type": "test-print", "printer": "가짜-1", "alias": "왼쪽"})
@@ -367,7 +411,7 @@ class CentralLinkTest(unittest.TestCase):
         link.stop()
 
     def test_unreachable_central_keeps_trying_quietly(self):
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: self.fake is not None))
         self.fake.reachable = False
@@ -377,7 +421,7 @@ class CentralLinkTest(unittest.TestCase):
         link.stop()
 
     def test_forward_print_only_when_connected(self):
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         with self.assertRaises(CentralUnavailable):
             link.forward_print(b"png", "a.png")
         link.start()
@@ -396,7 +440,7 @@ class CentralLinkTest(unittest.TestCase):
         link.stop()
 
     def test_job_status_maps_central_shape(self):
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         status = link.job_status(7)
@@ -407,7 +451,7 @@ class CentralLinkTest(unittest.TestCase):
     # ---- 2026-10-16 점검 --------------------------------------------------
     def test_turning_it_off_and_on_quickly_works(self):
         """끄고 바로 켜면 옛 스레드가 살아 있어 start() 가 조용히 돌아가고 영영 안 켜졌다."""
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         link.stop(timeout=0.01)          # 옛 스레드가 아직 끝나지 않은 채로
@@ -418,7 +462,7 @@ class CentralLinkTest(unittest.TestCase):
 
     def test_heartbeat_carries_finished_commands_before_the_report(self):
         """중앙은 '이 보고를 만들기 전에 끝낸 명령'이 실린 보고만 믿고 '나왔다'를 판단한다."""
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         self.fake.commands.append({"id": "abcdefgh", "type": "print", "print_no": 7, "printer": "가짜-1",
@@ -429,7 +473,7 @@ class CentralLinkTest(unittest.TestCase):
 
     def test_long_fields_are_trimmed_and_422_falls_back(self):
         """중앙은 source/name/ref 를 64자로 받는다 — 넘으면 422 로 카드가 통째로 거절됐다."""
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "connected"))
         link.forward_print(b"png", "a.png", source="EPSON L8050 Series (복사 1)-" + "X" * 60, name="가" * 80)
@@ -443,7 +487,7 @@ class CentralLinkTest(unittest.TestCase):
 
     def test_a_token_from_another_pc_triggers_pairing(self):
         """다른 PC 의 config.json 을 복사해 오면 토큰의 PC 이름이 달라 403 — 다시 번호를 낸다."""
-        cfg, link = self.make(central_token="tok-1")
+        cfg, link = self.make(**paired())
         self.forbidden = True
         link.start()
         self.assertTrue(wait_until(lambda: link.state == "pairing" and link.code, timeout=5))
@@ -501,7 +545,7 @@ class LocalQueueTest(unittest.TestCase):
         link._report("c1", True, str(out["r"]), "", "", out["r"].win_job)
         self.assertEqual(sent[0]["job_id"], 4242)
         link._report("c2", True, "ok", "", "", None)
-        self.assertNotIn("job_id", sent[1])   # 모르면 싣지 않는다 (옛 중앙도 그대로)
+        self.assertNotIn("job_id", sent[1])   # 모르면 싣지 않는다
 
 
 if __name__ == "__main__":

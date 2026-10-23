@@ -105,7 +105,6 @@ STATUS_TEXT = {
 # config.json 키
 KEY_ENABLED = "central_enabled"
 KEY_URL = "central_url"
-KEY_TOKEN = "central_token"
 KEY_HOST = "central_host"
 KEY_ROLE = "central_role"
 KEY_JOIN = "central_join_key"      # 중앙 PC 화면의 연결 키 (숫자 4자리, 예: 4821) — 넣으면 번호 없이 붙는다
@@ -127,7 +126,7 @@ JOIN_WRONG_WAIT = 30.0      # 키가 틀렸을 때 다시 묻기까지
 
 # 프린터가 어디에 있나 — 중앙제어 탭에서 고른다
 ROLE_AGENT = "agent"        # 이 PC 에: 이 PC 의 프린터를 중앙이 쓴다 (신호에 프린터를 싣고, 지시를 받아 인쇄)
-ROLE_FORWARD = "forward"    # 중앙 PC 에: 사이트의 인쇄를 중앙으로 넘기기만 한다 (예전 중계기 자리)
+ROLE_FORWARD = "forward"    # 중앙 PC 에: 사이트의 인쇄를 중앙으로 넘기기만 한다
 ROLE_TEXT = {ROLE_AGENT: "프린터가 이 PC 에", ROLE_FORWARD: "프린터가 중앙 PC 에"}
 SESSION_CHECK_SECONDS = 60.0   # 중앙의 구성(프린터가 어디 있나)을 이만큼마다 다시 묻는다
 
@@ -295,12 +294,15 @@ def parse_beacon(data, sender_ip):
 
 
 def parse_beacon_info(data, sender_ip):
-    """중앙의 방송이면 {url, id, name}, 아니면 None. id 는 연결 키의 앞 4자리 (옛 중앙은 없다)."""
+    """중앙의 방송이면 {url, id, name}, 아니면 None. 중앙은 늘 ID 를 싣는다 — ID 가 없는 방송은 중앙이 아니다."""
     url = parse_beacon(data, sender_ip)
     if not url:
         return None
     info = json.loads(data.decode("utf-8"))
-    return {"url": url, "id": str(info.get("id") or ""), "name": str(info.get("name") or "")}
+    central_id = str(info.get("id") or "")
+    if not central_id:
+        return None
+    return {"url": url, "id": central_id, "name": str(info.get("name") or "")}
 
 
 def normalize_join_key(text):
@@ -324,12 +326,12 @@ def pick_central(found, remembered=(), try_any=False):
     if len(urls) == 1:
         return found[0]
     if try_any and found:
-        return min(found, key=lambda f: (not f.get("id"), f["url"]))   # ID 있는(새 판) 중앙 먼저, 늘 같은 차례로
+        return min(found, key=lambda f: f["url"])   # 늘 같은 차례로
     return None
 
 
-def find_centrals(timeout, stop=None, port=None, want_id="", settle=2.5):
-    """timeout 초 동안 중앙의 방송을 모은다 → [{url, id, name}]. 찾는 ID 가 들리면 바로, 아니면 첫 방송 뒤 settle 초 더 듣는다
+def find_centrals(timeout, stop=None, port=None, settle=2.5):
+    """timeout 초 동안 중앙의 방송을 모은다 → [{url, id, name}]. 첫 방송 뒤 settle 초 더 듣는다
     (여럿이 들리는 행사장에서 연결 키로 차례로 해 보려면 다 들어야 한다)."""
     port = DISCOVERY_PORT if port is None else port   # 기본값을 정의할 때 굳히지 않는다 — 포트를 바꾸면 따라가게
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -355,9 +357,7 @@ def find_centrals(timeout, stop=None, port=None, want_id="", settle=2.5):
             if not info:
                 continue
             found.setdefault(info["url"], info)
-            if want_id and info["id"] == want_id:
-                break
-            if not want_id and len(found) == 1:
+            if len(found) == 1:
                 deadline = min(deadline, time.monotonic() + settle)
         return list(found.values())
     finally:
@@ -449,41 +449,6 @@ def multipart_parts(fields, file_field, filename, data, content_type="image/png"
     head = out.getvalue()
     tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
     return f"multipart/form-data; boundary={boundary}", [head, data, tail], len(head) + len(data) + len(tail)
-
-
-def encode_multipart(fields, file_field, filename, data, content_type="image/png"):
-    """multipart/form-data 본문 (stdlib 만으로). (content_type 헤더 값, 본문 bytes) 반환."""
-    header, parts, _ = multipart_parts(fields, file_field, filename, data, content_type)
-    return header, b"".join(parts)
-
-
-def listen_for_central(timeout, stop=None, port=None):
-    """timeout 초 동안 중앙의 UDP 방송을 기다려 주소를 돌려준다. 못 들으면 None."""
-    port = DISCOVERY_PORT if port is None else port
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind(("", port))
-    except OSError as e:
-        logger.warning("[중앙제어] 중앙 찾기 포트 %d 를 열 수 없습니다 (%s)", port, e)
-        sock.close()
-        return None
-    sock.settimeout(0.5)
-    deadline = time.monotonic() + timeout
-    try:
-        while time.monotonic() < deadline and not (stop and stop.is_set()):
-            try:
-                data, (ip, _port) = sock.recvfrom(512)
-            except socket.timeout:
-                continue
-            except OSError:
-                return None
-            found = parse_beacon(data, ip)
-            if found:
-                return found
-        return None
-    finally:
-        sock.close()
 
 
 # ── 중앙과 이야기하기 ─────────────────────────
@@ -899,14 +864,13 @@ class CentralLink:
         # 끝낸 · 실패한 · 넘기는 중인 지시와 '직접 뽑았으니 빼 달라' 를 디스크에 — 다시 켜져도 남는다
         path = getattr(config, "path", None)
         path = path if isinstance(path, str) and path else None   # 시험의 가짜 설정 — 디스크에 쓰지 않는다
-        # 일지는 보낼 줄과 같은 폴더의 commands.json (app/ledger.py — 옛 설정 옆 central_journal.json 은 처음 한 번 옮긴다)
+        # 일지는 보낼 줄과 같은 폴더의 commands.json (app/ledger.py)
         from . import ledger
 
         self.journal = Journal(ledger.journal_path(path) if path else None, keep=FINISHED_KEEP)
         self.finished = self.journal.finished
         self.failed = self.journal.failed   # finished 가운데 실패한 것 — 같은 신호에 싣는다
         self.boot = uuid.uuid4().hex[:12]   # 켤 때마다 — 중앙이 '다시 켜졌다' 를 안다
-        self.handled = 0           # 처리한 명령 수 (화면·시험용)
         # 프린터마다 지시를 처리하는 줄 — 한 프린터의 큰 그림 받기 · 인쇄가 다른 프린터의 지시를 막지 않게.
         # 예전엔 지시를 하나씩 처리해서, 스티커 그림(20MB)을 받는 동안 같은 PC 의 포토카드 지시를 30초 안에 못 가져가
         # 중앙이 거둬 갔다 (다른 포토카드 프린터가 없으면 '실패')
@@ -918,8 +882,7 @@ class CentralLink:
         self._watch_lock = threading.Lock()
         # 중앙에 보냈다가 답을 못 받고 이 PC 에서 직접 뽑은 장의 열쇠 — 다시 붙으면 중앙에서 빼게 한다
         self.withdraw = self.journal.withdraw
-        self.central_print_via = ""     # 중앙이 알려 온 구성 — agents(프린터가 키오스크 PC 에) · local(중앙 PC 에)
-        self.central_caps = None        # 중앙이 알려 온 기능 (/session 의 caps) — 옛 중앙은 None
+        self.central_caps = None        # 중앙이 알려 온 기능 (/session 의 caps) — 아직 못 물었으면 None
         self.images = ImageCache()      # 중앙에 넘긴 장의 그림 — 그 장의 지시가 오면 내려받지 않고 뽑는다 (D1-8)
         self._papers_sent = {}          # 프린터 이름 → (실어 보낸 용지 목록, 때) — 지금 중앙에 (D1-9)
         self._devmodes_sent = {}        # 프린터 이름 → (실어 보낸 줄의 드라이버 설정 지문, 때) — 비상용 줄 사본 (16-12)
@@ -938,7 +901,7 @@ class CentralLink:
         self.local = None
         self._local_key = ("", -LOCAL_KEY_SECONDS)
         self.device_id = self._ensure_device_id()
-        self.central_id = ""            # 지금 붙은 중앙의 ID (연결 키의 앞 4자리, 옛 중앙은 빈칸)
+        self.central_id = ""            # 지금 붙은 중앙의 ID (방송 · /central/info)
         self._rediscover = False        # 저장된 주소 대신 한 번 방송으로 찾기
         self._last_ok = 0.0
         self._unreachable_since = 0.0   # 중앙 주소에 처음 닿지 않은 때 (붙기 전)
@@ -992,11 +955,7 @@ class CentralLink:
             self._say("다른 PC(또는 이름을 바꾸기 전)의 설정입니다 — 기기 ID · 중앙 토큰을 새로 합니다. 연결 키가 있으면 저절로, "
                       "없으면 연결 번호로 다시 붙습니다", logging.WARNING)
             device = ""
-            self.config.set(KEY_TOKEN, "")
             self.config.set(KEY_CENTRALS, {})
-            if self.config.get(KEY_HOST, ""):
-                self.config.set(KEY_HOST, "")
-                self.base_host = self.host = default_host()
         if len(device) < 8:
             device = uuid.uuid4().hex[:16]
             self.config.set(KEY_DEVICE, device)
@@ -1010,18 +969,12 @@ class CentralLink:
         return dict(value) if isinstance(value, dict) else {}
 
     def _token_for(self, central_id):
-        """이 중앙에 붙었던 토큰. ID 없는 옛 중앙이면 마지막 토큰. **모르는 중앙에는 빈칸** — 예전엔 마지막 토큰(다른 중앙의
-        것)을 보냈다. 그 중앙이 가짜면 그 토큰으로 진짜 중앙에 이 PC 인 척 붙을 수 있었다 (B6)."""
+        """이 중앙에 붙었던 토큰. **모르는 중앙에는 빈칸** — 예전엔 마지막 토큰(다른 중앙의 것)을 보냈다. 그 중앙이 가짜면 그
+        토큰으로 진짜 중앙에 이 PC 인 척 붙을 수 있었다 (B6)."""
         if not central_id:
-            # ID 없는 중앙(2.2.4 전) — 그런 중앙에만 붙어 본 PC 의 전역 토큰. 서명을 확인한 중앙을 아는 PC 는 보내지 않는다
-            # (다시 점검: ID 없이 404 로 답하는 가짜가 신호마다 진짜 중앙의 토큰을 받았다)
-            return "" if self._pinned_any() else (self.config.get(KEY_TOKEN, "") or "")
+            return ""
         known = self._centrals().get(central_id)
         return known["token"] if isinstance(known, dict) and known.get("token") else ""
-
-    def _pinned_any(self):
-        """서명을 확인한 중앙을 하나라도 아나 — 그러면 서명 없는 · ID 없는 중앙은 그 중앙의 흉내일 수 있다."""
-        return any(isinstance(v, dict) and v.get("proof") for v in self._centrals().values())
 
     def _host_for(self, central_id):
         """그 중앙에서 쓰는 이 PC 의 이름 — 그 중앙이 '-2' 를 붙여 줬으면 그것, 아니면 이 PC 의 이름."""
@@ -1030,7 +983,6 @@ class CentralLink:
         return host or self.base_host
 
     def _remember(self, token, host=None):
-        self.config.set(KEY_TOKEN, token)
         if self.central_id:
             centrals = self._centrals()
             before = centrals.get(self.central_id) if isinstance(centrals.get(self.central_id), dict) else {}
@@ -1047,7 +999,6 @@ class CentralLink:
             self.config.set(KEY_CENTRALS, centrals)
 
     def _drop_token(self):
-        self.config.set(KEY_TOKEN, "")
         if self.central_id:
             centrals = self._centrals()
             if centrals.pop(self.central_id, None) is not None:
@@ -1163,12 +1114,15 @@ class CentralLink:
                         self._adopt_central(client, central_id)
                     else:
                         self._keep_central_while_down(client, url)
-                if verdict in ("fake", "elsewhere"):
-                    # 서명하던 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 — 토큰을 보내지 않고 다른 곳을 찾는다
+                if verdict in ("fake", "elsewhere", "not-central"):
+                    # 서명하던 ID 의 중앙이라면서 서명하지 못한다 / 다른 주소에서 받은 서명을 내민다 / 중앙이 아니다(ID · 닿은 주소의
+                    # 서명이 없음 — 중앙은 늘 싣는다) — 키도 토큰도 연결 번호도 보내지 않고 다른 곳을 찾는다
                     self._set_state("fake")
                     self._warn_once(f"fake-{url}", {
                         "fake": f"{url} 의 중앙이 이 PC 의 토큰으로 서명하지 못했습니다 — 가짜 중앙일 수 있어 토큰을 보내지 않고 "
                                 "같은 네트워크에서 다시 찾습니다",
+                        "not-central": f"{url} 는 중앙이 아닙니다 (중앙 ID · 서명이 없음) — 아무것도 보내지 않고 같은 네트워크에서 "
+                                       "다시 찾습니다. 주소가 맞는지 보세요",
                         "elsewhere": f"{url} 에서 받은 서명이 다른 주소({self._signed_at}) 의 것입니다 — 진짜 중앙의 서명을 옮겨 주는 기기"
                                      "(또는 공유기의 포트 넘기기)라 토큰을 보내지 않고 같은 네트워크에서 다시 찾습니다",
                     }[verdict])
@@ -1193,24 +1147,11 @@ class CentralLink:
                     continue
                 self._unreachable_since = 0.0
                 self._warned.discard("unreachable")
-                if not self.central_id and (key or self._pinned_any()):
-                    # ID 없는 중앙(아주 옛 판, 또는 그런 척하는 기기) — 연결 키가 있거나 서명을 확인한 중앙을 아는 PC 에게는 그 중앙이
-                    # 아니다. 예전엔 연결 번호로 붙거나(번호는 신청에 실려 가 가짜가 스스로 승인하면 손님 카드가 그쪽으로) 전역 토큰을
-                    # 보냈다 (다시 점검의 보안 리뷰)
-                    self._set_state("fake")
-                    self._warn_once(f"keyless-{url}", f"{url} 의 중앙은 ID 가 없습니다(아주 옛 판이거나 다른 기기) — "
-                                    + ("키의 중앙을 다시 찾습니다. 그 중앙에 붙으려면 연결 키를 지우고 연결 번호로 붙으세요" if key else
-                                       "이 PC 가 아는 중앙이 아니라 토큰을 보내지 않고 다시 찾습니다. 그 중앙에 붙으려면 [연결 해제] 뒤 "
-                                       "연결 번호로 붙으세요"))
-                    self._bad_urls.add(url)
-                    self._rediscover = True
-                    self._stop.wait(RETRY_SECONDS)
-                    continue
                 self.client.token = self._token_for(self.central_id) if verdict != "token-unproven" else ""
                 if self._rejoin and key and self.local is None:
                     self.client.token = ""   # 화면에서 키를 새로 넣었다 — 그 키로 붙어 본다 (맞으면 새 토큰, 다른 중앙이면 옮긴다)
                 if not self.client.token:
-                    ok = self._join(gen) if key and self.central_id else self._pair(gen)
+                    ok = self._join(gen) if key else self._pair(gen)
                     if not ok:
                         continue
                 self._serve(gen)
@@ -1223,7 +1164,8 @@ class CentralLink:
     def _probe_central(self, client):
         """(그 주소의 중앙 ID, 닿았는지, 판정) — 토큰을 보내기 전에 그 중앙이 진짜인지 본다 (B6, 중앙 /central/info 의 토큰 서명).
 
-        판정 — ok: 서명 확인(또는 보낼 토큰이 없음) / old: 서명을 모르는 옛 중앙(처음 보는 ID) /
+        판정 — ok: 서명 확인(또는 보낼 토큰이 없음) / down: 닿지 않음 · 중앙 쪽 오류 /
+        not-central: ID 나 닿은 주소의 서명이 없다 — 중앙은 늘 싣는다 (다른 프로그램 · 그런 척하는 기기) /
         fake: 확인했던 ID 가 서명 없이 답함 — 가짜가 확실하다 / elsewhere: 다른 주소에서 받은 서명 /
         token-unproven: 토큰 서명이 맞지 않음 (해제됐거나 다른 기기) — 토큰을 보내지 않고 키로, 없으면 연결 번호로 붙는다.
         연결 키는 여기서 보지 않는다 — 숫자 4자리라 키로 만든 서명은 맞혀진다. 키로 붙을 때 짝 맞추기가 확인한다 (_join)."""
@@ -1231,11 +1173,12 @@ class CentralLink:
         try:
             info = client.get_json(f"/central/info?nonce={nonce}&host={self._host_q}", timeout=5) or {}
         except urllib.error.HTTPError as e:
-            return "", e.code == 404, "old"   # 404 = 옛 판 중앙 (ID 없음)
+            # 404 = 그 주소의 프로그램은 /central/info 를 모른다 — 중앙이 아니다. 그 밖(5xx …)은 중앙 쪽 사정 — 닿지 않은 것으로
+            return ("", True, "not-central") if e.code == 404 else ("", False, "down")
         except Exception:
-            return "", False, "old"
-        if not isinstance(info, dict):
-            return "", True, "old"
+            return "", False, "down"
+        if not isinstance(info, dict) or not str(info.get("id") or ""):
+            return "", True, "not-central"
         central_id = str(info.get("id") or "")
         if central_id and self._host_for(central_id) != self.host and self._token_for(central_id):
             # 그 중앙에서는 다른 이름('-2')으로 붙어 있다 — 그 이름으로 다시 묻는다
@@ -1249,7 +1192,7 @@ class CentralLink:
         known = self._centrals().get(central_id) if central_id else None
         pinned = isinstance(known, dict) and bool(known.get("proof"))
         if "addr" not in info:
-            return central_id, True, ("fake" if pinned else "old")
+            return central_id, True, ("fake" if pinned else "not-central")
         addr = str(info.get("addr") or "")
         self._signed_at = addr
         if not addr_matches(client.target, addr):
@@ -1306,8 +1249,7 @@ class CentralLink:
         elif saved and not (key and saved in self._pin_wrong):
             found = saved   # 방송으로 못 찾았다 — 저장된 주소로 다시 해 본다
         elif self._current(gen):
-            self._warn_once("no-beacon", "중앙의 방송이 들리지 않습니다 — 중앙이 켜져 있는지 보거나 주소를 직접 적어 주세요 "
-                                         "(같은 PC 에 다른 인쇄 대행(kiosk.exe)이 돌고 있지 않은지도)")
+            self._warn_once("no-beacon", "중앙의 방송이 들리지 않습니다 — 중앙이 켜져 있는지 보거나 주소를 직접 적어 주세요")
             # 포트를 못 열어 바로 돌아왔으면 오래 쉰다 — 3초마다 같은 실패를 되풀이하지 않게
             quick = time.monotonic() - started < 1.0
             self._stop.wait(DISCOVERY_WAIT_SECONDS if quick else RETRY_SECONDS)
@@ -1403,15 +1345,6 @@ class CentralLink:
         """짝 맞추기 중 중앙이 거절했다 — 다시 해 볼 것이면 True (기다린 뒤), 그만둘 것이면 False."""
         detail = _http_detail(e)
         reason = (e.headers.get("X-Central-Reason") if e.headers else "") or ""
-        if first and e.code in (404, 405):
-            # 숫자 4자리 키를 모르는 옛 판 중앙 (2.2.5 이하) — 키로는 붙을 수 없다. 연결 번호로 붙으려면 키를 지운다
-            # (키를 넣은 PC 는 저절로 번호로 빠지지 않는다 — 번호는 신청에 실려 가 가짜가 스스로 승인할 수 있다)
-            self._set_state("key")
-            self._say(f"{self.client.target} 의 중앙은 숫자 4자리 연결 키를 모르는 옛 판입니다 — 연결 키를 지우고 [저장] 하면 "
-                      "연결 번호로 붙습니다 (또는 중앙을 새 판으로)", logging.WARNING)
-            while self._current(gen):
-                self._stop.wait(1.0)
-            return False
         if e.code == 410 and not first:
             return True   # 절차가 오래됐다 — 처음부터
         if e.code == 403 and reason == "blocked":
@@ -1498,7 +1431,7 @@ class CentralLink:
             commands = threading.Thread(target=self._command_loop, args=(gen, session), daemon=True,
                                         name="central-commands")
             commands.start()
-        self.central_print_via, self._session_at = "", 0.0
+        self._session_at = 0.0
         self._last_ok = time.monotonic()
         while self._current(gen) and not self._unauthorized.is_set():
             time.sleep(0.2)
@@ -1591,7 +1524,7 @@ class CentralLink:
         printers, devmodes = self._attach_devmodes(printers)
         logs = OUTBOX.take(LOG_PER_BEAT)
         payload = {"host": self.host, "ip": self._local_ip(), "version": AGENT_VERSION, "printers": printers,
-                   "after": after, "failed": failed, "failed_stage": failed_stage, "spooling": spooling, "acks": True,
+                   "after": after, "failed": failed, "failed_stage": failed_stage, "spooling": spooling,
                    "boot": self.boot,
                    "journal_lost": bool(getattr(self.journal, "lost", False)),
                    "outbox": _outbox_stats(),
@@ -1629,7 +1562,7 @@ class CentralLink:
             except Exception:   # 줄 적기가 틀어져도 신호 · 인쇄는 계속
                 logger.exception("[중앙제어] 중앙이 보낸 프린터 줄 설정을 적지 못했습니다")
             self._send_withdrawals()
-            self._check_central_mode()
+            self._check_session()
             return True
         except urllib.error.HTTPError as e:
             OUTBOX.put_back(logs)
@@ -1646,7 +1579,7 @@ class CentralLink:
     def _trim_papers(self, printers):
         """바뀌지 않은 용지 목록은 빼고 보낸다 (드라이버마다 수십 개, 신호는 0.5초마다도 간다). (보낼 목록, 실은 것) 을 돌려준다.
 
-        지난 목록을 이어 쓰는 중앙(papers-kept)에만 — 옛 중앙은 빠진 목록을 '용지 없음' 으로 읽는다.
+        지난 목록을 이어 쓰는 중앙(papers-kept)에만 — 그 기능을 모르는 중앙은 빠진 목록을 '용지 없음' 으로 읽는다.
         중앙이 바뀌면 처음부터, 같아도 PAPERS_EVERY 마다 한 번은 싣는다."""
         if not printers or not self.central_caps or "papers-kept" not in self.central_caps:
             return printers, {}
@@ -1703,7 +1636,7 @@ class CentralLink:
     def apply_central_rows(self, reply):
         """신호의 답 — 중앙이 프린터 줄마다 적어 준 설정(rows)을 저장하고, [줄로 만들기](make_rows) 를 한다 (B4).
 
-        옛 중앙은 답에 본문이 없다 — 아무것도 안 한다. 이 PC 가 혼자 뽑는 방식은 바뀌지 않는다 (줄 고르기는 별칭 · 속성 그대로).
+        답에 줄 설정이 없으면 아무것도 안 한다. 이 PC 가 혼자 뽑는 방식은 바뀌지 않는다 (줄 고르기는 별칭 · 속성 그대로).
         """
         if not isinstance(reply, dict):
             return
@@ -1742,13 +1675,12 @@ class CentralLink:
         self._say(f"중앙의 요청으로 프린터 줄을 만들었습니다 — {rows[-1]['alias'] or printer} → {printer}")
 
     def _adopt_central(self, client, central_id):
-        """찾은 중앙을 쓴다. 다른 중앙(주소나 ID 가 다름)이면 앞 중앙에서 들은 것(기능 목록 · 구성 · 실어 보낸 용지 목록)을 잊는다 —
-        들고 가면 옛 중앙(2.2.5)에도 용지 목록을 빼고 보냈다 (D1 끝 검토). 같은 중앙에 다시 붙은 것이면 그대로 둔다."""
+        """찾은 중앙을 쓴다. 다른 중앙(주소나 ID 가 다름)이면 앞 중앙에서 들은 것(기능 목록 · 실어 보낸 용지 목록)을 잊는다 —
+        들고 가면 그 기능을 모르는 중앙에도 용지 목록을 빼고 보냈다 (D1 끝 검토). 같은 중앙에 다시 붙은 것이면 그대로 둔다."""
         before = (getattr(self.client, "target", None), self.central_id)
         self.client, self.central_id = client, central_id
         if before != (client.target, central_id):
             self.central_caps = None
-            self.central_print_via = ""
             self._session_at = 0.0
             self._papers_sent, self._papers_for = {}, None
             self._devmodes_sent = {}
@@ -1769,29 +1701,17 @@ class CentralLink:
         if self.client is None:
             self.client = client
 
-    def _check_central_mode(self):
-        """중앙의 구성(프린터가 어디 있나)을 가끔 묻고, 이 PC 의 선택과 안 맞으면 알린다. 옛 중앙은 답하지 않는다."""
-        if time.monotonic() - self._session_at < SESSION_CHECK_SECONDS and self.central_print_via:
+    def _check_session(self):
+        """중앙의 기능 목록(/session 의 caps)을 가끔 묻는다 — 이 PC 가 보낼 것 · 부를 것을 가린다 (판이 섞여도)."""
+        if time.monotonic() - self._session_at < SESSION_CHECK_SECONDS and self.central_caps is not None:
             return
         self._session_at = time.monotonic()
         try:
             info = self.client.get_json("/session", timeout=5) or {}
         except Exception:
             return
-        # 기능 목록이 없는 답 = 옛 중앙 — None 으로 (앞 중앙의 목록을 남기지 않는다)
-        self.central_caps = {str(c) for c in info["caps"]} if isinstance(info.get("caps"), list) else None
-        via = str(info.get("print_via") or "")
-        if not via or via == self.central_print_via:
-            return
-        self.central_print_via = via
-        if via == "local" and not self.forward_only:
-            self._say("중앙이 '프린터가 중앙 PC 에' 구성입니다 — 이 PC 의 프린터는 쓰이지 않고, 인쇄는 중앙 PC 에서 나옵니다. "
-                      "중앙제어 탭에서 '프린터가 중앙 PC 에' 를 고르세요", logging.WARNING)
-        elif self.forward_only:
-            where = "중앙 PC 의 프린터" if via == "local" else "중앙이 고른 키오스크 PC 의 프린터"
-            self._say(f"이 PC 는 인쇄를 중앙으로 넘기기만 합니다 — {where}로 나옵니다")
-        else:
-            self._say("이 PC 의 프린터를 중앙이 씁니다 (중앙의 지시로 인쇄)")
+        caps = info.get("caps") if isinstance(info, dict) else None
+        self.central_caps = {str(c) for c in caps} if isinstance(caps, list) else set()
 
     def note_direct_print(self, job_key):
         """중앙에 보냈다가 답을 못 받아 이 PC 에서 직접 뽑았다 — 다시 붙으면 중앙에 알려 그 장을 빼게 한다."""
@@ -1818,7 +1738,7 @@ class CentralLink:
 
     def can_leave(self):
         """정리하고 끄기를 할 수 있나 (개편 C-5) — 붙어 있고, 프린터가 이 PC 에 있고, 중앙이 그 기능을 안다고 **알려 왔다**
-        (모르는 중앙 · 옛 중앙은 예전처럼 바로 끊는다)."""
+        (아직 못 물었거나 그 기능이 없는 중앙이면 바로 끊는다)."""
         return bool(self.client and self.connected and not self.forward_only and self.central_caps is not None
                     and "leave" in self.central_caps)
 
@@ -1833,13 +1753,13 @@ class CentralLink:
         return queued + watched + handling + len(self.journal.spooling)
 
     def central_has(self, cap):
-        """중앙이 그 기능을 하는지 — 모르면(옛 중앙 · 아직 못 물음) True: 예전처럼 불러 보고 404 로 가린다."""
+        """중앙이 그 기능을 하는지 — 아직 못 물었으면 True: 불러 보고 답으로 가린다."""
         return self.central_caps is None or cap in self.central_caps
 
     def _send_withdrawals(self):
         if self.withdraw and not self.central_has("withdraw"):
-            # 판 · 기능 목록으로 이미 안다 — 부르지 않고 옛 중앙과 같은 길로
-            self._warn_once("withdraw", "중앙이 옛 판이라 직접 뽑은 장을 중앙에서 빼지 못합니다 — 두 장 나갔는지 확인하세요")
+            # 기능 목록으로 이미 안다 — 부르지 않는다
+            self._warn_once("withdraw", "중앙이 직접 뽑은 장을 빼는 기능을 모릅니다 — 두 장 나갔는지 확인하세요")
             for k in list(self.withdraw):
                 self.journal.drop_withdraw(k)
             return
@@ -1848,11 +1768,7 @@ class CentralLink:
             try:
                 result = self.client.post_json("/print-image/withdraw", {"job_key": key, "host": self.host}, timeout=5)
             except urllib.error.HTTPError as e:
-                if e.code in (404, 405):   # 2.2.4 보다 옛 중앙 — 뺄 길이 없다
-                    self._warn_once("withdraw", "중앙이 옛 판이라 직접 뽑은 장을 중앙에서 빼지 못합니다 — 두 장 나갔는지 확인하세요")
-                    for k in list(self.withdraw):
-                        self.journal.drop_withdraw(k)
-                elif 400 <= e.code < 500 and e.code not in (401, 403, 408, 429):
+                if 400 <= e.code < 500 and e.code not in (401, 403, 408, 429):
                     self.journal.drop_withdraw(key)   # 다시 보내도 같은 답 — 버리고 다음 열쇠로
                     continue
                 return
@@ -2026,7 +1942,6 @@ class CentralLink:
         except Exception as e:
             ok, result, error = False, "", f"{type(e).__name__}: {e}"[:500]
             self._say(f"지시 {kind} 실패 — {error}", logging.WARNING)
-        self.handled += 1
         if cmd_id and isinstance(result, StillSpooling):
             # 아직 이 PC 큐가 그리고 있다 — 끝냈다는 기록은 넘긴 뒤에 (그때까지 중앙은 '확인 안 됨' 으로 본다)
             threading.Thread(target=self._finish_when_spooled, args=(cmd_id, result.job_id), daemon=True,
@@ -2086,8 +2001,6 @@ class CentralLink:
             except urllib.error.HTTPError as e:
                 if e.code in (409, 401, 403):
                     return False
-                if e.code in (404, 405):
-                    return True   # 확인을 모르는 중앙(판이 섞임) — 그 중앙은 확인을 기다리지 않는다
                 if 400 <= e.code < 500:
                     # 다시 보내도 같은 답이다(400 · 422 …) — 예전엔 끝없이 다시 보내 이 프린터 줄이 막혔다. 뽑지 않는다:
                     # 중앙은 확인이 없으니 분실로 보고 다른 프린터로 보낸다
@@ -2111,7 +2024,7 @@ class CentralLink:
             try:
                 body = {"id": cmd_id, "ok": ok, "result": result, "error": error, "stage": stage}
                 if isinstance(win_job, int):
-                    body["job_id"] = win_job   # 윈도우 인쇄 작업 ID (옛 중앙은 모르는 칸을 버린다)
+                    body["job_id"] = win_job   # 윈도우 인쇄 작업 ID — 중앙이 대기열의 문서를 이 ID 로 맞춘다
                 self.client.post_json(f"/agents/{self._host_q}/result", body, timeout=10)
                 return
             except Exception as e:
@@ -2152,7 +2065,7 @@ class CentralLink:
         """이 PC 가 중앙에 넘긴 그 장이면 들고 있는 그림 (없으면 None — 내려받는다).
 
         지금 그 지시인지는 그림 없이 묻는다 (probe — 초기화 · 다시 보냄이면 410, 내려받을 때와 같은 막음).
-        옛 중앙(기능 목록에 image-cache 가 없음)에는 묻지 않는다 — probe 를 몰라 그림을 통째로 보낸다."""
+        그 기능(image-cache)을 모르는 중앙에는 묻지 않는다 — probe 를 몰라 그림을 통째로 보낸다."""
         sha = str(command.get("sha256") or "")
         if not sha or not self.central_caps or "image-cache" not in self.central_caps:
             return None
@@ -2513,11 +2426,3 @@ def kind_for_request(requested_printer, rows):
     row = aliases.find_alias(requested_printer, rows) or aliases.first_row_for(str(requested_printer or ""), rows)
     return aliases.primary_alias(row) if row else ""
 
-
-__all__ = [
-    "CentralLink", "CentralClient", "CentralUnavailable", "CentralRefused", "LocalPrinters",
-    "get_link", "set_link", "kind_for_request", "central_job_status", "encode_multipart",
-    "parse_beacon", "new_pair_code", "host_name_of", "normalize_url", "STATUS_TEXT",
-    "KEY_ENABLED", "KEY_URL", "KEY_TOKEN", "KEY_HOST", "KEY_ROLE", "ROLE_AGENT", "ROLE_FORWARD",
-    "KEY_JOIN", "KEY_DEVICE", "KEY_CENTRALS", "normalize_join_key", "pick_central", "find_centrals", "parse_beacon_info",
-]

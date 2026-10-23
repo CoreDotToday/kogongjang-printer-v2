@@ -101,7 +101,6 @@ class PrintJobQueueTest(unittest.TestCase):
             q.submit(paths[1], "P1")
             with self.assertRaises(QueueFull):
                 q.submit(paths[2], "P1")
-            self.assertEqual(q.queued_count(), 2)
             self.assertTrue(os.path.exists(paths[2]))   # 거부된 파일은 호출자 소유 (삭제 안 함)
         finally:
             for p in paths:

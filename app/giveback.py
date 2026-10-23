@@ -350,7 +350,7 @@ def _reset_unknown(box, key, no):
 
 def leave(link, box, progress=None, stop_when=None):
     """중앙제어를 끄기 전에 — 돌려받아 뽑고, 넘긴 장의 끝을 알린다 (화면이 따로 스레드에서). 요약 dict.
-    할 수 없으면(옛 중앙 · 넘기기만 하는 PC · 끊김) None — 부르는 쪽은 예전처럼 바로 끈다."""
+    할 수 없으면(그 기능이 없는 중앙 · 넘기기만 하는 PC · 끊김) None — 부르는 쪽은 바로 끈다."""
     say = progress or (lambda text: None)
     # 멈출 때 — 다시 켰다 (화면의 끄기). 창을 닫으며 정리할 때는 켜짐 설정이 그대로라 부르는 쪽이 따로 준다
     stop_when = stop_when or (lambda: link.enabled)

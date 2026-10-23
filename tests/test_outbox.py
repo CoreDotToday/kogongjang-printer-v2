@@ -171,15 +171,17 @@ class ByKeyTest(unittest.TestCase):
 
 
 class MixedVersionsTest(unittest.TestCase):
-    """판이 섞일 때 · 중앙이 초기화 중일 때."""
+    """중앙이 받지 않는 답 · 초기화 중일 때."""
 
-    def test_an_old_central_without_ack_still_gets_printed(self):
+    def test_an_ack_the_central_does_not_know_is_not_printed(self):
+        """'받았다' 에 404 — 다시 보내도 같은 답이다. 뽑지 않는다 (중앙은 확인이 없으면 분실로 보고 다른 프린터로 보낸다).
+        예전엔 확인을 모르는 옛 중앙으로 보고 뽑았다."""
         import urllib.error
 
         link = central.CentralLink(mock.Mock(get=lambda k, d=None: d), mock.Mock())
         link.client = mock.Mock()
         link.client.post_json.side_effect = urllib.error.HTTPError("http://c", 404, "nf", {}, io.BytesIO(b"{}"))
-        self.assertTrue(link._ack("cmd00001"))     # 확인을 모르는 중앙 — 그 중앙은 확인을 기다리지 않는다
+        self.assertFalse(link._ack("cmd00001"))
 
     def test_a_withdraw_refused_for_good_does_not_block_the_next_ones(self):
         import urllib.error
@@ -210,8 +212,11 @@ class MixedVersionsTest(unittest.TestCase):
             link.forward_print(b"png", "a.png")
         self.assertFalse(caught.exception.maybe_received)
 
-    def test_an_old_central_does_not_get_cards_held_for_resending(self):
-        link = mock.Mock(enabled=True, connected=True, forward_only=False, central_id="")
+    def test_a_card_the_central_may_have_received_is_held_for_resending(self):
+        """시간 초과 — 중앙이 받았을 수도 있다. 이 PC 에서 뽑으면 두 장이 될 수 있어 같은 열쇠로 다시 보낸다 (중앙은 열쇠로 한 번만
+        받는다). 예전엔 ID 없는 옛 중앙이면 이 PC 에서 뽑았다."""
+        link = mock.Mock(enabled=True, connected=True, forward_only=False, central_id="C1")
+        link.journal = mock.Mock()
         link.forward_print.side_effect = central.CentralUnavailable("timed out", maybe_received=True)
         folder = tempfile.mkdtemp()
         card = os.path.join(folder, "x.png")
@@ -219,8 +224,9 @@ class MixedVersionsTest(unittest.TestCase):
             f.write(png())
         box = outbox.Outbox(os.path.join(folder, "outbox"), lambda m, p: None)
         with mock.patch.object(central, "get_link", return_value=link), mock.patch.object(api, "_outbox", box):
-            # 옛 중앙은 같은 열쇠로 한 번만 받지 못한다 — 다시 보내면 두 장. 예전처럼 이 PC 에서 뽑는다 (None)
-            self.assertIsNone(api._forward_to_central(card, "x.png", None, "card", "", "", {"job_key": "k"}))
+            answer = api._forward_to_central(card, "x.png", None, "card", "", "", {"job_key": "k"})
+        self.assertIsNotNone(answer)
+        self.assertEqual(box.get("k")["state"], "waiting")
 
 
 class OutboxAgeTest(unittest.TestCase):

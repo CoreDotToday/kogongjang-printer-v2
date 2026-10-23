@@ -9,21 +9,17 @@ from fastapi import HTTPException
 
 from app import central
 from app.central import CentralLink, KEY_ROLE, ROLE_FORWARD
-from tests.test_central import FakeCentral, FakeConfig, FakePrinters, wait_until
+from tests.test_central import FakeCentral, FakeConfig, FakePrinters, paired, wait_until
 
 
 class Central(FakeCentral):
-    """중앙 흉내 + /session(구성) + 지시 기다림 횟수."""
-
-    print_via = "agents"
+    """중앙 흉내 + 지시 기다림 횟수."""
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.polls = 0
 
     def get_json(self, path, timeout=None):
-        if path == "/session":
-            return {"version": "2.2.4", "print_via": self.print_via}
         if path.endswith("/poll"):
             self.polls += 1
         return super().get_json(path, timeout)
@@ -46,7 +42,7 @@ class RoleTest(unittest.TestCase):
 
     def make(self, role):
         cfg = FakeConfig(**{central.KEY_ENABLED: True, central.KEY_URL: "http://127.0.0.1:8000", "central_host": "KIOSK1",
-                            central.KEY_TOKEN: "tok-1", KEY_ROLE: role})
+                            KEY_ROLE: role, **paired()})
         return CentralLink(cfg, FakePrinters(), client_factory=self.factory)
 
     def test_forward_only_sends_no_printers_and_waits_for_no_commands(self):
@@ -66,18 +62,6 @@ class RoleTest(unittest.TestCase):
         self.assertEqual(self.fake.heartbeats[-1]["role"], "agent")
         self.assertTrue(self.fake.heartbeats[-1]["printers"])
         link.stop()
-
-    def test_an_agent_on_a_local_central_is_told_its_printers_are_not_used(self):
-        Central.print_via = "local"
-        try:
-            link = self.make("agent")
-            with self.assertLogs("app.central", "WARNING") as logs:
-                link.start()
-                self.assertTrue(wait_until(lambda: link.central_print_via == "local"))
-            self.assertTrue(any("프린터가 중앙 PC 에" in line for line in logs.output))
-            link.stop()
-        finally:
-            Central.print_via = "agents"
 
     def test_forward_only_never_falls_back_to_this_pcs_default_printer(self):
         from app import api

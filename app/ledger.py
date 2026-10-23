@@ -5,10 +5,9 @@
   들고 있음(waiting, 그림 .bin) · 실패(failed) · 모름(unknown). 예전엔 중앙에 **바로** 보낸 장은 메모리(Once, 10분)에만
   남아, 다시 켠 뒤 같은 열쇠가 오고 링크가 꺼져 있으면 이 PC 에서 또 뽑았다 (중앙도 뽑았으면 두 장).
 - 중앙의 지시(명령 id)마다 끝냄 · 실패 · 넘기는 중 · '빼 달라' (`central.Journal`) — 같은 폴더의 commands.json.
-  예전엔 설정 옆 central_journal.json 이었다 — 처음 켤 때 옮기고 옛 파일은 .bak 으로 남긴다.
 
-폴더는 설정(exe) 옆 → LOCALAPPDATA\\CoreDotPrinter → 임시 폴더 가운데 처음 쓸 수 있는 곳의 outbox (예전 보낼 줄 폴더 그대로 —
-옛 판의 기록을 옮길 것이 없다). 판 내리기(이 판 → 2.10.6)는 보낼 줄이 빈 뒤에 — 옛 판은 commands.json 을 모른다.
+폴더는 설정(exe) 옆 → LOCALAPPDATA\\CoreDotPrinter → 임시 폴더 가운데 처음 쓸 수 있는 곳의 outbox. 다른 실행이 다른 후보 폴더에
+남긴 기록은 고른 폴더로 모은다 (_gather).
 """
 import json
 import logging
@@ -20,7 +19,6 @@ import threading
 logger = logging.getLogger(__name__)
 
 JOURNAL_NAME = "commands.json"
-OLD_JOURNAL_NAME = "central_journal.json"
 
 _lock = threading.Lock()
 _folders = {}   # 설정 경로 → 고른 폴더 (한 번 고르면 그대로 — 보낼 줄과 일지가 늘 같은 폴더에)
@@ -162,7 +160,7 @@ def _signature(path):
 def _absorb(src, dst, folder, after):
     """다른 자리의 일지를 이 폴더의 일지에 합치고, 그 파일은 after 로 바꾸거나(None 이면 지운다). 바꾸기 · 지우기가 막히면
     (쓰기 막힌 exe 폴더 · 백신 · OneDrive 잠금) 합친 그 모양(때 · 크기)을 적어 두어 다음에 또 합치지 않는다 — 그 파일이 바뀌면
-    (옛 판을 다시 켬) 다시 합친다."""
+    (그 폴더를 쓰는 실행이 다시 씀) 다시 합친다."""
     key = os.path.normcase(os.path.abspath(src))
     merged_path = os.path.join(folder, MERGED_NAME)
     try:
@@ -188,7 +186,7 @@ def _absorb(src, dst, folder, after):
             os.remove(src)
         return
     except OSError as exc:
-        logger.warning("합친 옛 일지 %s 를 치우지 못했습니다 — 다시 합치지 않게 적어 둡니다 (%s)", src, exc)
+        logger.warning("합친 일지 %s 를 치우지 못했습니다 — 다시 합치지 않게 적어 둡니다 (%s)", src, exc)
     merged[key] = sig
     try:
         with open(merged_path, "w", encoding="utf-8") as f:
@@ -198,24 +196,15 @@ def _absorb(src, dst, folder, after):
 
 
 def journal_path(config_path):
-    """지시 일지 — 기록 폴더의 commands.json. 설정 옆의 옛 central_journal.json 이 있으면 합치고 .bak 으로 남긴다.
-    새 일지가 생긴 뒤로는 **늘 새 일지** — 예전엔 옛 파일을 .bak 으로 못 바꾸면 옛 자리를 다시 써, 쓰기 막힌 exe 폴더에서는
-    일지가 메모리에만 있었고(다시 켜면 끝낸 장을 중앙이 다시 보냄 — 두 장), 한 번 막혔다 풀리면 그 사이 기록을 잃었다.
-    설정 경로가 없으면(시험의 가짜 설정) None."""
+    """지시 일지 — 기록 폴더의 commands.json (어느 후보 폴더도 쓸 수 없으면 설정 옆). 설정 경로가 없으면(시험의 가짜 설정) None."""
     if not (isinstance(config_path, str) and config_path):
         return None
-    old = os.path.join(os.path.dirname(config_path) or ".", OLD_JOURNAL_NAME)
     try:
         folder = folder_for(config_path)
     except OSError as exc:
         logger.warning("지시 일지 폴더를 쓸 수 없습니다 — 설정 옆에 둡니다 (%s)", exc)
-        return old
-    new = os.path.join(folder, JOURNAL_NAME)
-    if os.path.exists(old):
-        _absorb(old, new, folder, after=old + ".bak")
-        if not os.path.exists(new):
-            return old   # 합치지 못했고 새 일지도 없다 — 옛 일지를 그대로 (빈 일지로 시작하면 끝낸 기록을 잃는다)
-    return new
+        return os.path.join(os.path.dirname(config_path) or ".", JOURNAL_NAME)
+    return os.path.join(folder, JOURNAL_NAME)
 
 
 def forget_folders():

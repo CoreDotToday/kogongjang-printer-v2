@@ -13,7 +13,7 @@ from . import secret
 logger = logging.getLogger(__name__)
 
 # 감추는 값 — 윈도우 DPAPI(이 PC 범위, app/secret.py). 다른 PC 로 옮긴 config.json 에서는 빈칸으로 읽힌다
-SECRET_KEYS = ("central_token", "central_join_key")
+SECRET_KEYS = ("central_join_key",)
 SECRET_MAPS = {"central_tokens": "token"}   # 중앙마다 {id: {token, host, url}} — 그 안의 token
 
 
@@ -40,7 +40,7 @@ class Config:
         self._conceal_plain()
 
     def _conceal_plain(self):
-        """옛 평문 비밀을 감춰 다시 저장한다 (한 번)."""
+        """평문 비밀(손으로 적어 넣은 연결 키 등)을 감춰 다시 저장한다 (한 번)."""
         if not secret.available():
             return
         with self._lock:

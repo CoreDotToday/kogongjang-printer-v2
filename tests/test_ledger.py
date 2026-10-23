@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """중앙제어 기록 한 폴더 (app/ledger.py, 중앙 개편 D1-5).
 
-- 지시 일지는 보낼 줄과 같은 폴더의 commands.json — 설정 옆 옛 central_journal.json 은 처음 한 번 옮기고 .bak
+- 지시 일지는 보낼 줄과 같은 폴더의 commands.json
 - 중앙에 바로 보낸 장도 열쇠마다 디스크에 남는다 — 다시 켠 뒤 링크가 꺼진 채 같은 열쇠가 와도 이 PC 에서 또 뽑지 않는다
 - 중앙 번호로 그 열쇠의 기록을 찾는다 (central-N)
 """
@@ -44,23 +44,6 @@ class LedgerTest(unittest.TestCase):
 
     def tearDown(self):
         ledger.forget_folders()
-
-    def test_the_old_journal_is_moved_once_and_kept_as_bak(self):
-        old = os.path.join(self.tmp, "central_journal.json")
-        with open(old, "w", encoding="utf-8") as f:
-            json.dump({"finished": ["cmd-1", "cmd-2"], "failed": ["cmd-2"], "failed_stage": {"cmd-2": "queue"},
-                       "spooling": ["cmd-3"], "withdraw": ["key-9"]}, f)
-        link = central.CentralLink(self.cfg, mock.Mock())
-        self.assertEqual(link.journal.path, os.path.join(self.tmp, "outbox", "commands.json"))
-        self.assertEqual(list(link.finished), ["cmd-1", "cmd-2"])
-        self.assertEqual(link.journal.failed_stage, {"cmd-2": "queue"})
-        self.assertEqual(list(link.journal.spooling), ["cmd-3"])
-        self.assertEqual(list(link.withdraw), ["key-9"])     # '빼 달라' 가 업데이트로 사라지지 않는다 (두 장)
-        self.assertFalse(os.path.exists(old))
-        self.assertTrue(os.path.exists(old + ".bak"))
-        link.journal.finish("cmd-4", True)
-        again = central.CentralLink(self.cfg, mock.Mock())  # 다시 켜짐 — 새 자리를 그대로
-        self.assertIn("cmd-4", again.finished)
 
     def test_the_journal_and_the_outbox_share_one_folder(self):
         link = central.CentralLink(self.cfg, mock.Mock())

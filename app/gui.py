@@ -565,6 +565,11 @@ class PrinterAPILauncher:
         self.printer_rows_container = ctk.CTkFrame(printer_frame, fg_color="transparent")
         self.printer_rows_container.pack(fill='x', padx=10, pady=(2, 0))
         self._add_printer_row()
+        # 중앙제어가 중앙에 붙어 있는 동안 — 사이트의 장을 어느 프린터로 보낼지는 중앙이 정한다 (개편 E, 계획 9장). 이 줄들은
+        # 중앙에 닿지 않을 때(또는 중앙제어를 끄면) 쓰인다 — 붙어 있을 때만 보인다
+        self.central_decides_label = ctk.CTkLabel(
+            printer_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+            text_color="#4CAF50", wraplength=580, justify='left')
 
         ctk.CTkLabel(
             printer_frame,
@@ -1168,6 +1173,22 @@ class PrinterAPILauncher:
             return
         self._gui_calls.put(lambda: self._apply_central_event(kind, value))
 
+    def _show_central_decides(self, connected):
+        """프린터 설정 칸의 '지금은 중앙이 정함' — 붙어 있을 때만."""
+        label = getattr(self, "central_decides_label", None)
+        if label is None:
+            return
+        if not connected:
+            label.pack_forget()
+            return
+        forward = bool(self.central_link and self.central_link.forward_only)
+        label.configure(text=(
+            "지금은 중앙이 정함 — 이 PC 는 사이트의 장을 중앙으로 넘기기만 합니다 (프린터는 중앙 PC 에). "
+            "아래 줄은 중앙제어를 끄거나 비상용 줄일 때만 씁니다" if forward else
+            "지금은 중앙이 정함 — 사이트의 장을 어느 프린터로 보낼지는 중앙이 정합니다 (이 PC 의 프린터도 중앙 대시보드에서). "
+            "아래 줄 고르기는 중앙에 닿지 않을 때 · 중앙제어를 끄면 씁니다"))
+        label.pack(after=self.printer_rows_container, padx=10, pady=(4, 2), anchor='w')
+
     def _apply_central_event(self, kind, value):
         """CentralLink 의 상태 변화를 화면에 (GUI 스레드에서)."""
         if kind == "state":
@@ -1176,6 +1197,7 @@ class PrinterAPILauncher:
                       "locked": "#f44336", "unreachable": "#f44336", "off": "gray"}
             self.central_state_dot.configure(text_color=colors.get(value, "gray"))
             self.central_state_text.configure(text=central.STATUS_TEXT.get(value, value))
+            self._show_central_decides(value == "connected")
             if value == "off":
                 self.central_status_label.configure(text="", text_color="gray")
             elif value == "pairing" and self.central_link and self.central_link.code:

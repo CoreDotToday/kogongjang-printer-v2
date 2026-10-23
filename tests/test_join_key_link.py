@@ -84,6 +84,9 @@ class PureTest(unittest.TestCase):
         info = parse_beacon_info(json.dumps({"app": central.DISCOVERY_APP_ID, "port": 8000, "id": "K7Q2",
                                              "name": "3F"}).encode(), "10.0.0.5")
         self.assertEqual(info, {"url": "http://10.0.0.5:8000", "id": "K7Q2", "name": "3F"})
+        # ID 없는 방송은 중앙이 아니다 — 중앙은 늘 ID 를 싣는다 (D2 — 예전엔 'ID 없는 옛 중앙' 으로 골랐다)
+        idless = json.dumps({"app": central.DISCOVERY_APP_ID, "port": 8000, "name": "3F"}).encode()
+        self.assertIsNone(parse_beacon_info(idless, "10.0.0.5"))
 
     def test_the_pin_join_is_the_same_as_the_central(self):
         """짝 맞추기의 값 — 중앙 tests/test_join_key.py 가 같은 값을 고정한다 (app/pin_join.py 는 두 저장소에 같은 파일)."""

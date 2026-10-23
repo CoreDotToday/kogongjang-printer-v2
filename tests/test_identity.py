@@ -38,6 +38,15 @@ class NotACentral(FakeCentral):
         return super().get_json(path, timeout)
 
 
+class IdlessAnswer(FakeCentral):
+    """/central/info 에 답은 하지만 ID 도 닿은 주소도 없다 — 중앙인 척하는 다른 프로그램."""
+
+    def get_json(self, path, timeout=None):
+        if path.startswith("/central/info"):
+            return {"name": "CENTRAL", "version": "2.2.5"}
+        return super().get_json(path, timeout)
+
+
 class SecretTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -170,6 +179,24 @@ class FakeCentralTest(unittest.TestCase):
             self.assertEqual(self.joins(), 0)
             self.assertTrue(all(not f.heartbeats and not f.offers for f in self.fakes), extra)
             self.assertTrue(any("중앙이 아닙니다" in line for line in logs.output), extra)
+
+    def test_an_answer_without_an_id_is_not_a_central_either(self):
+        """/central/info 가 답은 하는데 ID 가 없다 — 404 와 같다: 키 · 토큰 · 연결 번호 아무것도 보내지 않고 그 주소는 다시 고르지
+        않는다 (D2 재검사 커버리지에서 시험이 안 지나가던 줄)."""
+        fakes = []
+
+        def factory(url, token=""):
+            fakes.append(IdlessAnswer(url, token))
+            return fakes[-1]
+
+        for extra in ({KEY_JOIN: KEY}, {}):
+            cfg = FakeConfig(**{central.KEY_URL: "http://idless", **extra})
+            link = CentralLink(cfg, FakePrinters(), client_factory=factory)
+            with mock.patch.object(central, "find_centrals", return_value=[]), self.assertLogs("app.central", "WARNING"):
+                link.start()
+                self.assertTrue(wait_until(lambda: "http://idless" in link._bad_urls), extra)
+                link.stop()
+            self.assertTrue(all(not f.offers and not f.heartbeats for f in fakes), extra)
 
     def test_something_without_central_info_is_not_a_central_with_a_key_or_without(self):
         """/central/info 가 404 — 다른 프로그램(또는 그런 척하는 기기). 키가 있든 없든 아무것도 보내지 않는다. 예전엔 'ID 없는

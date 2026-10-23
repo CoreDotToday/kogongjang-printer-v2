@@ -758,7 +758,7 @@ class PrinterAPILauncher:
                       fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
         ctk.CTkLabel(
             row3,
-            text="프린터가 이 PC 에 있을 때: 별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4)과 같게 두거나 "
+            text="프린터가 이 PC 에 있을 때: 별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4 / 명함)과 같게 두거나 "
                  "[속성]에서 용지를 정해 두면 중앙에서 그 종류로 저절로 지정됩니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
         ).pack(side='left', padx=(12, 0))

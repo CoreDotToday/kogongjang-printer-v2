@@ -367,7 +367,7 @@
     "spool"
   ],
   "lanes_api": {
-    "about": "프린터 줄 API (중앙 개편 D1-7) — 화면(E)이 이것으로 그린다. 줄의 차례는 /queue (또는 /board/bundle 의 queue) 의 kinds[].waiting(공용 줄, 앞 64장) · kinds[].slots[].waiting(프린터 줄, 맨 앞이 '다음🔒') · slots[].taking(넘기는 중) · slots[].holding(프린터가 묾), 장의 내용은 /jobs/board 의 jobs[] (lane · urgent · returned · printer · refused). 바뀔 때는 /board/live 가 밀어 준다.",
+    "about": "프린터 줄 API (중앙 개편 D1-7) — 화면(E)이 이것으로 그린다. 줄의 차례는 /queue (또는 /board/live 묶음의 queue) 의 kinds[].waiting(공용 줄, 앞 64장) · kinds[].slots[].waiting(프린터 줄, 맨 앞이 '다음🔒') · slots[].taking(넘기는 중) · slots[].holding(프린터가 묾), 장의 내용은 /jobs/board 의 jobs[] (lane · urgent · returned · printer · refused). 바뀔 때는 /board/live 가 밀어 준다.",
     "move": "POST /lanes/move {card, from, to, before|null} — from 은 화면이 본 그 장의 줄, before 장 바로 앞에(없으면 맨 뒤). 프린터 줄로 옮기면 그 대를 고른 것(Job.printer), 공용 줄로 옮기면 고른 것을 지움",
     "return_lane": "POST /printers/return-lane {name} → {returned: [번호…]} — 그 프린터 줄의 대기 장('다음🔒' 포함)을 줄 차례 그대로 공용 줄 맨 앞으로",
     "history": "GET /jobs/{번호}/history — 장마다 사건 기록 [{t, e, label, s, d}]",

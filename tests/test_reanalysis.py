@@ -332,7 +332,7 @@ class OtherDirectionTest(unittest.TestCase):
         self.assertEqual(answer["job_id"], "pending-k1")           # Once 가 잊은 뒤 · 중앙제어가 꺼져 있어도
 
     def test_a_corrupt_journal_is_flagged_and_kept(self):
-        path = os.path.join(self.folder, "central_journal.json")
+        path = os.path.join(self.folder, "commands.json")
         with open(path, "w", encoding="utf-8") as f:
             f.write("{broken")
         j = central.Journal(path)

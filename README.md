@@ -29,14 +29,15 @@ python printer_server.py
 - `config.json`, `data/`, `error.log`, `server.log`는 **실행 파일(또는 스크립트) 옆**에 생깁니다.
 - 프로젝트 루트에서 `python src/printer_server.py`로 실행해도 경로가 `src/` 기준으로 잡힙니다 (`_normalize_argv0`).
 
-### 단위 테스트 (Windows·WSL·Linux 모두 가능)
+### 단위 테스트
 
-```bash
-python3 -m unittest discover -s tests -v
+```bat
+.\build_venv\Scripts\python -m unittest discover -s tests -t . -v
 ```
 
-pytest·외부 패키지 없이 stdlib `unittest`만 씁니다. WSL에는 PIL·FastAPI·pywin32가 없어도 되도록
-테스트 대상은 순수 로직 모듈로 한정되어 있습니다 (아래 [8. 테스트](#8-테스트) 참고).
+pytest 없이 stdlib `unittest`만 씁니다. `app.api`·`app.printing`을 부르는 시험(보낼 줄·돌려받기·맡긴 장·비상용 줄·단독 정답 등)은
+FastAPI·PIL·pywin32가 있어야 해 Windows에서 돌립니다 — WSL·Linux에서는 그 시험들이 import에서 멈추고 순수 로직 시험만 돈다
+(아래 [8. 테스트](#8-테스트) 참고).
 
 ### 실행 파일 빌드 (Windows)
 
@@ -82,12 +83,28 @@ app/
   compose.py           PIL+qrcode 조판 렌더러 (텍스트 줄바꿈/축소, cover/contain 이미지, QR, EXIF 회전)
   api.py               FastAPI 엔드포인트, 사전 검증, 업로드 제한, 원격 제어 보호, GUI 선택 프린터 상태
   server.py            uvicorn 백그라운드 래퍼 (started 감지, join 기반 stop, /health 로그 필터, server.log)
-  gui.py               customtkinter 런처 — [기본]/[템플릿] 탭, 프린터 상태 백그라운드 조회, 템플릿 레이아웃 편집기
+  gui.py               customtkinter 런처 — [기본]/[중앙제어]/[템플릿] 탭, 프린터 상태 백그라운드 조회, 템플릿 레이아웃 편집기
   netutil.py           내부 IP 조회 (UDP 라우팅 → 호스트명 폴백)
+  routing.py           키오스크 요청 → 프린터 줄 (용지 크기 먼저, 겹치면 이름, 엇갈리면 이름 + 경고, 크기가 없으면 이름 → 그림 비율) — 중앙과 같은 시험표 kind_rules.json. 순수 로직
+  once.py              같은 job_key 는 한 번만 — 두 번째는 첫 요청의 답 (메모리, 10분). 순수 로직
+  infopage.py          프린터 줄의 [시험] 한 장 — 줄 이름·윈도우 프린터 이름·별칭·용지·포트·PC (lines 는 순수 로직, render 는 PIL)
   central.py           중앙제어 — 중앙 프린터앱의 인쇄 대행 (연결 번호 페어링, UDP 자동 찾기, 신호·명령 긴 폴링, 사이트 카드 전달). stdlib, win32 는 LocalPrinters 안에서만
+  pin_join.py          연결 키(숫자 4자리)로 붙기 — SPAKE2, 키는 오가지 않는다. 중앙과 같은 파일. stdlib
+  secret.py            config.json 의 비밀(연결 키·중앙마다의 토큰)을 윈도우 DPAPI(이 PC 범위)로 감춤 — 다른 PC 에서는 빈칸
+  outbox.py            보낼 줄 — 열쇠마다 한 기록(그림 .bin + 상태 .json): 받았는지 모를 때 들고 있다 다시 보냄, 중앙에 보낸 장·이 PC 에서 뽑은 장·돌려받기·맡긴 장
+  ledger.py            중앙제어 기록 폴더 하나 — 보낼 줄 + 지시 일지 commands.json (설정 옆 → LOCALAPPDATA → 임시 폴더, 다른 후보 폴더의 기록은 모음)
+  image_cache.py       중앙에 넘긴 장의 그림을 메모리에 잠시 (D1-8, 기능 image-cache) — 지시의 sha256 이 같으면 다시 받지 않고 뽑는다
+  giveback.py          정리하고 끄기·돌려받기 (C-5) — 끌 때 아직 안 넘긴 이 PC 의 장을 돌려받아 이 PC 의 맞는 줄로 뽑는다
+  entrusted.py         맡긴 장 되찾기 (C-6) — 중앙에 보낸 장의 그림을 '나옴' 까지 남겨, 중앙에 3분 넘게 닿지 않으면 운영자가 골라 이 PC 에서 뽑는다
+  emergency.py         비상용 줄 (16-12) — 넘기기만 하는 PC 가 중앙 PC 프린터 설정 사본을 들고 있다가, 중앙이 죽어 같은 드라이버의 프린터를 옮겨 꽂으면 켠다
+  central_host.py      이 PC 를 중앙으로 — central.exe 받기(크기·SHA-256 확인)·띄우기(포트 8100)·지켜보기·다시 띄우기·끄기. 중앙을 띄우는 곳은 여기뿐
+  fake_printers.py     가짜 프린터 (부하 시험) — 인쇄하지 않고 한 장 20~25초·가끔 '용지 없음' 을 흉내, '가짜 프린터 1·2' 를 더 알림. 신호 mode simulate
+  firewall.py          [방화벽 허용] — 관리자 [예] 한 번으로 이 프로그램·central.exe·포트를 열고 [취소] 로 생긴 막는 규칙을 지움
+  chrome_policy.py     [크롬 허용 미리 하기] — 키오스크 사이트 주소를 크롬 정책 LocalNetworkAccessAllowedForUrls 에 (HKCU 바로, HKLM 은 관리자 [예])
+  elevate.py           관리자로 한 번 실행 (ShellExecuteEx runas, PowerShell -EncodedCommand) — firewall·chrome_policy 가 쓴다
   changelog.py         릴리스 노트 데이터 (GUI 릴리스 노트 창이 읽음)
 assets/                번들 자산 — templates/*.json, backgrounds/*.png, fonts/*.ttf (exe에 포함)
-tests/                 unittest (순수 로직만)
+tests/                 unittest (가짜 중앙·가짜 프린터, 진짜 인쇄 없음) + 시험표 kind_rules.json·contract.json·golden_standalone.json
 build_release.py       Nuitka 빌드 스크립트
 requirements.txt       고정 버전 의존성 (런타임 + 빌드)
 .github/workflows/ci.yml  GitHub Actions — Windows 테스트·빌드
@@ -200,25 +217,40 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   카드를 디스크에 들고 같은 `job_key` 로 다시 보낸다. 사이트에는 `job_id: pending-<열쇠>` (200). 프린터가 있는 PC 는 30초 뒤 직접
   뽑고 뽑은 **뒤에** '빼 달라'. 15분이 지나면 버린다. `GET /print-jobs/by-key/<열쇠>` — 사이트가 화면이 닫힌 장을 찾는다
 - **기기 ID** (`device_id`, 처음 켤 때 만듦): 이름이 같은 PC 를 중앙이 가린다 — 중앙이 `-2` 같은 이름을 주면 그 이름을 쓴다
-- **중앙 자동 찾기**: `central_url` 이 비어 있으면 중앙의 UDP 방송(38000)을 15초 듣는다. 찾은 주소는 화면에 보이기만 하고
-  저장은 운영자가 한다 (주소가 바뀌는 행사장에서 매번 찾게)
+- **중앙 자동 찾기**: `central_url` 이 비어 있거나, 저장된 주소에 `REDISCOVER_SECONDS`(45초) 넘게 닿지 않거나, 그 주소가 중앙이
+  아니었거나(가짜 포함) 연결 키와 맞지 않으면 중앙의 UDP 방송(38000)을 15초씩 듣는다. 고르는 차례(`pick_central`): 예전에 붙었던 중앙
+  (`central_tokens` 의 ID) → 하나만 들리면 그것 → 연결 키가 있으면 여럿이어도 차례로 (키 없이 여럿이 들리면 붙지 않는다). 중앙이 아니었던 ·
+  가짜였던 주소는 10분(`BAD_URL_SECONDS`) 고르지 않는다. 주소가 비어 있었으면 찾은 주소는 화면에 보이기만 하고 저장은 운영자가 한다
+  (주소가 바뀌는 행사장에서 매번 찾게). **저장된 주소가 있는데** 방송에서 고른 중앙의 주소가 다르면 그 주소로 저절로 바꿔 저장한다
+  (행사장을 옮김 · 중앙 PC 의 주소가 바뀜 — 로그 '중앙 주소가 바뀌었습니다'). 방송을 못 들으면 저장된 주소로 다시 해 본다
 - **프린터 위치** (`central_role`): `agent` 프린터가 이 PC 에 — 신호에 프린터를 싣고 중앙의 지시로 인쇄 / `forward` 프린터가 중앙 PC 에 — 인쇄를 넘기기만 (신호에 프린터 없음, 지시 안 받음). `forward` 에서 중앙에 닿지 않거나 중앙이 못 받으면 이 PC 기본 프린터로 새지 않게 사이트에 503
 - **누가 정하나**: 중앙제어를 끄면 이 프로그램이 전부(프린터 고르기·인쇄·상태·중복 거르기), 켜면 중앙이 정한다.
-  중앙이 꺼졌거나 못 뽑는 장(5xx — 그 종류 프린터 없음 등)은 끈 것처럼 이 PC 에서 뽑는다. 답을 못 받고 직접 뽑은 장은
-  다시 붙으면 `POST /print-image/withdraw` 로 알려 중앙 대기열에서 뺀다 (두 장 방지). 이 프로그램의 경고는 신호의 `logs` 로
+  중앙에 닿지 않거나 중앙이 그 종류를 못 뽑는다고 하면(`503` + `X-Central-Reason: no-printer`) 끈 것처럼 이 PC 에서 뽑는다.
+  받았는지 모를 때(답이 늦음 · 그 밖의 5xx)는 보낼 줄에 들고 같은 열쇠로 다시 보내고, 프린터가 있는 PC 는 `OUTBOX_LOCAL_AFTER`(30초)
+  뒤 이 PC 에서 뽑는다. 답을 못 받고 직접 뽑은 장은 다시 붙으면 `POST /print-image/withdraw` 로 알려 중앙 대기열에서 뺀다 (두 장 방지). 이 프로그램의 경고는 신호의 `logs` 로
   중앙 로그 탭에 간다 (`central.OUTBOX`, `[중앙제어]` 줄은 빼고)
 - **전달**: 중앙에 연결된 동안 `/print-image` 는 이 PC 에서 뽑지 않고 중앙 큐로 넘긴다 (`central: true`, `print_no`).
-  사이트의 꼬리표(용지 크기·`job_key`·`code`·`kiosk`)도 그대로 간다. 기다리는 상한은 `FORWARD_TIMEOUT`(12초) — 사이트의 20초보다 짧게.
+  사이트의 꼬리표(용지 크기·`job_key`·`code`·`kiosk`·`replaces`)도 그대로 간다. 기다리는 상한은 `FORWARD_TIMEOUT`(12초, 연결·보내기·답
+  각각) — 포토 사이트(`unist-startup-photo/src/print.ts`)는 첫 시도에 20초, 같은 열쇠로 다시 보낼 때 65초 기다린다. 첫 시도의 20초보다 짧게.
   `kind` 가 없으면 요청의 `printer` 값이 **별칭**일 때 그 별칭을 종류로 보낸다 — 별칭을 중앙의 종류 이름(포토카드·스티커·A4)과
   같게 두면 된다. 중앙에 닿지 않으면 로그를 남기고 **이 PC 에서 바로 인쇄**한다 (손님 앞에서 멈추지 않게).
   중앙이 거절하면(모르는 종류 등 4xx) 그대로 오류 — 설정 문제는 숨기지 않는다
 - **지시 처리**: `print` 는 중앙에서 그림을 받아 이 프로그램의 큐(`jobs`)로 뽑는다 — 중앙이 지정한 용지(`devmode.with_paper`)와
-  위치 보정(`offset`)은 그 인쇄에만. 윈도우 대기열의 문서명은 중앙이 준 `card-0007` 그대로여야 중앙이 "나왔다"를 판단한다.
+  위치 보정(`offset`)은 그 인쇄에만. 윈도우 대기열의 문서명은 중앙이 지시에 실어 준 `title` 그대로 — `card-NNNN-<지시 ID 앞 6자리>`
+  (없으면 `card-NNNN`), 다시 보낸 장 · 초기화 뒤 같은 번호가 옛 문서와 겹치지 않게. 윈도우 인쇄 작업 ID(`StartDocW`)를 결과의 `job_id` 와
+  신호의 `printers[].jobs[].id` 로 알리고(기능 `job-id`), 중앙은 대기열의 문서를 그 ID 로 먼저 맞춘다 — 문서 이름을 바꾸는 드라이버여도
+  "나왔다"를 판단한다.
   `test-print` 는 프린터 이름을 찍은 식별용 한 장
 - 로그(`[중앙제어]`): 켜짐 · 중앙을 찾는 중/찾았습니다 · 연결 번호 · 연결 번호로 등록됨 · 연결됨 · 연결 끊김 · 지시 … 완료/실패 ·
   카드를 중앙으로 · 연결이 해제되었습니다 · 꺼짐. 서버를 켜기 전에도 보인다 (`server.attach_app_logging`)
-- 끄면(체크 해제·종료) 링크 스레드가 "나 간다"(`/agents/{host}/bye`)를 보내 중앙 대시보드에서 바로 '끊김'이 되고
-  카드는 다른 PC 의 프린터로 간다. 끄고 바로 켜도 된다 — 켤 때마다 세대(`_gen`)를 올려 옛 스레드는 스스로 끝난다
+- **끄면 정리하고 끈다** (개편 C-5, `app/giveback.py`, 중앙 기능 `leave`): 새 장은 곧바로 이 PC 에서. 중앙이 알려 준 아직 프린터로 안 넘긴
+  이 PC 의 장 가운데 이 PC 의 줄로 뽑을 수 있는 장(용지 크기·이름 — 기본 프린터로는 안 보낸다)만 돌려받아(`/agents/{host}/leave` →
+  `…/return/hold` → 그림을 디스크에 → `…/return/take`) 이 PC 에서 뽑고, 맞는 줄이 없는 장은 중앙에 남긴다. 이미 넘긴 장은 끝을 알린 뒤(`DRAIN_SECONDS` 60초 상한)
+  끊는다 — 링크 스레드가 "나 간다"(`/agents/{host}/bye`)를 보내 중앙 대시보드에서 바로 '끊김'. **다른 PC 의 프린터로 옮겨 가는 장은 없다**
+  (중앙의 C-0: 장은 보낸 PC 의 프린터에만). 창을 닫을 때(X)도 같은 정리를 하고(켜짐 설정은 그대로 — 다음에 켜면 이어서) 돌려받은 장이
+  이 PC 의 큐를 떠날 때까지(최대 300초) 기다린다 — X 를 한 번 더 누르면 바로 닫는다 (이 PC 를 중앙으로 쓰는 중이면 정리 없이 그 중앙도
+  함께 끄는 예전 길). 넘기기만 하는 PC · 그 기능이 없는 중앙 · 끊긴 상태면 바로 끊는다 (넘기기만 하는 PC 는 끄기 전에 묻는다).
+  끄고 바로 켜도 된다 — 켤 때마다 세대(`_gen`)를 올려 옛 스레드는 스스로 끝난다
 - **두 장 방지**: 중앙의 지시를 이 PC 의 큐(`jobs`)가 `QUEUE_WAIT_SECONDS`(25초) 안에 못 잡으면(앞 작업에 막힘)
   `jobs.cancel()` 로 빼고 실패로 알린다 — 빼지 않으면 중앙이 다른 프린터로 보낸 뒤 이 큐가 나중에 찍는다.
   이미 그리기 시작한 장은 거둘 수 없으니 실패라 하지 않는다. 신호에는 "이 보고를 만들기 **전에** 끝낸 명령"(`after`)을
@@ -246,10 +278,11 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.5"}` | |
+| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.6","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
-| POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true` | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
+| POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다 | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->
+| GET | `/print-jobs/by-key/{job_key}` | `{job_id,status}` — 사이트의 열쇠로 장을 찾는다 (보내는 중에 화면이 닫혀 작업 번호를 못 받은 장). 이 PC 의 기억 → 보낼 줄 기록 → 중앙에 묻기 순. 첫 요청이 아직 처리 중이면 202 `{job_id:null,status:"processing"}`, 초기화 전에 중앙이 받은 장은 `status:"unknown"` | 404 받은 적 없음 · 503 중앙제어가 켜져 있는데 중앙에 묻지 못함 (잠시 뒤 다시) |
 | GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}`. `central-<번호>` 는 중앙 작업(`print_no`, `central_status` 추가) | 404 · 502 (중앙에 닿지 않음) |
 | GET | `/templates` | `{"templates":[{id,name,size,dpi,orientation,params:[{param,type,required}]}],"count"}` | |
 | POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·URL·data URI ≤20MB) | 400/404/413/503 |
@@ -280,9 +313,18 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | `central_url` | str | "" | 중앙 프린터앱 주소 (`http://192.168.0.10:8000`). 비우면 UDP 방송으로 찾음 |
 | `central_host` | str | 컴퓨터 이름 | 중앙에 보이는 이 PC 이름 (영문·숫자·-·_, 32자). 같은 이름이 이미 있으면 중앙이 준 이름(`-2`)으로 바뀐다 |
 | `central_role` | str | `agent` | 프린터 위치 — `agent` 이 PC 에 · `forward` 중앙 PC 에 (넘기기만) |
-| `central_join_key` | str | "" | 연결 키 (숫자 4자리) — 중앙 대시보드 설정 탭에 보이는 것 |
+| `central_join_key` | str | "" | 연결 키 (숫자 4자리) — 중앙 대시보드 설정 탭에 보이는 것 (DPAPI 로 감춤 — 손으로 적은 평문도 읽고, 설정을 읽을 때 감춰 다시 저장한다) |
 | `device_id` | str | (자동) | 이 PC 의 기기 ID — 프로그램이 만든다. 다른 PC 로 복사하지 말 것 |
+| `device_machine` | str | (자동) | 그 기기 ID 를 만든 PC 의 지문 (sha256(MachineGuid\|PC 이름) 앞 16자). 지금 PC 와 다르면(설정째 옮김 · PC 이름 바꿈) 기기 ID · 중앙 토큰을 새로 한다 |
 | `central_tokens` | dict | {} | 중앙 ID → {token, host, url, proof} — 연결 번호 · 연결 키로 받은 이 PC 의 토큰. 프로그램이 저장·삭제한다 (DPAPI 로 감춤 — 다른 PC 로 복사하면 빈칸) |
+| `central_here` | bool | false | 이 PC 를 중앙으로 — 켜면 central.exe 를 옆에 띄우고(`app/central_host.py`) 이 PC 의 중앙제어도 그 중앙에 붙는다 |
+| `central_rows` | dict | {} | 프린터 이름 → 중앙이 그 줄에 적어 준 설정 {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}. 신호의 `printers[].row_settings` 로 다시 알려 중앙을 바꿔도 새 중앙이 같은 설정으로 시작한다 (B4). 프로그램이 저장 |
+| `central_driver_settings` | dict | {} | 프린터 이름 → 중앙의 '드라이버 창 열기'(C-7)로 고른 설정 — 줄이 없는 프린터만 (줄을 새로 만들지 않는다). 중앙의 지시로 그 프린터에 뽑을 때만 쓴다 |
+| `central_emergency` | dict | {} | 비상용 줄 묶음 {rev, kinds, printers} — 넘기기만 하는 PC 가 중앙에서 받은 중앙 PC 프린터 설정 사본 (`app/emergency.py`). 프로그램이 저장 |
+| `central_emergency_choice` | dict | {} | 이 PC 의 프린터 → 비상용으로 고른 종류 (한 드라이버에 종류가 여럿일 때 화면에서). 비상이 끝나면 잊는다 |
+| `fake_printers` | bool | false | 가짜 프린터 (부하 시험, 중앙제어 탭) — 켜 두면 다시 켜도 가짜. **행사 중에는 끌 것** ('완료' 인데 안 나온다) |
+| `fake_print_seconds` | str | `"20-25"` | 가짜 프린터의 한 장 시간(초) — `"20-25"`(그 사이 아무 값) 또는 `"22"`. 화면에는 없고 손으로 적는다 |
+| `fake_fault_rate` | float | 0.05 | 가짜 프린터에서 45초 '용지 없음'에 걸리는 장의 비율. 화면에는 없고 손으로 적는다 |
 
 저장은 임시 파일 + `os.replace`로 원자적입니다 (키오스크 PC의 전원 차단 대비).
 
@@ -316,7 +358,11 @@ exe 옆 폴더에 쓸 수 없으면(Program Files·네트워크 드라이브) `%
 
 ## 8. 테스트
 
-`tests/`는 모두 stdlib unittest이며 Windows 없이 돌아갑니다.
+`tests/`는 모두 stdlib unittest입니다 — 전부: `python -m unittest discover -s tests -t .` (Windows, `build_venv`).
+가짜 중앙·가짜 프린터로 돌고, 진짜 인쇄·관리자 창은 띄우지 않습니다. `app.api`·`app.printing`을 부르는 시험(아래 †)은
+FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥니다. 시험표: `tests/kind_rules.json`(종류·줄 고르기 — 중앙
+`backend/tests/kind_rules.json`과 같다), `tests/contract.json`(약속 — 중앙 저장소 `contract/contract.json`의 사본),
+`tests/golden_standalone.json`(단독 동작 정답).
 
 | 파일 | 대상 |
 |---|---|
@@ -329,11 +375,38 @@ exe 옆 폴더에 쓸 수 없으면(Program Files·네트워크 드라이브) `%
 | `test_touch.py` | 마우스 메시지가 터치에서 왔는지 판정(터치·펜·마우스 구분), 비Windows에서 무동작 |
 | `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류) |
 | `test_netutil.py` | 내부 IP 폴백 |
-| `test_central.py` | 중앙제어 — 가짜 중앙·가짜 프린터로 연결 번호 → 토큰 저장 → 신호, 저장된 토큰은 번호 생략, 해제(401)되면 다시 번호, 인쇄·시험 인쇄 지시와 결과 보고, 끊김 뒤 재연결, 사이트 카드 전달(연결 안 됨/거절 구분), 용지만 바꾼 DEVMODE |
 | `test_entry.py` | argv0 정규화, error.log 회전, 중복 실행 감지 |
+| `test_diag.py` | 기동 진단 — 로그 폴더 폴백, startup.log 단계·회전, error.log 회전·stderr Tee, 스플래시 내리기, 8.3 짧은 이름의 Tcl/Tk 경로 |
 | `test_changelog.py` | 릴리스 노트 파서·형태 |
+| `test_routing.py` † | 요청 → 프린터 줄 (용지 크기 먼저, 겹치면 이름, 엇갈리면 이름 + 경고) — `kind_rules.json`, 줄 별칭의 다른 이름 |
+| `test_infopage.py` | 프린터 줄 [시험] 한 장의 내용 |
+| `test_standalone_golden.py` † | 단독(중앙제어 꺼짐) 동작의 정답 — 사이트가 받는 답·job_id·고른 프린터·문서 이름을 `golden_standalone.json`에 고정 (일부러 바꾸면 `GOLDEN_UPDATE=1`) |
+| `test_central.py` | 중앙제어 — 가짜 중앙·가짜 프린터로 연결 번호 → 토큰 저장 → 신호, 저장된 토큰은 번호 생략, 해제(401)되면 다시 번호, 인쇄·시험 인쇄 지시와 결과 보고, 끊김 뒤 재연결, 사이트 카드 전달(연결 안 됨/거절 구분), 용지만 바꾼 DEVMODE |
+| `test_central_roles.py` † | 프린터 위치 — 이 PC 에(대행) / 중앙 PC 에(넘기기만) |
+| `test_join_key_link.py` | 연결 키(숫자 4자리) — 짝 맞추기(키는 안 보냄), 여럿이 들리면 차례로, 겹치는 이름은 중앙이 정함 |
+| `test_link_states.py` | 화면 상태와 거절 이유 (틀린 키·연결 해제됨·닿지 않음), 신호의 `failed` |
+| `test_identity.py` † | PC 신원 (B6) — DPAPI 로 감춘 토큰·키, 기기 지문, 모르는 중앙·가짜 중앙에 키·토큰을 넘기지 않음 |
+| `test_contract.py` † | 중앙·코어닷프린트·포토 사이트 사이의 약속(`contract.json`) — 값과 순서, 옆 폴더에 중앙 저장소가 있으면 두 사본이 같은지 |
+| `test_papers_trim.py` | 신호에 용지 목록을 바뀔 때만 (D1-9, 중앙 기능 `papers-kept`) |
+| `test_row_settings.py` | 중앙이 정한 프린터 설정을 줄에 적고 새 중앙에 알림 (B4), 다른 중앙의 키로 바꾸기 전 점검 |
+| `test_image_cache.py` | 넘긴 장의 그림으로 다시 받지 않고 뽑기 (D1-8 — probe, 410 이면 안 뽑음) |
+| `test_ack_journal.py` | 뽑기 전 ack(409 면 버림), 디스크 지시 일지(끝냄·실패·넘기는 중·'빼 달라'), 실패 단계 |
+| `test_outbox.py` † | 보낼 줄 — 받았는지 모를 때·넘기기만 하는 PC 가 닿지 않을 때 들고 있다 다시 보냄 |
+| `test_ledger.py` † | 기록 한 폴더 (D1-5) — `commands.json`, 바로 보낸 장도 디스크에, 중앙 번호로 찾기 |
+| `test_direct_print_flow.py` † | 받았을 수도 있는 장 → 직접 뽑음 → 다시 켜져도 '빼 달라' 까지 한 흐름 |
+| `test_reanalysis.py` † | 다시 분석 (2.10.5) — 누락·두 장이 숨어 있던 곳 |
+| `test_review_d1.py` | 중앙 개편 D1 끝 검토에서 찾은 것 (일지 합치기, 중앙이 바뀌면 기능 목록을 지움 등) |
+| `test_giveback.py` † | 정리하고 끄기·돌려받기 (C-5) — 맞는 줄로만, 디스크에 적은 뒤 take, take 뒤 뽑기, 켤 때 이어서 |
+| `test_entrusted.py` † | 맡긴 장 되찾기 (C-6) — 그림 남기기, 중앙이 3분 안 닿으면 내놓기, 고른 장만 뽑고 '빼 달라' |
+| `test_emergency.py` † | 비상용 줄 (16-12) — 같은 드라이버의 프린터를 옮겨 꽂으면 켬, 중앙이 그 종류를 다시 뽑을 수 있으면 끔 |
+| `test_driver_dialog.py` | 중앙의 '드라이버 설정 창 열기' (C-7) — 인쇄 줄과 따로, 시간 상한, 줄 없는 프린터의 설정 |
+| `test_c_recheck.py` † | C 재검증 — 멈춤·다시 켬을 단계마다 넣어 본 것 (큐에 넣은 채 꺼진 돌려받은 장 등) |
+| `test_central_host.py` | 이 PC 를 중앙으로 — 받기(크기·해시)·띄우기·지켜보기·다시 띄우기·끄기 (가짜 서버·가짜 프로세스, 게시 안 함) |
+| `test_fake_printers.py` | 가짜 프린터 (부하 시험) — 걸리는 시간·'용지 없음'·신호 mode simulate |
+| `test_firewall.py` | [방화벽 허용] — 넘기는 PowerShell·'아니요' 처리 (관리자 창은 가짜), 상태 읽기는 진짜 |
+| `test_chrome_policy.py` | [크롬 허용 미리 하기] — 넘기는 PowerShell·'아니요'·다시 읽어 확인 (HKLM 은 가짜, HKCU 는 시험용 키에 진짜로) |
 
-win32·PIL 경로(`printing`, `autostart`, `compose`, `api`, `gui`)는 자동 테스트가 없습니다.
+win32·PIL 경로(`printing`의 실제 인쇄, `autostart`, `compose`, `gui`)는 자동 테스트가 없습니다 (`api`는 `printing`을 가짜로 바꿔 시험한다).
 릴리스 전 공개 repo `docs/smoke-test.md`의 체크리스트를 Windows 실기에서 수행합니다.
 
 ### CI (`.github/workflows/ci.yml`)

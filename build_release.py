@@ -121,8 +121,6 @@ def build_exe():
         "--include-package=python_multipart",
         "--include-module=win32print",
         "--include-module=win32ui",
-        "--include-module=win32api",
-        "--include-module=win32con",
         "--include-module=win32crypt",   # DPAPI — 빠지면 토큰 · 연결 키가 조용히 평문으로 남는다 (다시 점검의 보안 리뷰)
         "--include-module=pywintypes",
         "--include-package=app",

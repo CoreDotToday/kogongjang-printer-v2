@@ -41,9 +41,6 @@ TAKING_GIVE_UP = 30 * 60.0
 RESOLVE_EVERY = 15.0
 #: 이번 실행 — 이 PC 의 인쇄 큐는 메모리에만 있다. 지난 실행에 큐에 넣은 장은 켤 때 recover_local 이 본다 (C 재검증)
 RUN_ID = uuid.uuid4().hex
-#: 창을 닫는 중 X 를 한 번 더 — 정리(돌려받기)를 다음 장에서 멈춘다 (C 재검증: 멈출 길이 없어, 닫는 사이 돌려받은 장이 큐에서
-#: 취소된 채 '이 PC 에서 뽑음' 으로 남았다)
-EXIT_NOW = threading.Event()
 _STARTED = time.monotonic()
 _first_try = {}   # 열쇠 → 이번 실행에서 '가져감' 의 끝을 처음 물은 때 (TAKING_GIVE_UP 은 이번 실행에서 잰다)
 
@@ -443,23 +440,6 @@ def leave(link, box, progress=None, stop_when=None):
 
 
 _turning_off = threading.Lock()
-
-
-def leave_for_exit(link, box, progress=None):
-    """창을 닫을 때(X) — 중앙제어 켜짐 설정은 그대로 두고(다음에 켜면 이어서) 정리하고 끈다 (사용자 결정 2026-10-22, 16-3 #6).
-    돌려받은 장은 이 PC 의 큐에 넣는다 — 부르는 쪽(화면)이 큐가 다 뽑을 때까지 기다린 뒤 닫는다 (pending_local · before_exit)."""
-    with _turning_off:
-        summary = None
-        if link.can_leave():
-            try:
-                summary = leave(link, box, progress, stop_when=EXIT_NOW.is_set)
-            except Exception:
-                logger.exception("[중앙제어] 창을 닫으며 정리하다 예외")
-        try:
-            link.stop(timeout=3.0)
-        except Exception:   # 끊기가 틀어져도 창은 닫힌다 (부르는 쪽이 닫기를 예약한다 — 예전엔 '정리 중' 에 머물렀다)
-            logger.exception("[중앙제어] 창을 닫으며 연결을 끊다 예외")
-        return summary
 
 
 def turn_off(link, box, progress=None):

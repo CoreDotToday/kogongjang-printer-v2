@@ -185,24 +185,6 @@ class TakeAnswerTest(_Base):
         self.assertEqual(self.printed, [(1, b"\x89PNG-card")])
 
 
-class SecondCloseTest(_Base):
-    def test_the_exit_flag_stops_giving_back_at_the_next_card(self):
-        central = FakeCentral([card(1), card(2), card(3)])
-        self.link.client = central
-
-        def take(no):
-            giveback.EXIT_NOW.set()                                             # 첫 장을 가져가는 사이 X 를 한 번 더
-            return "taken"
-        central.take = take
-        try:
-            with mock.patch.object(self.link, "stop"):
-                giveback.leave_for_exit(self.link, self.box)
-        finally:
-            giveback.EXIT_NOW.clear()
-        self.assertEqual([n for n, _ in self.printed], [1])
-        self.assertEqual(sum(1 for c in central.calls if c[0] == "return/take"), 1)
-
-
 # ---- 돌연변이 시험에서 남은 빈틈 (tools/mutate_c.py G2 · G3 · G7 · G8 · G9 · G13 · E5 · O2) ----------------------
 import threading  # noqa: E402
 import time  # noqa: E402

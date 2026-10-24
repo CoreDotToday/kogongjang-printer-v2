@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """kiosk 모듈 — subprocess를 mock해 핸들 관리 로직만 검증 (Chrome 불필요)."""
 import os
-import subprocess
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from app import kiosk
@@ -134,39 +134,29 @@ class ExtraArgsTest(unittest.TestCase):
             ["--User-Data-Dir=C:\\x", "--force-device-scale-factor=2", "--user-data-dir"])
 
 
-@unittest.skipUnless(os.name == "nt", "Windows 전용 — PowerShell·표준 핸들")
+@unittest.skipUnless(os.name == "nt", "Windows 전용 — WMI")
 class KillByProfileDirTest(unittest.TestCase):
-    """_kill_by_profile_dir의 PowerShell 호출 (v2.9.0 회귀: [WinError 6] 핸들이 잘못되었습니다)."""
+    """키오스크 크롬 정리 — 윈도우 관리 정보(WMI)를 이 프로그램 안에서 읽고 끈다. PowerShell 은 띄우지 않는다
+    (서명 없는 프로그램의 숨긴 PowerShell 은 디펜더가 의심한다 — 2026-10-24)."""
 
-    def test_passes_devnull_stdin_and_parses_count(self):
-        result = mock.MagicMock(stdout="2\n")
-        with mock.patch.object(kiosk.subprocess, "run", return_value=result) as run:
-            self.assertEqual(kiosk._kill_by_profile_dir(), 2)
-        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+    def test_only_the_kiosk_profiles_chrome_is_stopped(self):
+        rows = [SimpleNamespace(ProcessId=11, CommandLine=r'chrome.exe --user-data-dir="C:\x\coredotkiosk\ChromeData"'),
+                SimpleNamespace(ProcessId=12, CommandLine="chrome.exe --profile-directory=Default"),   # 사람이 쓰는 크롬
+                SimpleNamespace(ProcessId=13, CommandLine=None)]
+        wmi = mock.MagicMock()
+        wmi.ExecQuery.return_value = rows
+        with mock.patch("win32com.client.GetObject", return_value=wmi), \
+                mock.patch.object(kiosk.os, "kill") as kill:
+            self.assertEqual(kiosk._kill_by_profile_dir(), 1)
+        kill.assert_called_once_with(11, kiosk.signal.SIGTERM)
 
-    def test_runs_with_invalid_stdin_handle(self):
-        """콘솔 없이 뜬 exe(더블클릭·자동 실행)를 재현 — 표준 입력 핸들이 무효여도 정리가 동작해야 한다.
-
-        실제 PowerShell을 띄운다. 어떤 Chrome도 닫지 않도록 식별자를 존재하지 않는 값으로 바꾼다.
-        """
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
-        kernel32.GetStdHandle.restype = wintypes.HANDLE
-        kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
-        std_input = 0xFFFFFFF6          # STD_INPUT_HANDLE (-10)
-        bogus = 0x0FFFFFFC              # NULL은 아니지만 열려 있지 않은 핸들 값
-
-        original = kernel32.GetStdHandle(std_input)
-        kernel32.SetStdHandle(std_input, bogus)
-        try:
-            with mock.patch.object(kiosk, "PROFILE_DIR_NAME", "CoreDotKioskTest-no-such-profile"):
-                with self.assertNoLogs(kiosk.logger, level="WARNING"):
-                    self.assertEqual(kiosk._kill_by_profile_dir(), 0)
-        finally:
-            kernel32.SetStdHandle(std_input, original)
+    def test_the_real_scan_runs_without_starting_another_program(self):
+        """진짜 WMI 로 찾는다 — 어떤 크롬도 닫지 않도록 없는 식별자로."""
+        with mock.patch.object(kiosk.subprocess, "run", side_effect=AssertionError("PowerShell 을 띄우지 않는다")), \
+                mock.patch.object(kiosk.subprocess, "Popen", side_effect=AssertionError("PowerShell 을 띄우지 않는다")), \
+                mock.patch.object(kiosk, "PROFILE_DIR_NAME", "CoreDotKioskTest-no-such-profile"):
+            with self.assertNoLogs(kiosk.logger, level="WARNING"):
+                self.assertEqual(kiosk._kill_by_profile_dir(), 0)
 
 
 if __name__ == "__main__":

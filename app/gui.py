@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, chrome_policy, devmode, diag, emergency, entrusted, fake_printers
+from . import aliases, autostart, central, central_host, devmode, diag, emergency, entrusted, fake_printers
 from . import firewall
 from . import giveback, infopage
 from . import kiosk, touch
@@ -40,6 +40,13 @@ logger = logging.getLogger(__name__)
 LAMP_COLORS = {True: "#4CAF50", False: "#f44336", None: "gray"}
 CONNECTION_TEXT = {True: "연결됨", False: "미연결", None: ""}
 STATUS_SEP = "  ·  "          # 프린터 선택 목록의 "프린터 이름  ·  연결됨" 구분자
+
+# 크롬 142 부터 공개(HTTPS) 키오스크 사이트가 이 프로그램(localhost)을 부르면 크롬이 한 번 묻는다 — 화면에서 [허용] 하면 그 키오스크
+# 크롬(전용 프로필)이 기억한다. 이 프로그램은 크롬 정책을 쓰지 않는다 (관리자 권한 변경은 디펜더가 막았다 — 2026-10-24)
+CHROME_LOCAL_NETWORK_HINT = (
+    "키오스크 화면에서 처음 인쇄할 때 크롬이 '로컬 네트워크의 기기 찾기 · 연결' 을 물으면 [허용] 을 누르세요 — 이 키오스크 크롬이 "
+    "기억합니다. 실수로 [차단] 했으면 주소창 왼쪽 아이콘 → 사이트 설정에서 '로컬 네트워크' 를 허용으로 바꾸세요 (안 하면 사이트의 "
+    "인쇄가 이 프로그램으로 오지 않습니다).")
 
 MAX_LOG_LINES = 1000          # GUI 로그 최대 줄 수 (링 버퍼)
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
@@ -658,13 +665,16 @@ class PrinterAPILauncher:
             font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left')
         self.central_here_hint.pack(padx=10, pady=(0, 6), anchor='w')
 
-        # 방화벽 — 처음 뜨는 '액세스 허용' 에서 [취소] 를 누르면 다른 키오스크 PC 가 조용히 못 붙는다. 버튼 + [예] 한 번으로 (B6)
+        # 방화벽 — 읽기만 한다. 윈도우가 처음 묻는 '액세스 허용' 에서 [허용] 하면 되고, [취소] 했거나 지금 네트워크(공용)를 체크하지
+        # 않았으면 무엇을 누를지 보인다. 예전 [방화벽 허용] 버튼(관리자 PowerShell)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24)
         row_fw = ctk.CTkFrame(frame, fg_color="transparent")
         row_fw.pack(fill='x', padx=10, pady=(0, 6))
-        ctk.CTkButton(row_fw, text="방화벽 허용", command=self._allow_firewall, font=font,
-                      fg_color="#2196F3", hover_color="#42A5F5", width=110, corner_radius=6).pack(side='left')
+        ctk.CTkButton(row_fw, text="방화벽 설정 열기", command=self._open_firewall_settings, font=font,
+                      fg_color="#2196F3", hover_color="#42A5F5", width=120, corner_radius=6).pack(side='left')
+        ctk.CTkButton(row_fw, text="다시 확인", command=self._refresh_firewall_status, font=font,
+                      fg_color="#607D8B", hover_color="#78909C", width=80, corner_radius=6).pack(side='left', padx=(6, 0))
         self.firewall_label = ctk.CTkLabel(row_fw, text="방화벽 확인 중…", font=ctk.CTkFont(family="맑은 고딕", size=11),
-                                           text_color="gray", wraplength=460, justify='left')
+                                           text_color="gray", wraplength=400, justify='left')
         self.firewall_label.pack(side='left', padx=(8, 0))
         self._refresh_firewall_status()
 
@@ -803,11 +813,8 @@ class PrinterAPILauncher:
         self._apply_fake_printers()
         self._append_log("가짜 프린터를 켰습니다 — 이 PC 는 인쇄하지 않습니다\n" if on else "가짜 프린터를 껐습니다 — 진짜로 인쇄합니다\n")
 
-    def _firewall_ports(self):
-        return [self.config.port, central_host.CENTRAL_PORT], [central.DISCOVERY_PORT]
-
     def _refresh_firewall_status(self):
-        """방화벽 상태를 뒤에서 읽어 버튼 옆에 (관리자 권한 없이 읽는다 · 1~2초)."""
+        """방화벽 상태를 뒤에서 읽어 버튼 옆에 (읽기만 — 관리자 권한 · 다른 프로그램 없이, 윈도우 방화벽 COM)."""
         folder = os.path.dirname(os.path.abspath(self.config.path))
 
         def work():
@@ -817,38 +824,16 @@ class PrinterAPILauncher:
         threading.Thread(target=work, daemon=True, name="firewall-status").start()
 
     def _show_firewall_status(self, state):
-        if state is None:
-            text, color = "방화벽 상태를 읽지 못했습니다 — 다른 PC 가 이 PC 에 붙지 못하면 [방화벽 허용] 을 누르세요", "gray"
-        elif state["block"]:
-            text, color = (f"막는 규칙 {state['block']}개 — 처음 뜬 '액세스 허용' 에서 [취소] 를 누른 흔적입니다. [방화벽 허용] 을 "
-                           "눌러 [예] 하세요 (안 하면 다른 키오스크 PC 가 이 PC 에 붙지 못합니다)"), "#f44336"
-        elif state["allow"]:
-            text, color = "방화벽 허용됨 — 다른 키오스크 PC 가 이 PC(이 프로그램 · 중앙)에 닿습니다", "#4CAF50"
-        else:
-            text, color = ("이 PC 를 중앙으로 쓰거나 다른 PC 가 이 PC 에 붙어야 하면 [방화벽 허용] 을 눌러 [예] 하세요 "
-                           "(윈도우가 처음 물을 때 [허용] 을 눌렀다면 이미 됩니다)"), "gray"
+        text, color = firewall.words(state, hosting=self.central_here_var.get())
         try:
             self.firewall_label.configure(text=text, text_color=color)
         except (AttributeError, tk.TclError):
             pass
 
-    def _allow_firewall(self):
-        tcp, udp = self._firewall_ports()
-        if not messagebox.askyesno(
-                "방화벽 허용",
-                "다른 키오스크 PC 가 이 PC 의 중앙 · 이 프로그램에 닿게 윈도우 방화벽을 엽니다 "
-                f"(TCP {', '.join(map(str, tcp))} · UDP {', '.join(map(str, udp))}, 모든 네트워크).\n"
-                "처음 뜬 '액세스 허용' 에서 [취소] 를 눌러 생긴 막는 규칙도 지웁니다.\n\n"
-                "다음에 윈도우가 '이 앱이 디바이스를 변경하도록 허용하시겠어요?' 를 물으면 [예] 를 누르세요."):
-            return
-        folder = os.path.dirname(os.path.abspath(self.config.path))
-        self.firewall_label.configure(text="방화벽 여는 중… (윈도우가 [예] 를 물으면 누르세요)", text_color="gray")
-
-        def work():
-            # 뒤에서 — UAC 창과 스크립트가 도는 동안 창이 '응답 없음' 이 되지 않게 (그때 창을 닫으면 키오스크 중계까지 꺼졌다)
-            self._post_central_event("firewall_done", firewall.allow(folder, tcp, udp))
-
-        threading.Thread(target=work, daemon=True, name="firewall-allow").start()
+    def _open_firewall_settings(self):
+        if not firewall.open_settings():
+            messagebox.showwarning("방화벽 설정", "윈도우 방화벽 설정 창을 열지 못했습니다 — 시작 메뉴에서 '방화벽' 을 찾아 "
+                                                 "'앱이 방화벽을 통과하도록 허용' 을 여세요.")
 
     def _open_central_dashboard(self):
         webbrowser.open(self.central_host.dashboard_url if self.central_host else
@@ -1226,13 +1211,6 @@ class PrinterAPILauncher:
             self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름
         elif kind == "firewall":
             self._show_firewall_status(value)
-        elif kind == "firewall_done":
-            ok, message = value
-            self._append_log(f"방화벽 허용: {message}\n")
-            (messagebox.showinfo if ok else messagebox.showwarning)("방화벽 허용", message)
-            self._refresh_firewall_status()
-        elif kind == "chrome_done":
-            self._chrome_policy_done(*value)
         elif kind == "here":
             state, message = value
             colors = {"running": "#4CAF50", "failed": "#f44336", "restarting": "#FFC107", "off": "gray"}
@@ -1248,6 +1226,8 @@ class PrinterAPILauncher:
                 self.central_here_hint.configure(
                     text=f"중앙이 켜져 있습니다 — 대시보드 http://localhost:{central_host.CENTRAL_PORT}. "
                          "다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.", text_color="gray")
+                # 중앙이 처음 받기를 열 때 윈도우가 '액세스 허용' 을 묻는다 — 누른 뒤의 상태를 보인다
+                self.root.after(15000, self._refresh_firewall_status)
         elif kind == "rows":
             for row in self._printer_rows:    # 중앙이 줄에 적어 준 종류를 줄 옆에 보인다
                 self._refresh_row_summary(row)
@@ -1258,18 +1238,11 @@ class PrinterAPILauncher:
         # 키오스크 설정 프레임
         kiosk_frame = create_labeled_frame(parent, "키오스크 설정")
         kiosk_frame.pack(fill='x', padx=10, pady=5)
-        # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 '로컬 네트워크' 허용 창을 띄운다 — 버튼 하나로 미리 (B6)
-        chrome_row = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        chrome_row.pack(fill='x', padx=10, pady=(6, 0))
-        ctk.CTkButton(
-            chrome_row, text="크롬 허용 미리 하기", command=self._allow_chrome_local_network,
-            font=ctk.CTkFont(family="맑은 고딕", size=12), fg_color="#2196F3", hover_color="#42A5F5", width=150,
-            corner_radius=6).pack(side='left', padx=5)
-        self.chrome_policy_label = ctk.CTkLabel(
-            chrome_row, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=440,
-            justify='left')
-        self.chrome_policy_label.pack(side='left', padx=(8, 0))
-        self._refresh_chrome_policy_status()
+        # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 크롬이 '로컬 네트워크' 허용을 한 번 묻는다 — 화면에서 [허용].
+        # 예전 [크롬 허용 미리 하기] 버튼(관리자로 크롬 정책 기록)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24, 사용자 결정)
+        ctk.CTkLabel(
+            kiosk_frame, text=CHROME_LOCAL_NETWORK_HINT, font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray",
+            wraplength=600, justify='left').pack(fill='x', padx=15, pady=(6, 0), anchor='w')
 
         kiosk_url_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
         kiosk_url_frame.pack(fill='x', padx=10, pady=8)
@@ -1688,7 +1661,6 @@ class PrinterAPILauncher:
             self.kiosk_url_var.set(kiosk_url)
         self.kiosk_auto_open_var.set(self.config.get("kiosk_auto_open", False))
         self.kiosk_zoom_var.set(str(self.config.get("kiosk_zoom", 100)))
-        self._refresh_chrome_policy_status()   # 저장된 키오스크 주소로 '미리 허용' 상태를 다시 본다
         saved_args = self.config.get("saved_kiosk_args", [])
         # 기본 옵션(--disable-direct-composition 등)은 목록에 늘 따로 붙는다 — 설정에는 사용자가 저장한 것만
         self._saved_kiosk_args = ([a for a in saved_args if isinstance(a, str) and not kiosk.is_builtin_saved_arg(a)]
@@ -1728,14 +1700,20 @@ class PrinterAPILauncher:
         # 현재 선택을 모듈 상태에 반영
         set_selected_printer(self.selected_printer.get())
 
-        # 자동 실행 상태 반영. exe가 이동·이름 변경됐으면 레지스트리 경로를 현재 exe로 갱신
+        # 자동 실행 상태 반영. exe 를 옮겼거나 이름이 바뀌어 등록된 경로가 이 exe 가 아니면 — 묻고 바꾼다. 예전엔 켤 때 말없이
+        # 고쳐 썼다 (윈도우 시작 프로그램을 몰래 바꾸는 모양 — 2026-10-24 디펜더 일과 함께 정리)
         self.auto_start_var.set(auto_start and autostart.is_auto_start_enabled())
         if self.auto_start_var.get():
-            updated, error = autostart.ensure_current_path()
-            if updated:
-                self._append_log("자동 실행 경로를 현재 실행 파일로 갱신했습니다.\n")
-            elif error:
-                self._append_log(f"자동 실행 경로 갱신 실패: {error}\n")
+            current, wanted = autostart.registered_command(), autostart.expected_command()
+            if current and current != wanted:
+                if messagebox.askyesno(
+                        "Windows 시작 시 자동 실행",
+                        f"Windows 를 켤 때 다른 위치의 이 프로그램이 켜지게 되어 있습니다:\n\n{current}\n\n"
+                        f"지금 이 파일로 바꿀까요?\n\n{wanted}"):
+                    ok, error = autostart.set_auto_start(True)
+                    self._append_log("자동 실행을 이 실행 파일로 바꿨습니다.\n" if ok else f"자동 실행을 바꾸지 못했습니다: {error}\n")
+                else:
+                    self._append_log("자동 실행은 그대로 둡니다 — Windows 를 켜면 다른 위치의 프로그램이 켜집니다.\n")
         self._update_auto_start_info()
 
         # 자동 실행이면 서버 자동 시작
@@ -1821,7 +1799,6 @@ class PrinterAPILauncher:
 
         self._update_kiosk_url_menu()
         self._append_log(f"키오스크 URL 저장됨: {url}\n")
-        self._refresh_chrome_policy_status()   # 새 주소면 '미리 허용' 을 다시 해야 한다고 보인다
 
     def _delete_kiosk_url(self):
         """현재 선택된 URL을 저장 목록에서 삭제"""
@@ -2462,75 +2439,6 @@ class PrinterAPILauncher:
         """키오스크 자동 열기 체크박스 변경 시 호출"""
         self.config.set("kiosk_auto_open", self.kiosk_auto_open_var.get())
 
-    def _refresh_chrome_policy_status(self):
-        try:
-            machine, user = chrome_policy.describe()
-        except Exception:
-            machine, user = [], []
-        wanted = chrome_policy.origins([self.kiosk_url_var.get(), *self._saved_urls])
-        state, where = chrome_policy.effective(machine, user, wanted)
-        if state == "ok":
-            text, color = f"미리 허용됨 ({where}) — 키오스크 화면에서 크롬이 묻지 않습니다", "#4CAF50"
-        elif state == "machine-other":
-            # 크롬은 이 PC 전체 목록이 있으면 이 사용자 목록을 보지 않는다 — 예전엔 이때도 초록이었다 (다시 점검의 리뷰)
-            text, color = ("이 PC 전체 설정에 다른 사이트만 있어 크롬이 그것만 봅니다 — 버튼을 눌러 윈도우의 [예] 를 누르세요 "
-                           "(이 사용자 범위로는 안 됩니다)"), "#f44336"
-        else:
-            text, color = ("처음 키오스크를 열면 크롬이 '로컬 네트워크의 기기 찾기 · 연결' 을 물을 수 있습니다 — 이 버튼으로 "
-                           "미리 허용하거나, 화면에서 [허용] 을 누르세요 (안 하면 사이트의 인쇄가 이 프로그램으로 오지 않습니다)"), "gray"
-        try:
-            self.chrome_policy_label.configure(text=text, text_color=color)
-        except (AttributeError, tk.TclError):
-            pass
-
-    def _allow_chrome_local_network(self):
-        """키오스크 사이트 주소를 크롬 정책에 넣는다 — 이 사용자(바로) + 이 PC 전체(윈도우가 [예] 를 묻는다)."""
-        wanted = chrome_policy.origins([self.kiosk_url_var.get(), *self._saved_urls])
-        if not wanted:
-            messagebox.showinfo("크롬 허용 미리 하기", "키오스크 사이트 주소(https://…)를 위 URL 칸에 넣고 [저장] 한 뒤 누르세요.")
-            return
-        if not messagebox.askyesno(
-                "크롬 허용 미리 하기",
-                "키오스크 사이트가 이 프로그램으로 인쇄를 보낼 때 크롬이 묻는 '로컬 네트워크의 기기 찾기 · 연결' 을 미리 허용해 둡니다:\n\n"
-                + "\n".join(wanted)
-                + "\n\n다음에 윈도우가 '이 앱이 디바이스를 변경하도록 허용하시겠어요?' 를 물으면 [예] 를 누르세요."):
-            return
-        user_ok = True
-        try:
-            chrome_policy.write_user(wanted)
-        except Exception as e:
-            user_ok = False
-            logger.warning("크롬 허용을 이 사용자 범위에 넣지 못했습니다: %s", e)
-
-        def work():
-            # 뒤에서 — UAC 창이 떠 있는 동안 창이 '응답 없음' 이 되지 않게
-            ok, message = chrome_policy.write_machine(wanted)
-            self._post_central_event("chrome_done", (ok, message, user_ok, wanted))
-
-        threading.Thread(target=work, daemon=True, name="chrome-policy").start()
-
-    def _chrome_policy_done(self, ok, message, user_ok, wanted):
-        self._refresh_chrome_policy_status()
-        self._append_log(f"크롬 허용 미리 하기: {', '.join(wanted)} — {message}\n")
-        if ok:
-            messagebox.showinfo("크롬 허용 미리 하기", f"{message}.\n\n키오스크 화면을 다시 열면 적용됩니다.")
-            return
-        try:
-            machine, user = chrome_policy.describe()
-        except Exception:
-            machine, user = [], []
-        state, _ = chrome_policy.effective(machine, user, wanted)
-        if state == "ok":
-            extra = "이 사용자 범위에는 넣었습니다 — 크롬이 그것을 읽습니다."
-        elif state == "machine-other":
-            extra = "이 PC 전체 설정에 다른 사이트가 있어 크롬이 그것만 봅니다 — 이 버튼을 다시 눌러 [예] 를 누르세요."
-        elif user_ok:
-            extra = "이 사용자 범위에는 넣었습니다 — 그것으로 되는 PC 도 있습니다."
-        else:
-            extra = "이 사용자 범위에도 넣지 못했습니다."
-        messagebox.showwarning("크롬 허용 미리 하기",
-                               f"{message}.\n\n{extra} 키오스크 화면에서 크롬이 계속 물으면 화면에서 [허용] 을 누르세요.")
-
     def _open_kiosk_chrome(self):
         """키오스크 모드로 크롬 열기"""
         url = self.kiosk_url_var.get().strip()
@@ -3094,42 +3002,23 @@ class PrinterAPILauncher:
         self.root.wait_window(dialog)
         return choice["value"]
 
-    LOCAL_WAIT_SECONDS = 300.0
+    #: 닫을 때 이 PC 에서 뽑는 장(중앙이 끊긴 사이 되찾은 장)이 윈도우로 넘어가기를 기다리는 상한 — 넘으면 남은 장은 다음에 켤 때.
+    #: 예전 300초 (돌려받기와 같이) — X 를 눌러도 몇 분 남아 작업 관리자로 끄게 됐다 (2026-10-24)
+    LOCAL_WAIT_SECONDS = 30.0
 
     def on_closing(self):
         """프로그램 종료 시 처리"""
         if getattr(self, "_closing_flow", "") == "leaving":
-            # 정리하고 끄는 중에 다시 X — 기다리지 않고 닫을지
-            if messagebox.askyesno("닫기", "정리하고 끄는 중입니다. 기다리지 않고 바로 닫을까요?\n\n"
-                                         "이 PC 에서 아직 안 나온 돌려받은 장은 다음에 켤 때 뽑습니다. 아직 돌려받지 못한 장은 "
-                                         "중앙이 2분 뒤 다시 맡습니다."):
-                # 정리 스레드를 다음 장에서 멈추고 잠깐 기다린다 — 닫는 사이 돌려받은 장이 큐에 들어가 취소되지 않게 (C 재검증).
-                # 못 멈췄어도 그 장은 켤 때 다시 뽑는다 (giveback.recover_local)
-                giveback.EXIT_NOW.set()
-                if giveback._turning_off.acquire(timeout=3.0):
-                    giveback._turning_off.release()
+            # 이 PC 에서 뽑는 장을 기다리는 중에 다시 X — 기다리지 않고 닫을지
+            if messagebox.askyesno("닫기", "이 PC 에서 뽑는 장이 나오기를 기다리는 중입니다. 기다리지 않고 바로 닫을까요?\n\n"
+                                         "아직 안 나온 장은 다음에 켤 때 뽑습니다."):
                 self._finish_closing()
             return
-        link = self.central_link
+        # 중앙제어가 켜져 있어도 X 는 바로 닫는다 (사용자 결정 2026-10-24: "창 닫으면 꺼지게"). 예전엔 닫기가 '정리하고 끄기' 라
+        # 아직 안 넘긴 이 PC 의 장을 돌려받아 다 뽑을 때까지(최대 6분) 창이 남아, 작업 관리자로 끄게 됐다. 이 PC 가 아직 받지 않은 장은
+        # 중앙에 그대로 — 이 PC 를 다시 켜면 이어서 뽑고, 그 전엔 대시보드에서 다른 프린터로 옮길 수 있다. 돌려받아 이 PC 에서 뽑는
+        # '정리하고 끄기' 는 [중앙제어 사용] 을 끌 때만 (`_on_central_enabled_changed` → giveback.turn_off)
         hosting = self.central_host and self.central_host.state not in ("off", "failed")
-        if link and not hosting and link.can_leave():
-            # 중앙제어가 켜진 채 닫는다 — 정리하고 끄기 (사용자 결정 2026-10-22): 아직 안 넘긴 이 PC 의 장을 돌려받아 이 PC 에서
-            # 뽑고, 넘긴 장의 끝을 알리고, 그 장들이 이 PC 의 큐에서 다 나온 뒤 닫는다. 켜짐 설정은 그대로 — 다음에 켜면 이어서
-            if self.is_running:
-                if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?\n\n"
-                                                 "중앙에 맡겨 둔, 아직 안 넘긴 이 PC 의 장을 돌려받아 이 PC 에서 뽑은 뒤 닫습니다."):
-                    return
-                self.stop_server()   # 새 장을 받지 않는다 — 정리하는 동안 사이트의 장이 중앙으로 새로 가지 않게
-            self._closing_flow = "leaving"
-            self._append_log("중앙제어를 정리하고 닫는 중 — 아직 안 넘긴 이 PC 의 장을 돌려받아 뽑은 뒤 닫습니다 (X 를 한 번 더 "
-                             "누르면 바로 닫음)\n")
-            from .api import _get_outbox
-
-            def run():
-                giveback.leave_for_exit(link, _get_outbox(), progress=lambda text: self._post_central_event("leave", text))
-                self._gui_calls.put(lambda: self._wait_local_then_close(time.monotonic() + self.LOCAL_WAIT_SECONDS))
-            threading.Thread(target=run, daemon=True, name="central-leave-exit").start()
-            return
         if hosting:
             # 이 PC 의 중앙이 돌고 있다 — 같이 끈다 (뒤에서 몰래 도는 프로그램이 없게). 창만 내릴 수도 있다
             choice = self._confirm_close_with_central()
@@ -3166,7 +3055,8 @@ class PrinterAPILauncher:
         if not left or time.monotonic() >= deadline:
             self._finish_closing()
             return
-        self.central_status_label.configure(text=f"중앙제어: 돌려받은 장 {left}장이 이 PC 에서 나오면 닫힙니다", text_color="#FFC107")
+        self.central_status_label.configure(text=f"이 PC 에서 뽑는 장 {left}장이 다 나오면 닫힙니다 (X 를 한 번 더 누르면 바로)",
+                                            text_color="#FFC107")
         self.root.after(500, lambda: self._wait_local_then_close(deadline))
 
     def _finish_closing(self):

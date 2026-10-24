@@ -8,6 +8,7 @@ terminate해도 실제 창은 남는다. 실행 전 기존 인스턴스를 먼�
 """
 import logging
 import os
+import signal
 import subprocess
 import tempfile
 
@@ -117,6 +118,27 @@ def _terminate_handle():
         return False
 
 
+def _kiosk_chrome_pids(marker=None):
+    """전용 프로필 디렉토리를 명령줄에 가진 chrome.exe 의 프로세스 번호들 — 윈도우 관리 정보(WMI)를 이 프로그램 안에서 읽는다.
+
+    예전엔 PowerShell 을 띄워 찾고 껐다 — 서명 없는 프로그램이 숨긴 PowerShell 을 띄우는 것은 디펜더가 의심하는 모양이라
+    (현장 시험 2026-10-24, 관리자 설정 변경과 함께 걸림) 다른 프로그램을 띄우지 않는다."""
+    import pythoncom
+    import win32com.client
+
+    marker = (marker or PROFILE_DIR_NAME).lower()
+    pythoncom.CoInitialize()
+    try:
+        wmi = win32com.client.GetObject("winmgmts:")
+        try:
+            rows = wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'chrome.exe'")
+            return [int(row.ProcessId) for row in rows if marker in str(row.CommandLine or "").lower()]
+        finally:
+            del wmi   # COM 객체를 CoUninitialize 전에 놓는다
+    finally:
+        pythoncom.CoUninitialize()
+
+
 def _kill_by_profile_dir():
     """전용 프로필 디렉토리를 명령줄에 가진 Chrome 프로세스를 모두 강제 종료 (Windows).
 
@@ -125,25 +147,19 @@ def _kill_by_profile_dir():
     """
     if os.name != "nt":
         return 0
-    marker = PROFILE_DIR_NAME
-    script = (
-        f"$p = Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
-        f"Where-Object {{ $_.CommandLine -like '*{marker}*' }}; "
-        f"$p | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; "
-        f"($p | Measure-Object).Count"
-    )
     try:
-        # stdin을 반드시 지정한다 — 콘솔 없이 뜬 exe(더블클릭·자동 실행)는 표준 입력 핸들이 무효라,
-        # 생략하면 subprocess가 그 핸들을 복제하다 [WinError 6]으로 실패해 PowerShell이 뜨지도 않는다.
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
-            creationflags=_no_window_flags(),
-        )
-        return int((result.stdout or "0").strip().splitlines()[-1] or 0)
+        pids = _kiosk_chrome_pids()
     except Exception as e:
         logger.warning("키오스크 프로세스 정리 실패: %s", e)
         return 0
+    killed = 0
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)   # 윈도우에서는 TerminateProcess
+            killed += 1
+        except OSError:
+            pass   # 그 사이 스스로 끝났다
+    return killed
 
 
 def open_kiosk(url, zoom=100, extra_args=""):

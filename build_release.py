@@ -123,6 +123,8 @@ def build_exe():
         "--include-module=win32ui",
         "--include-module=win32crypt",   # DPAPI — 빠지면 토큰 · 연결 키가 조용히 평문으로 남는다 (다시 점검의 보안 리뷰)
         "--include-module=pywintypes",
+        "--include-module=pythoncom",    # 방화벽 상태 · 키오스크 크롬 찾기를 COM 으로 — PowerShell 을 띄우지 않는다 (2026-10-24)
+        "--include-package=win32com",
         "--include-package=app",
         "--include-package=qrcode",
         # 번들 자산 (템플릿·배경·폰트)

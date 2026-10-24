@@ -255,16 +255,38 @@ class EndReviewTest(_Base):
 
 
 class CloseWindowTest(_Base):
-    """창을 닫을 때(X) 정리하고 끄기 (사용자 결정 2026-10-22) — 켜짐 설정은 그대로, 돌려받은 장은 이 PC 의 큐가 뽑을 때까지 기다리고,
-    그 전에 닫으면 다음에 켤 때 뽑는다."""
+    """창을 닫을 때(X) — 바로 닫는다 (사용자 결정 2026-10-24, 예전 2026-10-22 의 '정리하고 끄기' 대신). 이 PC 의 큐에 남은 돌려받은 장 ·
+    되찾은 장은 큐에서 빼 두었다가 다음에 켤 때 뽑는다."""
 
-    def test_closing_gives_back_even_though_the_link_stays_enabled(self):
-        self.link.config.set("central_enabled", True)                           # 닫아도 켜짐 그대로 (다음에 켜면 이어서)
-        self.link.client = FakeCentral([card(1)])
-        with mock.patch.object(self.link, "stop"):
-            summary = giveback.leave_for_exit(self.link, self.box)
-        self.assertEqual(summary["printed"], 1)                                 # 켜져 있어도 멈추지 않는다
-        self.assertTrue(self.link.config.get("central_enabled"))
+    def _window(self, pending=0):
+        from types import SimpleNamespace
+
+        from app import api, gui
+
+        window = SimpleNamespace(central_host=None, is_running=False, central_link=self.link, LOCAL_WAIT_SECONDS=30.0,
+                                 _finish_closing=mock.Mock(), _wait_local_then_close=mock.Mock(), _append_log=mock.Mock())
+        with mock.patch.object(api, "_get_outbox", return_value=self.box), \
+                mock.patch.object(giveback, "pending_local", return_value=pending), \
+                mock.patch.object(giveback, "leave") as leave, mock.patch.object(giveback, "turn_off") as turn_off:
+            gui.PrinterAPILauncher.on_closing(window)
+        return window, leave, turn_off
+
+    def test_closing_with_the_link_on_closes_at_once(self):
+        self.link.config.set("central_enabled", True)
+        self.link.client = FakeCentral([card(1)])                               # 이 PC 가 아직 받지 않은 장이 중앙에 있어도
+        window, leave, turn_off = self._window()
+        window._finish_closing.assert_called_once_with()                        # 기다리지 않고 닫는다 — 예전엔 돌려받아 다 뽑을 때까지 (최대 6분)
+        leave.assert_not_called()
+        turn_off.assert_not_called()
+        self.assertTrue(self.link.config.get("central_enabled"))               # 켜짐 그대로 — 다음에 켜면 이어서
+        self.assertEqual(self.link.client.calls, [])                            # 중앙에 '돌려받기' 를 묻지 않는다
+
+    def test_cards_this_pc_is_printing_get_a_short_wait(self):
+        window, leave, _ = self._window(pending=1)
+        window._finish_closing.assert_not_called()
+        window._wait_local_then_close.assert_called_once()                      # 상한 LOCAL_WAIT_SECONDS (30초) — 넘으면 다음에 켤 때
+        self.assertEqual(window._closing_flow, "leaving")
+        leave.assert_not_called()
 
     def test_a_returned_card_still_queued_here_is_kept_for_the_next_start(self):
         jobs = {"j1": {"status": "queued"}, "j2": {"status": "printing"}, "j3": {"status": "done"}}

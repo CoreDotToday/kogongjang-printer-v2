@@ -78,7 +78,7 @@ app/
   touch.py             터치 화면 보조 — 입력 칸 터치 시 Windows 터치 키보드 표시(ITipInvocation), 길게 누르기(오른쪽 클릭) 편집 메뉴
   usbport.py           USB 프린터 포트의 실제 연결 여부 (cfgmgr32 PnP 조회 — 스풀러는 뽑힌 프린터도 '정상'으로 보고함)
   autostart.py         [win32] HKCU Run 레지스트리 등록/해제, exe 경로 변경 시 자동 갱신
-  kiosk.py             Chrome 키오스크 실행/종료 (전용 프로필 디렉토리, PowerShell로 잔여 프로세스 정리)
+  kiosk.py             Chrome 키오스크 실행/종료 (전용 프로필 디렉토리, 남은 프로세스는 WMI 로 찾아 정리 — PowerShell 을 띄우지 않음)
   template.py          템플릿 JSON 로드·검증·저장·자산 탐색 (PIL 비의존 — WSL 테스트 가능)
   compose.py           PIL+qrcode 조판 렌더러 (텍스트 줄바꿈/축소, cover/contain 이미지, QR, EXIF 회전)
   api.py               FastAPI 엔드포인트, 사전 검증, 업로드 제한, 원격 제어 보호, GUI 선택 프린터 상태
@@ -94,14 +94,14 @@ app/
   outbox.py            보낼 줄 — 열쇠마다 한 기록(그림 .bin + 상태 .json): 받았는지 모를 때 들고 있다 다시 보냄, 중앙에 보낸 장·이 PC 에서 뽑은 장·돌려받기·맡긴 장
   ledger.py            중앙제어 기록 폴더 하나 — 보낼 줄 + 지시 일지 commands.json (설정 옆 → LOCALAPPDATA → 임시 폴더, 다른 후보 폴더의 기록은 모음)
   image_cache.py       중앙에 넘긴 장의 그림을 메모리에 잠시 (D1-8, 기능 image-cache) — 지시의 sha256 이 같으면 다시 받지 않고 뽑는다
-  giveback.py          정리하고 끄기·돌려받기 (C-5) — 끌 때 아직 안 넘긴 이 PC 의 장을 돌려받아 이 PC 의 맞는 줄로 뽑는다
+  giveback.py          정리하고 끄기·돌려받기 (C-5) — [중앙제어 사용] 을 끌 때 아직 안 넘긴 이 PC 의 장을 돌려받아 이 PC 의 맞는 줄로 뽑는다
   entrusted.py         맡긴 장 되찾기 (C-6) — 중앙에 보낸 장의 그림을 '나옴' 까지 남겨, 중앙에 3분 넘게 닿지 않으면 운영자가 골라 이 PC 에서 뽑는다
   emergency.py         비상용 줄 (16-12) — 넘기기만 하는 PC 가 중앙 PC 프린터 설정 사본을 들고 있다가, 중앙이 죽어 같은 드라이버의 프린터를 옮겨 꽂으면 켠다
   central_host.py      이 PC 를 중앙으로 — central.exe 받기(크기·SHA-256 확인)·띄우기(포트 8100)·지켜보기·다시 띄우기·끄기. 중앙을 띄우는 곳은 여기뿐
   fake_printers.py     가짜 프린터 (부하 시험) — 인쇄하지 않고 한 장 20~25초·가끔 '용지 없음' 을 흉내, '가짜 프린터 1·2' 를 더 알림. 신호 mode simulate
-  firewall.py          [방화벽 허용] — 관리자 [예] 한 번으로 이 프로그램·central.exe·포트를 열고 [취소] 로 생긴 막는 규칙을 지움
-  chrome_policy.py     [크롬 허용 미리 하기] — 키오스크 사이트 주소를 크롬 정책 LocalNetworkAccessAllowedForUrls 에 (HKCU 바로, HKLM 은 관리자 [예])
-  elevate.py           관리자로 한 번 실행 (ShellExecuteEx runas, PowerShell -EncodedCommand) — firewall·chrome_policy 가 쓴다
+  firewall.py          방화벽 상태 읽기만 — 이 프로그램·central.exe 가 허용인지 막힘인지 (COM HNetCfg.FwPolicy2), [방화벽 설정 열기] 는 윈도우 화면을 연다.
+                       바꾸지 않는다 (2026-10-24: 관리자 PowerShell 로 규칙을 바꾸던 [방화벽 허용] · 크롬 정책을 쓰던 [크롬 허용 미리 하기] ·
+                       elevate.py 를 걷음 — 다른 PC 의 디펜더가 '윈도우 설정 변경' 으로 보고 프로그램을 막았다. 허용은 윈도우 · 크롬이 띄우는 창의 [허용])
   changelog.py         릴리스 노트 데이터 (GUI 릴리스 노트 창이 읽음)
 assets/                번들 자산 — templates/*.json, backgrounds/*.png, fonts/*.ttf (exe에 포함)
 tests/                 unittest (가짜 중앙·가짜 프린터, 진짜 인쇄 없음) + 시험표 kind_rules.json·contract.json·golden_standalone.json
@@ -243,13 +243,17 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   `test-print` 는 프린터 이름을 찍은 식별용 한 장
 - 로그(`[중앙제어]`): 켜짐 · 중앙을 찾는 중/찾았습니다 · 연결 번호 · 연결 번호로 등록됨 · 연결됨 · 연결 끊김 · 지시 … 완료/실패 ·
   카드를 중앙으로 · 연결이 해제되었습니다 · 꺼짐. 서버를 켜기 전에도 보인다 (`server.attach_app_logging`)
-- **끄면 정리하고 끈다** (개편 C-5, `app/giveback.py`, 중앙 기능 `leave`): 새 장은 곧바로 이 PC 에서. 중앙이 알려 준 아직 프린터로 안 넘긴
+- **[중앙제어 사용] 을 끄면 정리하고 끈다** (개편 C-5, `app/giveback.py`, 중앙 기능 `leave`): 새 장은 곧바로 이 PC 에서. 중앙이 알려 준 아직 프린터로 안 넘긴
   이 PC 의 장 가운데 이 PC 의 줄로 뽑을 수 있는 장(용지 크기·이름 — 기본 프린터로는 안 보낸다)만 돌려받아(`/agents/{host}/leave` →
   `…/return/hold` → 그림을 디스크에 → `…/return/take`) 이 PC 에서 뽑고, 맞는 줄이 없는 장은 중앙에 남긴다. 이미 넘긴 장은 끝을 알린 뒤(`DRAIN_SECONDS` 60초 상한)
   끊는다 — 링크 스레드가 "나 간다"(`/agents/{host}/bye`)를 보내 중앙 대시보드에서 바로 '끊김'. **다른 PC 의 프린터로 옮겨 가는 장은 없다**
-  (중앙의 C-0: 장은 보낸 PC 의 프린터에만). 창을 닫을 때(X)도 같은 정리를 하고(켜짐 설정은 그대로 — 다음에 켜면 이어서) 돌려받은 장이
-  이 PC 의 큐를 떠날 때까지(최대 300초) 기다린다 — X 를 한 번 더 누르면 바로 닫는다 (이 PC 를 중앙으로 쓰는 중이면 정리 없이 그 중앙도
-  함께 끄는 예전 길). 넘기기만 하는 PC · 그 기능이 없는 중앙 · 끊긴 상태면 바로 끊는다 (넘기기만 하는 PC 는 끄기 전에 묻는다).
+  (중앙의 C-0: 장은 보낸 PC 의 프린터에만). 넘기기만 하는 PC · 그 기능이 없는 중앙 · 끊긴 상태면 바로 끊는다 (넘기기만 하는 PC 는
+  끄기 전에 묻는다).
+- **창을 닫으면(X) 바로 꺼진다** (사용자 결정 2026-10-24 — 예전엔 X 도 정리하고 끄기라 돌려받아 다 뽑을 때까지 최대 6분 창이 남아,
+  작업 관리자로 끄게 됐다): 돌려받지 않는다. 이 PC 가 아직 받지 않은 장은 중앙에 그대로 있다가 이 PC 를 다시 켜면 이어서 뽑고, 그 전엔
+  대시보드에서 다른 프린터로 옮길 수 있다 (켜짐 설정은 그대로). 중앙이 끊긴 사이 되찾아 이 PC 에서 뽑는 장이 큐에 있을 때만 그 장이
+  나오기를 `LOCAL_WAIT_SECONDS`(30초)까지 기다린다 — X 를 한 번 더 누르면 묻고 바로 닫는다. 이 PC 를 중앙으로 쓰는 중이면 그 중앙도
+  같이 끌지, 창만 내릴지 묻는다.
   끄고 바로 켜도 된다 — 켤 때마다 세대(`_gen`)를 올려 옛 스레드는 스스로 끝난다
 - **두 장 방지**: 중앙의 지시를 이 PC 의 큐(`jobs`)가 `QUEUE_WAIT_SECONDS`(25초) 안에 못 잡으면(앞 작업에 막힘)
   `jobs.cancel()` 로 빼고 실패로 알린다 — 빼지 않으면 중앙이 다른 프린터로 보낸 뒤 이 큐가 나중에 찍는다.
@@ -267,8 +271,10 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   기본 1칸, `+`로 최대 5칸까지 추가·`−`로 제거 (칸 수만큼 창 높이가 늘어남, 화면에 안 들어가면 추가를 막음). 칸마다 저장된 옵션 선택·저장·삭제.
   프로필 경로·확대율처럼 앱이 관리하는 옵션은 덮어쓸 수 없음 (종료 시 프로필 경로로 창을 찾기 때문)
 - Chrome은 같은 프로필로 두 번째 실행되면 기존 인스턴스에 넘기고 즉시 종료하므로, 실행 전 기존 인스턴스를
-  먼저 닫고, 종료 시에는 핸들과 무관하게 PowerShell(`Get-CimInstance Win32_Process`)로 프로필 경로를 가진
-  chrome.exe를 모두 정리
+  먼저 닫고, 종료 시에는 핸들과 무관하게 WMI(`Win32_Process`, 프로그램 안의 COM — PowerShell 을 띄우지 않는다)로 프로필 경로를
+  가진 chrome.exe를 모두 정리
+- 크롬 142 이상은 공개 사이트가 이 PC(localhost)를 부를 때 '로컬 네트워크 접근' 을 한 번 묻는다 — 키오스크를 처음 열 때 [허용].
+  (예전 [크롬 허용 미리 하기] 는 크롬 정책을 관리자 권한으로 써 걷었다 — 2026-10-24)
 
 ---
 
@@ -369,7 +375,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_config.py` | 기본값·영속화·손상 파일·포트 검증·원자 저장 |
 | `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain·작업별 드라이버 설정 전달 |
 | `test_template.py` | 스키마 검증·기본값·data/ 우선·경로 조작 방지·저장 라운드트립 |
-| `test_kiosk.py` | subprocess mock — 재실행 시 이전 핸들 종료, 죽은 핸들에도 프로필 정리. Windows에서는 무효 표준 입력 핸들(콘솔 없는 exe)로 실제 PowerShell 정리 호출 |
+| `test_kiosk.py` | subprocess mock — 재실행 시 이전 핸들 종료, 죽은 핸들에도 프로필 정리 (WMI 결과는 가짜, Windows 에선 진짜 WMI 조회도 — 다른 프로그램은 띄우지 않음) |
 | `test_aliases.py` | 프린터 줄 정리(형식 오류 무시, 첫 줄 유지)·요청 해석(별칭은 그 줄, 프린터 이름은 별칭 없는 줄 우선, 대소문자 무시)·검증(별칭 선택, 줄 이름 중복·실제 이름과 충돌) |
 | `test_devmode.py` | 설정 덩어리 헤더 해석·일관성·드라이버 일치 검사·base64. Windows에서는 Microsoft Print to PDF로 꺼내기→방향 변경→적용 왕복 |
 | `test_touch.py` | 마우스 메시지가 터치에서 왔는지 판정(터치·펜·마우스 구분), 비Windows에서 무동작 |
@@ -403,8 +409,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_c_recheck.py` † | C 재검증 — 멈춤·다시 켬을 단계마다 넣어 본 것 (큐에 넣은 채 꺼진 돌려받은 장 등) |
 | `test_central_host.py` | 이 PC 를 중앙으로 — 받기(크기·해시)·띄우기·지켜보기·다시 띄우기·끄기 (가짜 서버·가짜 프로세스, 게시 안 함) |
 | `test_fake_printers.py` | 가짜 프린터 (부하 시험) — 걸리는 시간·'용지 없음'·신호 mode simulate |
-| `test_firewall.py` | [방화벽 허용] — 넘기는 PowerShell·'아니요' 처리 (관리자 창은 가짜), 상태 읽기는 진짜 |
-| `test_chrome_policy.py` | [크롬 허용 미리 하기] — 넘기는 PowerShell·'아니요'·다시 읽어 확인 (HKLM 은 가짜, HKCU 는 시험용 키에 진짜로) |
+| `test_firewall.py` | 방화벽 상태 읽기 — 규칙으로 허용/막힘/없음, 화면 문구, 진짜 방화벽 읽기 (다른 프로그램을 띄우지 않음 · 바꾸지 않음) |
 
 win32·PIL 경로(`printing`의 실제 인쇄, `autostart`, `compose`, `gui`)는 자동 테스트가 없습니다 (`api`는 `printing`을 가짜로 바꿔 시험한다).
 릴리스 전 공개 repo `docs/smoke-test.md`의 체크리스트를 Windows 실기에서 수행합니다.
@@ -444,8 +449,10 @@ win32·PIL 경로(`printing`의 실제 인쇄, `autostart`, `compose`, `gui`)는
 | 빌드가 `.pdb` FATAL로 실패 | `--zig` 사용 흔적. MSVC 또는 MinGW64(자동 다운로드) 사용 |
 | `config.json`이 `src\src\config.json`에 생김 | 옛 버그. `_normalize_argv0`로 해결됨 (`test_entry.py` 회귀 테스트) |
 | 실행 즉시 "이미 실행 중" | 같은 포트의 다른 인스턴스. 작업 관리자에서 `프린터서버.exe` 확인 |
+| 디펜더가 막아 안 켜짐 / '윈도우 설정 변경' 경고 | 관리자 권한으로 방화벽 · 크롬 정책을 바꾸던 옛 판(2026-10-24 전). 지금 판은 설정을 바꾸지 않는다 — Windows 보안 → 보호 기록에서 그 항목을 [복원] 하고 `%LOCALAPPDATA%\CoreDotPrinter\<버전>` 을 지운 뒤 새 exe 로 |
+| 다른 PC 가 이 PC(중앙)에 못 붙음 | 처음 켤 때 뜬 방화벽 창에서 [허용] 을 안 눌렀거나 네트워크 종류가 다름 (공용 네트워크면 공용도 체크). 중앙제어 탭의 방화벽 줄 → [방화벽 설정 열기] 에서 central.exe · 프린터서버.exe 체크 |
 | 더블클릭해도 아무것도 안 뜸 | `startup.log`가 없으면 Python 시작 전 실패(백신·AppLocker·압축 해제). cmd에서 exe를 실행하면 부트스트랩 오류가 콘솔에 보임. `%LOCALAPPDATA%\CoreDotPrinter\<버전>` 폴더를 지우면 다시 풀어 씀 |
-| `/close-kiosk`가 `no_process`인데 창이 남음 | v2.8.0 이전 동작. PowerShell 정리로 해결됨 |
+| `/close-kiosk`가 `no_process`인데 창이 남음 | v2.8.0 이전 동작. 프로필 경로로 찾아 정리해 해결됨 (지금은 WMI) |
 | `키오스크 프로세스 정리 실패: [WinError 6] 핸들이 잘못되었습니다` | v2.9.0 버그. 콘솔 없는 exe에서 `subprocess.run`에 `stdin`을 생략해 무효 핸들을 복제하다 실패. 출력만 캡처하는 호출에는 `stdin=subprocess.DEVNULL`을 함께 지정할 것 |
 | 터치로 입력 칸을 눌러도 화면 키보드가 안 뜸 / 길게 눌러도 반응 없음 | v2.9.0 이전 동작. Tk는 터치를 마우스 클릭으로만 받아 Windows가 입력 칸으로 인식하지 못한다. `touch` 모듈이 터치일 때 직접 터치 키보드를 띄우고(입력 칸 밖을 터치하면 내림), 오른쪽 클릭에 편집 메뉴를 단다 |
 | 드롭다운을 다시 눌러도 계속 열림 | v2.9.0 이전 동작. Windows는 메뉴 바깥 클릭으로 메뉴를 닫은 뒤 그 클릭을 아래 위젯에 그대로 넘겨 다시 열렸다. 닫힌 직후의 열기 요청을 무시한다 (`make_dropdowns_toggle`) |

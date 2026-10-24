@@ -41,20 +41,6 @@ def registered_command():
         return None
 
 
-def ensure_current_path():
-    """등록된 명령줄이 현재 exe와 다르면 재등록 (exe 이동·이름 변경 대응).
-
-    (갱신 여부, 오류 메시지) 반환. 미등록이면 (False, None) — 사용자가 끈 상태를 존중.
-    """
-    current = registered_command()
-    if current is None or current == expected_command():
-        return False, None
-    ok, error = set_auto_start(True)
-    if ok:
-        logger.info("자동 실행 경로 갱신: %s → %s", current, expected_command())
-    return ok, error
-
-
 def set_auto_start(enabled):
     """자동 실행 등록/해제. (성공 여부, 오류 메시지) 반환."""
     try:

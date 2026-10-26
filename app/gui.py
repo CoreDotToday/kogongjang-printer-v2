@@ -50,7 +50,23 @@ CHROME_LOCAL_NETWORK_HINT = (
 
 # 중앙제어 탭의 연결 번호 칸 — 번호가 없을 때
 CODE_EMPTY = "– –"
-CODE_HINT_EMPTY = "연결 키 없이 중앙제어를 켜면 여기에 번호가 뜹니다 — 중앙 대시보드 '🖥 키오스크 PC' 에서 그 번호를 칩니다"
+CODE_HINT_EMPTY = "연결 키 없이 켜면 여기에 번호가 뜹니다"
+
+# 중앙제어 탭 — 늘 같은 설명은 말풍선으로 (사용자 결정 2026-10-26: 회색 글이 빽빽해 창이 작으면 꽉 찼다). 바뀌는 상태 글만 화면에 둔다
+CENTRAL_TIP = (
+    "중앙제어를 켜면 키오스크 사이트가 이 PC 로 보낸 카드가 중앙 큐로 넘어가고, 중앙이 프린터를 정합니다.\n"
+    "· 프린터가 이 PC 에 있으면 이 PC 의 프린터가 중앙 대시보드에 나타나 중앙의 지시로 뽑습니다.\n"
+    "· 프린터가 중앙 PC 에 있으면 이 PC 는 넘기기만 합니다.\n"
+    "· 프린터 줄의 별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4 / 명함)과 같게 두거나 [속성]에서 용지를 정해 두면 "
+    "중앙에서 그 종류로 저절로 지정됩니다.")
+CENTRAL_HERE_TIP = (
+    "켜면 이 PC 에서 중앙을 함께 켭니다 (처음이면 중앙 프로그램을 받습니다). 대시보드: http://localhost:{port} — "
+    "다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.")
+CENTRAL_KEY_TIP = "중앙 PC 대시보드의 설정 탭에 보이는 숫자 4자리 — 넣으면 연결 번호 없이 붙고, 중앙 주소도 저절로 찾습니다."
+CENTRAL_CODE_TIP = ("연결 키 없이 중앙제어를 켜면 여기에 번호가 뜹니다 — 중앙 대시보드 '🖥 키오스크 PC' 에서 이 PC 를 고르고 "
+                    "그 번호를 칩니다 (번호는 4분마다 바뀝니다).")
+FAKE_PRINTERS_TIP = ("켜면 이 PC 는 아무것도 인쇄하지 않고, 한 장에 20~25초 걸리는 것처럼 흉내 냅니다 (가끔 '용지 없음'). "
+                     "행사 중에는 끄세요 — 카드가 '완료' 인데 나오지 않습니다.")
 
 MAX_LOG_LINES = 1000          # GUI 로그 최대 줄 수 (링 버퍼)
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
@@ -92,7 +108,8 @@ class Tooltip:
         self._tip = tip = tk.Toplevel(self._widget)
         tip.wm_overrideredirect(True)
         tip.attributes("-topmost", True)
-        tk.Label(tip, text=text, bg="gray20", fg="white", font=("맑은 고딕", 9), padx=8, pady=4).pack()
+        tk.Label(tip, text=text, bg="gray20", fg="white", font=("맑은 고딕", 9), padx=8, pady=4,
+                 wraplength=440, justify='left').pack()
         tip.wm_geometry(f"+{self._widget.winfo_rootx() + 18}+{self._widget.winfo_rooty() + 22}")
 
     def _hide(self, _event=None):
@@ -642,32 +659,24 @@ class PrinterAPILauncher:
         frame = create_labeled_frame(parent, "중앙제어 (여러 PC 의 프린터를 중앙 한 곳에서)")
         frame.pack(fill='x', padx=10, pady=(8, 0))
 
-        ctk.CTkLabel(
-            frame,
-            text="켜면 키오스크 사이트가 여기로 보낸 카드가 중앙 큐로 넘어가고, 중앙이 프린터를 정합니다. "
-                 "프린터가 이 PC 에 있으면 이 PC 의 프린터가 중앙 대시보드에 나타나 중앙의 지시로 뽑고, "
-                 "프린터가 중앙 PC 에 있으면 이 PC 는 넘기기만 합니다.",
-            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left'
-        ).pack(padx=10, pady=(6, 4), anchor='w')
-
         # 이 PC 를 중앙으로 — 미니 PC 는 어느 것이든 중앙도 키오스크도 될 수 있다
         row_here = ctk.CTkFrame(frame, fg_color="transparent")
-        row_here.pack(fill='x', padx=10, pady=(0, 2))
-        ctk.CTkCheckBox(
+        row_here.pack(fill='x', padx=10, pady=(6, 2))
+        here_check = ctk.CTkCheckBox(
             row_here, text="이 PC 를 중앙으로", variable=self.central_here_var,
-            command=self._on_central_here_changed, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold")
-        ).pack(side='left')
+            command=self._on_central_here_changed, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"))
+        here_check.pack(side='left')
+        Tooltip(here_check, lambda: CENTRAL_HERE_TIP.format(port=central_host.CENTRAL_PORT))
         self.central_here_dot = ctk.CTkLabel(row_here, text="●", font=ctk.CTkFont(size=18), text_color="gray")
         self.central_here_dot.pack(side='left', padx=(20, 4))
         self.central_here_text = ctk.CTkLabel(row_here, text="꺼짐", font=font)
         self.central_here_text.pack(side='left')
         ctk.CTkButton(row_here, text="대시보드 열기", command=self._open_central_dashboard, font=font,
                       fg_color="#2196F3", hover_color="#42A5F5", width=110, corner_radius=6).pack(side='right')
+        # 중앙의 지금 상태 한 줄 (켜짐 · 실패 · 다시 켜는 중) — 꺼져 있을 땐 자리를 차지하지 않는다. 늘 같은 설명은 체크 칸의 말풍선
         self.central_here_hint = ctk.CTkLabel(
-            frame, text=f"켜면 이 PC 에서 중앙을 함께 켭니다 (처음이면 중앙 프로그램을 받습니다). 대시보드: "
-                        f"http://localhost:{central_host.CENTRAL_PORT} — 다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.",
-            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left')
-        self.central_here_hint.pack(padx=10, pady=(0, 6), anchor='w')
+            frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left')
+        self._central_here_row = row_here
 
         # 방화벽 — 읽기만 한다. 윈도우가 처음 묻는 '액세스 허용' 에서 [허용] 하면 되고, [취소] 했거나 지금 네트워크(공용)를 체크하지
         # 않았으면 무엇을 누를지 보인다. 예전 [방화벽 허용] 버튼(관리자 PowerShell)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24)
@@ -688,10 +697,14 @@ class PrinterAPILauncher:
             row1, text="중앙제어 사용", variable=self.central_enabled_var,
             command=self._on_central_enabled_changed, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"))
         self.central_check.pack(side='left')
+        Tooltip(self.central_check, lambda: CENTRAL_TIP)
         self.central_state_dot = ctk.CTkLabel(row1, text="●", font=ctk.CTkFont(size=18), text_color="gray")
         self.central_state_dot.pack(side='left', padx=(20, 4))
         self.central_state_text = ctk.CTkLabel(row1, text="꺼짐", font=font)
         self.central_state_text.pack(side='left')
+        help_label = ctk.CTkLabel(row1, text="ⓘ 설명", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray")
+        help_label.pack(side='right')
+        Tooltip(help_label, lambda: CENTRAL_TIP)
 
         # 프린터가 어디에 있나 — 이 PC(중앙이 이 PC 의 프린터를 씀) / 중앙 PC(인쇄를 넘기기만)
         row_role = ctk.CTkFrame(frame, fg_color="transparent")
@@ -704,10 +717,9 @@ class PrinterAPILauncher:
             central.ROLE_FORWARD if self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
             else central.ROLE_AGENT])
         self.central_role_switch.pack(side='left', padx=2)
-        self.central_role_hint = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11),
-                                              text_color="gray", wraplength=580, justify='left')
-        self.central_role_hint.pack(padx=10, pady=(0, 4), anchor='w')
-        self._refresh_central_role_hint()
+        role_help = ctk.CTkLabel(row_role, text="ⓘ", font=ctk.CTkFont(family="맑은 고딕", size=12), text_color="gray")
+        role_help.pack(side='left', padx=(6, 0))
+        Tooltip(role_help, self._central_role_tip)   # CTkSegmentedButton 은 bind 를 받지 않는다 — ⓘ 에만
 
         row2 = ctk.CTkFrame(frame, fg_color="transparent")
         row2.pack(fill='x', padx=10, pady=(0, 4))
@@ -724,13 +736,16 @@ class PrinterAPILauncher:
         row_key.pack(fill='x', padx=10, pady=(0, 4))
         ctk.CTkLabel(row_key, text="연결 키:", font=font).pack(side='left', padx=(0, 4))
         self.central_key_var = tk.StringVar(value=self.config.get(central.KEY_JOIN, "") or "")
-        ctk.CTkEntry(row_key, textvariable=self.central_key_var, font=ctk.CTkFont(family="Consolas", size=16),
-                     width=90, placeholder_text="숫자 4자리").pack(side='left', padx=2)
+        key_entry = ctk.CTkEntry(row_key, textvariable=self.central_key_var, font=ctk.CTkFont(family="Consolas", size=16),
+                                 width=90, placeholder_text="숫자 4자리")
+        key_entry.pack(side='left', padx=2)
+        Tooltip(key_entry, lambda: CENTRAL_KEY_TIP)
         ctk.CTkButton(row_key, text="저장", command=self._save_central_key, font=font,
                       fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
-        ctk.CTkLabel(row_key, text="중앙 PC 대시보드의 설정 탭에 보이는 숫자 4자리 — 넣으면 번호 없이 붙고, 주소도 저절로 찾습니다",
-                     font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=360,
-                     justify='left').pack(side='left', padx=(8, 0))
+        key_hint = ctk.CTkLabel(row_key, text="중앙 대시보드 설정 탭의 4자리", font=ctk.CTkFont(family="맑은 고딕", size=11),
+                                text_color="gray")
+        key_hint.pack(side='left', padx=(8, 0))
+        Tooltip(key_hint, lambda: CENTRAL_KEY_TIP)
         ctk.CTkLabel(row2, textvariable=self.central_host_var, font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
                      text_color="#5599FF").pack(side='left')
 
@@ -746,6 +761,7 @@ class PrinterAPILauncher:
             font=ctk.CTkFont(family="Consolas", size=20, weight="bold"), text_color="gray")
         self.central_code_label.configure(state="readonly")
         self.central_code_label.pack(side='left', padx=2)
+        Tooltip(self.central_code_label, lambda: CENTRAL_CODE_TIP)
         self.central_code_hint = ctk.CTkLabel(
             row_code, text=CODE_HINT_EMPTY, font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray",
             wraplength=420, justify='left')
@@ -777,12 +793,6 @@ class PrinterAPILauncher:
         self._central_forget_row = row3   # 보낼 줄 표시는 이 줄 바로 위에
         ctk.CTkButton(row3, text="연결 해제", command=self._on_central_forget, font=font,
                       fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
-        ctk.CTkLabel(
-            row3,
-            text="프린터가 이 PC 에 있을 때: 별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4 / 명함)과 같게 두거나 "
-                 "[속성]에서 용지를 정해 두면 중앙에서 그 종류로 저절로 지정됩니다.",
-            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
-        ).pack(side='left', padx=(12, 0))
 
         # 가짜 프린터 (부하 시험) — 행사 중에는 끈다. 켜면 중앙 대시보드에도 빨간 띠가 뜬다
         row_fake = ctk.CTkFrame(frame, fg_color="transparent")
@@ -791,12 +801,11 @@ class PrinterAPILauncher:
             row_fake, text="가짜 프린터 (부하 시험)", variable=self.fake_printers_var,
             command=self._on_fake_printers_changed, font=font)
         self.fake_printers_check.pack(side='left')
-        ctk.CTkLabel(
-            row_fake,
-            text="켜면 이 PC 는 아무것도 인쇄하지 않고, 한 장에 20~25초 걸리는 것처럼 흉내 냅니다 (가끔 '용지 없음'). "
-                 "행사 중에는 끄세요 — 카드가 '완료' 인데 나오지 않습니다.",
-            font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=430, justify='left'
-        ).pack(side='left', padx=(12, 0))
+        Tooltip(self.fake_printers_check, lambda: FAKE_PRINTERS_TIP)
+        fake_hint = ctk.CTkLabel(row_fake, text="행사 중에는 끄세요 — 켜면 인쇄하지 않습니다",
+                                 font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray")
+        fake_hint.pack(side='left', padx=(12, 0))
+        Tooltip(fake_hint, lambda: FAKE_PRINTERS_TIP)
 
     def _apply_fake_printers(self, announce=True):
         """가짜 프린터를 켜고 끈다 — 인쇄 큐 · 프린터 보고가 그 자리에서 바뀐다. 창 제목에도 표시한다."""
@@ -1063,21 +1072,30 @@ class PrinterAPILauncher:
                 self.central_link.key_changed()   # 토큰이 있어도 이 키로 붙어 본다 (다른 중앙으로 옮기려고 넣은 키일 수 있다)
             self.central_link.start()
 
-    def _refresh_central_role_hint(self):
+    def _show_here_hint(self, text, color="gray"):
+        """'이 PC 를 중앙으로' 아래 상태 한 줄 — 글이 없으면 자리를 차지하지 않는다."""
+        if text:
+            self.central_here_hint.configure(text=text, text_color=color)
+            if not self.central_here_hint.winfo_ismapped():
+                self.central_here_hint.pack(padx=10, pady=(0, 6), anchor='w', after=self._central_here_row)
+        else:
+            self.central_here_hint.pack_forget()
+
+    def _central_role_tip(self):
+        """프린터 위치 칸의 말풍선 — 지금 고른 쪽의 설명."""
         forward = self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
-        self.central_role_hint.configure(text=(
+        return (
             "이 PC 는 인쇄를 중앙으로 넘기기만 합니다 — 이 PC 의 프린터는 중앙에 알리지 않습니다. "
             "중앙에 닿지 않으면 카드를 들고 있다가 닿는 대로 보냅니다 (이 PC 기본 프린터로 새지 않게, 꺼도 남습니다)"
             if forward else
             "이 PC 의 프린터를 중앙이 씁니다 — 중앙 대시보드에 나타나고 중앙의 지시로 뽑습니다. "
-            "중앙에 닿지 않거나 중앙에 그 종류 프린터가 없으면 이 PC 에서 뽑습니다 (중앙이 받았을 수도 있으면 30초 기다렸다가)"))
+            "중앙에 닿지 않거나 중앙에 그 종류 프린터가 없으면 이 PC 에서 뽑습니다 (중앙이 받았을 수도 있으면 30초 기다렸다가)")
 
     def _on_central_role_changed(self, value):
         role = central.ROLE_FORWARD if value == central.ROLE_TEXT[central.ROLE_FORWARD] else central.ROLE_AGENT
         if role == self.config.get(central.KEY_ROLE, central.ROLE_AGENT):
             return
         self.config.set(central.KEY_ROLE, role)
-        self._refresh_central_role_hint()
         self._append_log(f"중앙제어 프린터 위치: {central.ROLE_TEXT[role]}\n")
         # 돌고 있으면 다시 붙는다 — 신호에 실을 것과 지시를 받을지가 바뀐다
         if self.central_link and self.central_enabled_var.get():
@@ -1238,13 +1256,15 @@ class PrinterAPILauncher:
                 text += f" ({got // 1048576}/{total // 1048576}MB)" if total else ""
             self.central_here_text.configure(text=text)
             if message and state in ("failed", "restarting"):
-                self.central_here_hint.configure(text=message, text_color="#f44336" if state == "failed" else "#FFA726")
+                self._show_here_hint(message, "#f44336" if state == "failed" else "#FFA726")
             elif state == "running":
-                self.central_here_hint.configure(
-                    text=f"중앙이 켜져 있습니다 — 대시보드 http://localhost:{central_host.CENTRAL_PORT}. "
-                         "다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.", text_color="gray")
+                self._show_here_hint(
+                    f"중앙이 켜져 있습니다 — 대시보드 http://localhost:{central_host.CENTRAL_PORT}. "
+                    "다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.", "gray")
                 # 중앙이 처음 받기를 열 때 윈도우가 '액세스 허용' 을 묻는다 — 누른 뒤의 상태를 보인다
                 self.root.after(15000, self._refresh_firewall_status)
+            elif state == "off":
+                self._show_here_hint("")
         elif kind == "rows":
             for row in self._printer_rows:    # 중앙이 줄에 적어 준 종류를 줄 옆에 보인다
                 self._refresh_row_summary(row)

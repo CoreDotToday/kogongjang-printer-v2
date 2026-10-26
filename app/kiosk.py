@@ -21,6 +21,10 @@ RESERVED_SWITCHES = ("--user-data-dir", "--force-device-scale-factor")
 # '저장된 옵션' 목록에 처음부터 들어 있는 옵션 — 저장하지 않아도, 처음 설치해도 늘 보이고 지워지지 않는다.
 # --disable-direct-composition: 그래픽 드라이버에 따라 크롬 키오스크 화면이 초록색(그린스크린)으로 뜨는 PC 가 있다
 BUILTIN_SAVED_ARGS = ("--disable-direct-composition",)
+# 크롬 142 부터 공개 사이트가 이 PC(localhost)의 이 프로그램을 부르면 '로컬 네트워크' 허용을 묻는다. 키오스크 창에서는 묻는 창이
+# 안 뜨거나 한 번 막히면 조용히 실패해 그 키오스크의 인쇄가 끊겼다 (현장 2026-10-26) — 이 프로그램이 여는 키오스크 크롬(전용 프로필)은
+# 그 검사를 끄고 연다. 크롬 설정 · 정책(레지스트리)은 건드리지 않는다, 그 창의 시작 옵션일 뿐 (크롬 152 에서 확인: 묻지 않고 통과)
+DISABLED_FEATURES = ("LocalNetworkAccessChecks",)
 
 _kiosk_process = None
 
@@ -75,6 +79,23 @@ def rejected_extra_args(args):
         if not a.startswith("-") or not a.strip("-")
         or a.split("=", 1)[0].lower() in RESERVED_SWITCHES
     ]
+
+
+def merged_disable_features(extra):
+    """사용자 시작 옵션의 --disable-features 값과 이 프로그램의 것(DISABLED_FEATURES)을 한 옵션으로 — 크롬은 같은 옵션이 여럿이면
+    마지막 것만 쓴다 (따로 붙이면 사용자 것이나 우리 것 하나가 사라진다). (나머지 시작 옵션, 합친 옵션) 반환."""
+    features, rest = [], []
+    for arg in extra:
+        name, _, value = arg.partition("=")
+        if name.lower() == "--disable-features":
+            features += [f.strip() for f in value.split(",")]
+        else:
+            rest.append(arg)
+    merged = []
+    for feature in [*features, *DISABLED_FEATURES]:
+        if feature and feature not in merged:
+            merged.append(feature)
+    return rest, "--disable-features=" + ",".join(merged)
 
 
 def find_chrome():
@@ -179,6 +200,7 @@ def open_kiosk(url, zoom=100, extra_args=""):
     if rejected:
         logger.warning("키오스크 시작 옵션 무시: %s", " ".join(rejected))
         extra = [a for a in extra if a not in rejected]
+    extra, disabled = merged_disable_features(extra)
     _terminate_handle()
     _kill_by_profile_dir()
     try:
@@ -190,6 +212,7 @@ def open_kiosk(url, zoom=100, extra_args=""):
             "--no-default-browser-check",
             f"--user-data-dir={profile_dir()}",
             f"--force-device-scale-factor={zoom / 100.0}",
+            disabled,   # 로컬 네트워크 허용을 묻지 않게 (DISABLED_FEATURES) + 사용자가 넣은 --disable-features
             *extra,
             url,
         ])

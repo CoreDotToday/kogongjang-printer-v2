@@ -48,6 +48,23 @@ class KioskHandleTest(unittest.TestCase):
         self.assertEqual(args[-4:], ["--disable-pinch", "--kiosk-printing", "--incognito", "http://x"])
         self.assertIn("--kiosk", args)
 
+    def test_open_turns_off_the_local_network_prompt(self):
+        """이 프로그램이 여는 키오스크 크롬은 '로컬 네트워크' 허용을 묻지 않는다 (현장 2026-10-26 — 묻는 창이 안 떠 인쇄가 끊겼다)."""
+        with mock.patch.object(kiosk.subprocess, "Popen", return_value=fake_proc()) as popen:
+            kiosk.open_kiosk("http://x")
+        args = popen.call_args[0][0]
+        self.assertIn("--disable-features=LocalNetworkAccessChecks", args)
+        self.assertEqual(args[-1], "http://x")
+
+    def test_users_own_disable_features_are_merged_into_one(self):
+        """크롬은 같은 옵션이 여럿이면 마지막 것만 쓴다 — 사용자의 --disable-features 와 우리 것을 하나로."""
+        with mock.patch.object(kiosk.subprocess, "Popen", return_value=fake_proc()) as popen:
+            kiosk.open_kiosk("http://x", extra_args="--disable-features=Translate,LocalNetworkAccessChecks --disable-pinch")
+        args = popen.call_args[0][0]
+        switches = [a for a in args if a.startswith("--disable-features")]
+        self.assertEqual(switches, ["--disable-features=Translate,LocalNetworkAccessChecks"])
+        self.assertEqual(args[-2:], ["--disable-pinch", "http://x"])
+
     def test_open_drops_unusable_extra_args(self):
         """주소로 열릴 값·앱이 관리하는 옵션은 빼고 실행한다 (config.json을 손으로 고친 경우 대비)."""
         with mock.patch.object(kiosk.subprocess, "Popen", return_value=fake_proc()) as popen, \

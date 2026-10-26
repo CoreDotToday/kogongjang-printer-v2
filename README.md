@@ -274,8 +274,10 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 - Chrome은 같은 프로필로 두 번째 실행되면 기존 인스턴스에 넘기고 즉시 종료하므로, 실행 전 기존 인스턴스를
   먼저 닫고, 종료 시에는 핸들과 무관하게 WMI(`Win32_Process`, 프로그램 안의 COM — PowerShell 을 띄우지 않는다)로 프로필 경로를
   가진 chrome.exe를 모두 정리
-- 크롬 142 이상은 공개 사이트가 이 PC(localhost)를 부를 때 '로컬 네트워크 접근' 을 한 번 묻는다 — 키오스크를 처음 열 때 [허용].
-  (예전 [크롬 허용 미리 하기] 는 크롬 정책을 관리자 권한으로 써 걷었다 — 2026-10-24)
+- 크롬 142 이상은 공개 사이트가 이 PC(localhost)를 부를 때 '로컬 네트워크 접근' 을 묻는다. 이 프로그램이 여는 키오스크 크롬은
+  `--disable-features=LocalNetworkAccessChecks` 로 열어 묻지 않는다 (2.10.8 — 묻는 창이 안 뜨거나 한 번 막히면 조용히 실패해 인쇄가
+  끊긴 키오스크가 있었다; 크롬 152 에서 확인). 사용자 시작 옵션의 `--disable-features` 와는 한 옵션으로 합친다 (크롬은 마지막 것만 씀).
+  크롬 설정 · 정책(레지스트리)은 건드리지 않는다 — 예전 [크롬 허용 미리 하기] 는 관리자 권한으로 써 걷었다 (2026-10-24)
 
 ---
 
@@ -285,7 +287,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.7","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
+| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.8","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다 | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->

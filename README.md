@@ -285,7 +285,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.6","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
+| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.7","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다 | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->

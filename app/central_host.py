@@ -28,7 +28,7 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 #: 이 코어닷프린트가 함께 쓰는 중앙의 판 — 둘을 함께 올린다 (판이 섞여도 기능 목록으로 맞춰 돌지만, 받는 판은 이것)
-CENTRAL_VERSION = "2.2.5"
+CENTRAL_VERSION = "2.2.6"
 RELEASE_REPO = "CoreDotToday/coredot-printer-central"
 EXE_NAME = "central.exe"
 MANIFEST_NAME = "central.json"     # 릴리스에 central.exe 와 함께 올리는 {version, size, sha256}

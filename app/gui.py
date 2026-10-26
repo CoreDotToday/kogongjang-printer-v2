@@ -48,6 +48,10 @@ CHROME_LOCAL_NETWORK_HINT = (
     "기억합니다. 실수로 [차단] 했으면 주소창 왼쪽 아이콘 → 사이트 설정에서 '로컬 네트워크' 를 허용으로 바꾸세요 (안 하면 사이트의 "
     "인쇄가 이 프로그램으로 오지 않습니다).")
 
+# 중앙제어 탭의 연결 번호 칸 — 번호가 없을 때
+CODE_EMPTY = "– –"
+CODE_HINT_EMPTY = "연결 키 없이 중앙제어를 켜면 여기에 번호가 뜹니다 — 중앙 대시보드 '🖥 키오스크 PC' 에서 그 번호를 칩니다"
+
 MAX_LOG_LINES = 1000          # GUI 로그 최대 줄 수 (링 버퍼)
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
@@ -730,20 +734,26 @@ class PrinterAPILauncher:
         ctk.CTkLabel(row2, textvariable=self.central_host_var, font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
                      text_color="#5599FF").pack(side='left')
 
-        # 연결 번호 — 페어링 중에만 보인다. 운영자가 중앙 대시보드에서 이 번호를 친다
-        self.central_code_frame = ctk.CTkFrame(frame, fg_color="#2b2b1a", corner_radius=8)
-        ctk.CTkLabel(self.central_code_frame, text="중앙제어 연결 번호", font=font, text_color="#FFC107").pack(pady=(8, 0))
-        self.central_code_label = ctk.CTkLabel(
-            self.central_code_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=44, weight="bold"), text_color="white")
-        self.central_code_label.pack(pady=(0, 2))
+        # 연결 번호 — 칸은 늘 연결 키 바로 아래에 있고, 키 없이 붙을 때 번호가 거기 뜬다. 운영자가 중앙 대시보드에서 이 번호를 친다.
+        # 예전엔 번호가 뜰 때 탭 맨 아래에 큰 상자를 붙여, 창이 작거나 화면 배율이 크면 잘려 안 보였다 (현장 시험 2026-10-24)
+        row_code = ctk.CTkFrame(frame, fg_color="transparent")
+        row_code.pack(fill='x', padx=10, pady=(0, 4))
+        ctk.CTkLabel(row_code, text="연결 번호:", font=font).pack(side='left', padx=(0, 4))
+        # 연결 키 칸과 같은 모양의 읽기 전용 칸 (치는 칸이 아니라 보여 주는 칸)
+        self.central_code_var = tk.StringVar(value=CODE_EMPTY)
+        self.central_code_label = ctk.CTkEntry(
+            row_code, textvariable=self.central_code_var, width=100, height=34, justify='center',
+            font=ctk.CTkFont(family="Consolas", size=20, weight="bold"), text_color="gray")
+        self.central_code_label.configure(state="readonly")
+        self.central_code_label.pack(side='left', padx=2)
         self.central_code_hint = ctk.CTkLabel(
-            self.central_code_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=600)
-        self.central_code_hint.pack(pady=(0, 8))
+            row_code, text=CODE_HINT_EMPTY, font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray",
+            wraplength=420, justify='left')
+        self.central_code_hint.pack(side='left', padx=(8, 0))
 
-        # 중앙으로 보낼 줄 — 중앙에 닿지 않아 들고 있는 카드가 있으면 보인다 (닿으면 저절로 보낸다)
+        # 중앙으로 보낼 줄 — 중앙에 닿지 않아 들고 있는 카드가 있으면 보인다 (닿으면 저절로 보낸다). 없을 땐 자리를 차지하지 않는다
         self.central_outbox_label = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
                                                  text_color="#FFA726")
-        self.central_outbox_label.pack(fill='x', padx=10)
         # 중앙 장애 때 맡긴 장 (개편 C-6) — 중앙에 3분 넘게 닿지 않을 때만 보인다. 운영자가 눌러야 뽑는다
         self.central_entrusted_frame = ctk.CTkFrame(frame, fg_color="#3a2222", corner_radius=8)
         self.central_entrusted_label = ctk.CTkLabel(
@@ -752,7 +762,7 @@ class PrinterAPILauncher:
         self.central_entrusted_label.pack(side='left', padx=8, pady=6)
         ctk.CTkButton(self.central_entrusted_frame, text="이 PC 에서 뽑기…", command=self._open_entrusted, font=font,
                       fg_color="#E53935", hover_color="#EF5350", width=130, corner_radius=6).pack(side='right', padx=8, pady=6)
-        self._entrusted_anchor = self.central_outbox_label
+        self._entrusted_anchor = row_code
         # 비상용 줄 (16-12) — 넘기기만 하는 PC 가 중앙 PC 프린터 설정 사본을 들고 있다가, 중앙이 죽어 같은 프린터를 꽂으면 켠다
         self.central_emergency_frame = ctk.CTkFrame(frame, fg_color="transparent")
         self.central_emergency_label = ctk.CTkLabel(
@@ -764,6 +774,7 @@ class PrinterAPILauncher:
         self._emergency_sig = None
         row3 = ctk.CTkFrame(frame, fg_color="transparent")
         row3.pack(fill='x', padx=10, pady=(0, 8))
+        self._central_forget_row = row3   # 보낼 줄 표시는 이 줄 바로 위에
         ctk.CTkButton(row3, text="연결 해제", command=self._on_central_forget, font=font,
                       fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
         ctk.CTkLabel(
@@ -886,6 +897,10 @@ class PrinterAPILauncher:
                 if waiting else "")
         try:
             self.central_outbox_label.configure(text=text)
+            if text and not self.central_outbox_label.winfo_ismapped():
+                self.central_outbox_label.pack(fill='x', padx=10, before=self._central_forget_row)
+            elif not text:
+                self.central_outbox_label.pack_forget()
             self._refresh_entrusted()
             self._refresh_emergency()
             self.root.after(5000, self._refresh_outbox_count)
@@ -1192,15 +1207,17 @@ class PrinterAPILauncher:
                     text=f"중앙제어: {central.STATUS_TEXT.get(value, value)}", text_color=colors.get(value, "gray"))
         elif kind == "code":
             if value:
-                self.central_code_label.configure(text=f"{value[:2]} {value[2:]}")
+                self.central_code_var.set(f"{value[:2]} {value[2:]}")
+                self.central_code_label.configure(text_color="#FFC107")
                 self.central_code_hint.configure(
-                    text=f"중앙 대시보드의 '키오스크 PC' 에서 {self.central_link.host if self.central_link else ''} 를 고르고 "
-                         f"이 번호를 치세요. (번호는 4분마다 바뀝니다)")
-                self.central_code_frame.pack(fill='x', padx=10, pady=(0, 6))
+                    text=f"중앙 대시보드의 '🖥 키오스크 PC' 에서 {self.central_link.host if self.central_link else '이 PC'} 를 "
+                         "고르고 이 번호를 치세요 (번호는 4분마다 바뀝니다)", text_color=("gray10", "gray90"))
                 self.central_status_label.configure(text=f"중앙제어 연결 번호  {value[:2]} {value[2:]}", text_color="#FFC107")
                 self.tabview.set("중앙제어")
             else:
-                self.central_code_frame.pack_forget()
+                self.central_code_var.set(CODE_EMPTY)
+                self.central_code_label.configure(text_color="gray")
+                self.central_code_hint.configure(text=CODE_HINT_EMPTY, text_color="gray")
         elif kind in ("leave", "notice"):
             self.central_status_label.configure(text=f"중앙제어: {value}", text_color="#FFC107")
             self._append_log(f"[중앙제어] {value}\n")

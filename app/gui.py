@@ -1293,6 +1293,10 @@ class PrinterAPILauncher:
             width=220
         )
         self.kiosk_url_entry.pack(side='left', padx=(5, 2))
+        # 적은 주소는 칸을 벗어나거나 Enter 면 남긴다 — [저장] 은 '저장된 URL' 목록에 더하는 것 (예전엔 [저장] 을 안 누르면
+        # 다음에 켤 때 주소가 비어 있었다, 현장 2026-10-27)
+        for sequence in ("<FocusOut>", "<Return>"):
+            self.kiosk_url_entry.bind(sequence, lambda _event: self._remember_kiosk_inputs(), add="+")
 
         self.kiosk_url_menu = ctk.CTkOptionMenu(
             kiosk_url_frame,
@@ -1381,6 +1385,10 @@ class PrinterAPILauncher:
         row["entry"].pack(side='left', padx=(5, 2))
         if text:
             row["entry"].insert(0, text)
+        # 적고 칸을 벗어나거나 Enter 면 그대로 남긴다 — [저장] 은 '저장된 옵션' 목록에 더하는 것 (예전엔 [저장] 을 안 누르면 다음에
+        # 켤 때 칸이 비어 있었다 — 키오스크는 적은 옵션으로 열리니 된 줄 알았다, 현장 2026-10-27)
+        for sequence in ("<FocusOut>", "<Return>"):
+            row["entry"].bind(sequence, lambda _event: self._remember_kiosk_inputs(), add="+")
 
         # 고른 값은 입력 칸에 넣고 메뉴 표시는 고정 라벨로 되돌린다 — 긴 옵션이 줄을 밀어내지 않게
         row["menu"] = ctk.CTkOptionMenu(
@@ -1675,6 +1683,12 @@ class PrinterAPILauncher:
 
     def _apply_saved_settings(self):
         """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
+        # 이 프로그램 폴더에 쓸 수 없어 설정을 다른 곳(LOCALAPPDATA)에 두는 PC — 로그 창에 한 줄 (app/config.py
+        # fallback_config_path). 예전엔 저장이 조용히 실패해 껐다 켜면 자동 실행 · 키오스크 주소가 풀려 있었다
+        config_file = getattr(self.config, "file", None)
+        if isinstance(config_file, str) and config_file != getattr(self.config, "path", config_file):
+            self._append_log(f"설정을 이 프로그램 폴더에 저장할 수 없어 {config_file} 에 저장합니다 — "
+                             f"껐다 켜도 설정은 그대로 남습니다\n")
         # 저장된 포트 복원 + URL 라벨 갱신
         self.port_var.set(str(self.config.port))
         self._update_url_label()
@@ -1775,8 +1789,11 @@ class PrinterAPILauncher:
         enabled = self.auto_start_var.get()
         printer = self.selected_printer.get()
 
-        if enabled and not printer:
-            messagebox.showwarning("경고", "먼저 프린터를 선택해주세요.")
+        # 중앙제어를 켠 PC(프린터가 중앙 PC 에 있음)는 이 PC 에 고를 프린터가 없어도 켜져야 한다 — 예전엔 '먼저 프린터를
+        # 선택' 하라며 체크를 풀어, 그런 키오스크 PC 는 자동 실행을 켤 수 없었다 (현장 2026-10-27)
+        if enabled and not printer and not self.central_enabled_var.get():
+            messagebox.showwarning("경고", "먼저 프린터를 선택해주세요.\n\n"
+                                         "(프린터가 중앙 PC 에 있으면 중앙제어를 켠 뒤 자동 실행을 켜세요)")
             self.auto_start_var.set(False)
             return
 
@@ -1787,7 +1804,7 @@ class PrinterAPILauncher:
             return
 
         self.config.set("auto_start", enabled)
-        if enabled:
+        if enabled and printer:
             self.config.set("printer", printer)
 
         self._update_auto_start_info()
@@ -2322,6 +2339,19 @@ class PrinterAPILauncher:
         """현재 칸 구성을 설정에 반영 (다음 실행 때 그대로 복원)."""
         self.config.set("kiosk_args", self._kiosk_arg_values())
 
+    def _remember_kiosk_inputs(self):
+        """키오스크 주소 · 시작 옵션 칸에 적힌 지금 값을 설정에 (바뀌었을 때만) — 칸을 벗어날 때 · Enter · 키오스크를 열 때 ·
+        창을 닫을 때. 빈 주소는 지우지 않는다 (지우기는 [삭제])."""
+        try:
+            url = self.kiosk_url_var.get().strip()
+            if url and url != self.config.get("kiosk_url", ""):
+                self.config.set("kiosk_url", url)
+            args = self._kiosk_arg_values()
+            if args != self.config.get("kiosk_args", []):
+                self.config.set("kiosk_args", args)
+        except Exception:
+            logger.exception("키오스크 주소 · 시작 옵션을 남기지 못했습니다")
+
     def _update_kiosk_arg_menus(self):
         """모든 칸의 '저장된 옵션' 메뉴 값 갱신"""
         values = kiosk.saved_args_menu(self._saved_kiosk_args) or [KIOSK_ARGS_MENU_EMPTY]
@@ -2481,6 +2511,7 @@ class PrinterAPILauncher:
         url = self.kiosk_url_var.get().strip()
         if not url:
             return
+        self._remember_kiosk_inputs()   # 연 주소 · 옵션은 다음에 켤 때도 그대로
         extra_args = self._kiosk_arg_values()
         success, error = kiosk.open_kiosk(
             url, zoom=self.config.get("kiosk_zoom", 100), extra_args=extra_args)
@@ -3045,6 +3076,7 @@ class PrinterAPILauncher:
 
     def on_closing(self):
         """프로그램 종료 시 처리"""
+        self._remember_kiosk_inputs()   # 적어 두고 [저장] 을 안 누른 주소 · 옵션도 남긴다
         if getattr(self, "_closing_flow", "") == "leaving":
             # 이 PC 에서 뽑는 장을 기다리는 중에 다시 X — 기다리지 않고 닫을지
             if messagebox.askyesno("닫기", "이 PC 에서 뽑는 장이 나오기를 기다리는 중입니다. 기다리지 않고 바로 닫을까요?\n\n"

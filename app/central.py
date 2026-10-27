@@ -44,7 +44,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import VERSION, aliases, pin_join
+from . import VERSION, aliases, pin_join, safefile
 from . import emergency  # noqa: E402  (비상용 줄 — 신호에 판, 답의 묶음)
 from .image_cache import ImageCache
 
@@ -2293,7 +2293,7 @@ class Journal:
         tmp = None
         try:
             folder = os.path.dirname(self.path) or "."
-            fd, tmp = tempfile.mkstemp(dir=folder, prefix="journal.", suffix=".tmp")
+            fd, tmp = safefile.new_temp(folder, "journal.")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"finished": list(self.finished), "failed": list(self.failed),
                            "failed_stage": {i: s for i, s in self.failed_stage.items() if i in self.failed},

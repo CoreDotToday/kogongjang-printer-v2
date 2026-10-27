@@ -16,6 +16,8 @@ import shutil
 import tempfile
 import threading
 
+from . import safefile
+
 logger = logging.getLogger(__name__)
 
 JOURNAL_NAME = "commands.json"
@@ -28,7 +30,7 @@ def _probe_write(folder):
     """정말 쓸 수 있는지 — 폴더가 이미 있는데 쓰기만 막힌 경우(OneDrive 잠금 · 제어된 폴더 액세스)는 만들기 · 읽기는
     되므로 예전엔 그 폴더를 골라 줄에 넣을 때마다 503 이 났다."""
     os.makedirs(folder, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix="probe.", suffix=".tmp")
+    fd, tmp = safefile.new_temp(folder, "probe.")
     os.close(fd)
     os.remove(tmp)
 
@@ -134,7 +136,7 @@ def merge_journal(src, dst):
     data = {"finished": finished, "failed": _union(old.get("failed"), cur.get("failed")), "failed_stage": stages,
             "spooling": [i for i in _union(old.get("spooling"), cur.get("spooling")) if i not in done],
             "withdraw": _union(old.get("withdraw"), cur.get("withdraw"))}
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst) or ".", prefix="commands.", suffix=".tmp")
+    fd, tmp = safefile.new_temp(os.path.dirname(dst) or ".", "commands.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f)

@@ -9,7 +9,8 @@ import os
 import re
 import shutil
 import sys
-import tempfile
+
+from . import safefile
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +256,7 @@ def save_template(template_id, data):
     target_dir = os.path.join(data_dir(), "templates")
     os.makedirs(target_dir, exist_ok=True)
     to_write = {k: v for k, v in normalized.items() if k != "id"}
-    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
+    fd, tmp_path = safefile.new_temp(target_dir, "template.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(to_write, f, ensure_ascii=False, indent=2)

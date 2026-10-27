@@ -20,9 +20,10 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
+
+from . import safefile
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ class Outbox:
         """그림을 임시 파일에 적고 디스크까지 내린 뒤 바꿔 끼운다 — 정전에 반쯤 적힌 그림이 남지 않게 (C 재검증: 맡긴 그림을
         그 자리에 덮어써, 깨진 그림으로 '가져감' 까지 하면 중앙은 '완료' 인데 이 PC 의 큐에서 실패했다). 그림의 지문."""
         _, image = self._paths(key)
-        fd, tmp = tempfile.mkstemp(dir=self.folder, prefix="image.", suffix=".tmp")
+        fd, tmp = safefile.new_temp(self.folder, "image.")
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
@@ -113,7 +114,7 @@ class Outbox:
 
     def _save(self, meta):
         path, _ = self._paths(meta["key"])
-        fd, tmp = tempfile.mkstemp(dir=self.folder, prefix="item.", suffix=".tmp")
+        fd, tmp = safefile.new_temp(self.folder, "item.")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(meta, f, ensure_ascii=False)

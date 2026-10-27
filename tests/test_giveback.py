@@ -264,7 +264,8 @@ class CloseWindowTest(_Base):
         from app import api, gui
 
         window = SimpleNamespace(central_host=None, is_running=False, central_link=self.link, LOCAL_WAIT_SECONDS=30.0,
-                                 _finish_closing=mock.Mock(), _wait_local_then_close=mock.Mock(), _append_log=mock.Mock())
+                                 _finish_closing=mock.Mock(), _wait_local_then_close=mock.Mock(), _append_log=mock.Mock(),
+                                 _remember_kiosk_inputs=mock.Mock())
         with mock.patch.object(api, "_get_outbox", return_value=self.box), \
                 mock.patch.object(giveback, "pending_local", return_value=pending), \
                 mock.patch.object(giveback, "leave") as leave, mock.patch.object(giveback, "turn_off") as turn_off:
@@ -276,6 +277,7 @@ class CloseWindowTest(_Base):
         self.link.client = FakeCentral([card(1)])                               # 이 PC 가 아직 받지 않은 장이 중앙에 있어도
         window, leave, turn_off = self._window()
         window._finish_closing.assert_called_once_with()                        # 기다리지 않고 닫는다 — 예전엔 돌려받아 다 뽑을 때까지 (최대 6분)
+        window._remember_kiosk_inputs.assert_called_once_with()                 # 적어 두고 [저장] 안 누른 키오스크 주소 · 옵션도 남긴다
         leave.assert_not_called()
         turn_off.assert_not_called()
         self.assertTrue(self.link.config.get("central_enabled"))               # 켜짐 그대로 — 다음에 켜면 이어서

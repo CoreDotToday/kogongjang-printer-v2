@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image
 
-from app import api, central, outbox
+from app import api, central, outbox, safefile
 
 # 시험은 '켜진 지 오래된' 프로그램으로 — 지난 실행의 장을 켜자마자 직접 뽑지 않는 규칙은 따로 본다
 api._STARTED -= 3600
@@ -310,14 +310,14 @@ class OutboxFolderFallbackTest(unittest.TestCase):
             os.makedirs(locked)
             local = os.path.join(tmp, "local")
             cfg = mock.Mock(path=os.path.join(exe_dir, "config.json"))
-            real = tempfile.mkstemp
+            real = safefile.new_temp
 
-            def mkstemp(*a, **kw):
-                if os.path.abspath(kw.get("dir", "")) == os.path.abspath(locked):
+            def new_temp(folder, *a, **kw):
+                if os.path.abspath(folder) == os.path.abspath(locked):
                     raise PermissionError(13, "잠김")
-                return real(*a, **kw)
+                return real(folder, *a, **kw)
 
-            with mock.patch.object(api, "_outbox", None), mock.patch.object(api, "get_config", return_value=cfg),                     mock.patch.dict(os.environ, {"LOCALAPPDATA": local}),                     mock.patch.object(api.tempfile, "mkstemp", side_effect=mkstemp),                     mock.patch.object(outbox.Outbox, "start"):
+            with mock.patch.object(api, "_outbox", None), mock.patch.object(api, "get_config", return_value=cfg),                     mock.patch.dict(os.environ, {"LOCALAPPDATA": local}),                     mock.patch.object(safefile, "new_temp", side_effect=new_temp),                     mock.patch.object(outbox.Outbox, "start"):
                 box = api._get_outbox()
                 self.assertEqual(box.folder, os.path.join(local, "CoreDotPrinter", "outbox"))
 

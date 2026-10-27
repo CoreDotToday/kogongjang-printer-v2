@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image
 
-from app import api, central, outbox, safefile
+from app import api, central, ledger, outbox, safefile
 
 # 시험은 '켜진 지 오래된' 프로그램으로 — 지난 실행의 장을 켜자마자 직접 뽑지 않는 규칙은 따로 본다
 api._STARTED -= 3600
@@ -320,6 +320,29 @@ class OutboxFolderFallbackTest(unittest.TestCase):
             with mock.patch.object(api, "_outbox", None), mock.patch.object(api, "get_config", return_value=cfg),                     mock.patch.dict(os.environ, {"LOCALAPPDATA": local}),                     mock.patch.object(safefile, "new_temp", side_effect=new_temp),                     mock.patch.object(outbox.Outbox, "start"):
                 box = api._get_outbox()
                 self.assertEqual(box.folder, os.path.join(local, "CoreDotPrinter", "outbox"))
+
+    def test_cards_left_beside_an_old_exe_follow_the_settings(self):
+        """2.10.10 — 보낼 줄은 설정과 같은 고정 자리. 예전 판이 exe 옆에 남긴 '보낼 차례' 장(그림까지)은 처음 켤 때 옮겨 와 보낸다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_dir = os.path.join(tmp, "exe")
+            local = os.path.join(tmp, "local")
+            old = outbox.Outbox(os.path.join(exe_dir, "outbox"), lambda m, p: None)
+            old.put("site-key-1", b"PNG", {"filename": "card.png", "tag": {"job_key": "site-key-1"}})
+            fixed = os.path.join(local, "CoreDotPrinter", "config.json")
+            cfg = mock.Mock(path=os.path.join(exe_dir, "config.json"), file=fixed)
+            self.assertEqual(ledger.paths_of(cfg), (fixed, os.path.join(exe_dir, "config.json")))
+            with mock.patch.object(api, "_outbox", None), mock.patch.object(api, "get_config", return_value=cfg),                     mock.patch.dict(os.environ, {"LOCALAPPDATA": local}), mock.patch.object(outbox.Outbox, "start"):
+                box = api._get_outbox()
+                self.assertEqual(box.folder, os.path.join(local, "CoreDotPrinter", "outbox"))
+                got = box.get("site-key-1")
+                self.assertEqual((got or {}).get("state"), "waiting")
+                self.assertTrue(os.path.exists(box._paths("site-key-1")[1]), "그림도 같이 옮겨야 한다")
+
+    def test_a_test_config_without_a_file_keeps_its_own_folder(self):
+        """경로만 있는 설정(시험 도구 · 가짜 설정) — 예전처럼 그 옆. 경로가 없으면 디스크에 쓰지 않는다."""
+        self.assertEqual(ledger.paths_of(mock.Mock(path="C:/n/config.json", file="C:/n/config.json")), ("C:/n/config.json", None))
+        self.assertEqual(ledger.paths_of(mock.Mock(spec=["path"], path="C:/n/config.json")), ("C:/n/config.json", None))
+        self.assertEqual(ledger.paths_of(object()), (None, None))
 
     def test_cards_left_in_another_candidate_folder_are_picked_up(self):
         """지난 실행이 LOCALAPPDATA 에 남긴 '보낼 차례' 장 — 이번 실행이 exe 옆을 골라도 다시 보낸다 (예전엔 조용히 빠짐)."""

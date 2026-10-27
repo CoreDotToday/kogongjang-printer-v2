@@ -85,119 +85,140 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.port, DEFAULT_PORT)
 
 
-class FallbackTest(unittest.TestCase):
-    """exe 옆에 쓸 수 없는 PC — 설정을 LOCALAPPDATA 로 (현장 2026-10-27: 껐다 켜면 자동 실행 · 키오스크 주소 · 시작 옵션이 풀림).
-    시험 폴더는 임시 폴더 안이라 '임시 폴더면 대신 자리' 판정은 따로 켜고 끈다."""
+class FixedPlaceTest(unittest.TestCase):
+    """설정은 exe 가 어디 있든 고정 자리(%LOCALAPPDATA%\\CoreDotPrinter)에 — 현장 2026-10-27: 다운로드 폴더에서 켠 exe 를 바탕 화면으로
+    옮기자 주소 · 자동 실행 · 프린터 줄이 풀렸다 (설정은 다운로드 폴더의 config.json 에 남아 있었다)."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp()
-        self.home = os.path.join(self.root, "exe", "config.json")
-        self.alt = os.path.join(self.root, "localappdata", "CoreDotPrinter", "config.json")
-        os.makedirs(os.path.dirname(self.home))
+        self.fixed = os.path.join(self.root, "localappdata", "CoreDotPrinter", "config.json")
         self.blocked = set()
         real = config_mod._writable
-        patches = [
-            mock.patch.object(config_mod, "_volatile", lambda path: False),
-            mock.patch.object(config_mod, "_writable",
-                              lambda folder: os.path.abspath(folder) not in self.blocked and real(folder)),
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.object(config_mod, "_writable",
+                              lambda folder: os.path.abspath(folder) not in self.blocked and real(folder))
+        p.start()
+        self.addCleanup(p.stop)
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def block_home(self):
-        self.blocked.add(os.path.dirname(os.path.abspath(self.home)))
+    def exe_dir(self, name, settings=None):
+        folder = os.path.join(self.root, name)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "config.json")
+        if settings is not None:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(settings, f)
+        return path
 
-    def config(self):
-        return Config(self.home, fallback=self.alt)
+    def config(self, home, earlier=()):
+        return Config(home, fixed=self.fixed, earlier=lambda: list(earlier))
 
     def read(self, path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
 
-    def test_writable_home_is_used_as_before(self):
-        config = self.config()
-        config.set("kiosk_url", "https://kiosk.example")
-        self.assertEqual(config.file, self.home)
-        self.assertEqual(self.read(self.home)["kiosk_url"], "https://kiosk.example")
-        self.assertFalse(os.path.exists(self.alt))
-
-    def test_blocked_home_saves_to_fallback_and_survives_a_restart(self):
-        """제어된 폴더 액세스 등으로 exe 옆에 못 쓰면 — 껐다 켜도 자동 실행 · 키오스크 주소 · 시작 옵션이 남는다."""
-        self.block_home()
-        config = self.config()
-        self.assertEqual(config.file, self.alt)
-        self.assertEqual(config.path, self.home)   # 보낼 줄 · 중앙 데이터 폴더의 기준은 그대로 exe 옆
+    def test_settings_go_to_the_fixed_place_and_survive_a_restart(self):
+        home = self.exe_dir("downloads")
+        config = self.config(home)
         config.set("auto_start", True)
         config.set("kiosk_url", "https://kiosk.example")
-        config.set("kiosk_args", ["--disable-direct-composition"])
-        again = self.config()
-        self.assertEqual(again.get("auto_start"), True)
-        self.assertEqual(again.get("kiosk_url"), "https://kiosk.example")
-        self.assertEqual(again.get("kiosk_args"), ["--disable-direct-composition"])
-        self.assertNotIn(config_mod.HOME_KEY, again._data)
+        config.set("kiosk_args", ["--disable-pinch"])
+        self.assertEqual(config.file, self.fixed)
+        self.assertEqual(config.path, home)        # 중앙 데이터 · 방화벽 확인의 기준은 그대로 exe 옆
+        self.assertFalse(os.path.exists(home))     # exe 옆에는 쓰지 않는다
+        again = self.config(home)
+        self.assertEqual((again.get("auto_start"), again.get("kiosk_url"), again.get("kiosk_args")),
+                         (True, "https://kiosk.example", ["--disable-pinch"]))
 
-    def test_moving_to_fallback_keeps_the_settings_beside_the_exe(self):
-        """처음 막혔을 때 — exe 옆에 있던 설정(프린터 줄 · 기기 ID)을 그대로 이어받는다."""
-        with open(self.home, "w", encoding="utf-8") as f:
-            json.dump({"printer": "P1", "device_id": "d-1"}, f)
-        self.block_home()
-        config = self.config()
-        self.assertEqual(config.get("printer"), "P1")
-        self.assertEqual(config.get("device_id"), "d-1")
-        self.assertEqual(self.read(self.alt)["device_id"], "d-1")   # 바로 써 둔다
+    def test_moving_the_exe_keeps_the_settings(self):
+        """현장 그대로 — 다운로드에서 켜 설정한 뒤 exe 만 바탕 화면으로 옮겨 켬."""
+        self.config(self.exe_dir("downloads")).set("kiosk_url", "https://uc-jisanhak.chldo.ai")
+        moved = self.config(self.exe_dir("desktop"))
+        self.assertEqual(moved.get("kiosk_url"), "https://uc-jisanhak.chldo.ai")
+        self.assertIsNone(moved.imported)
 
-    def test_temp_folder_exe_uses_fallback(self):
-        """압축 파일 안의 exe 를 바로 열면 윈도우가 임시 폴더에 풀어 연다 — 거기 쓴 설정은 곧 지워진다."""
-        with mock.patch.object(config_mod, "_volatile", lambda path: True):
-            config = self.config()
-        self.assertEqual(config.file, self.alt)
+    def test_the_first_start_takes_the_settings_beside_the_exe(self):
+        """예전 판(≤2.10.9)이 exe 옆에 둔 설정 — 프린터 줄 · 기기 ID 를 그대로 (기기 ID 가 바뀌면 중앙이 'PC-2' 로 받는다)."""
+        home = self.exe_dir("downloads", {"printer": "P1", "device_id": "dev-12345678"})
+        config = self.config(home)
+        self.assertEqual((config.get("printer"), config.get("device_id")), ("P1", "dev-12345678"))
+        self.assertEqual(config.imported, home)
+        self.assertEqual(self.read(self.fixed)["device_id"], "dev-12345678")   # 바로 써 둔다
+        self.assertEqual(self.read(home), {"printer": "P1", "device_id": "dev-12345678"})   # 옛 파일은 그대로 (옛 판이 읽는다)
+        self.assertIsNone(self.config(home).imported)                           # 다음부터는 고정 자리에서
 
-    def test_unblocked_home_takes_back_the_newer_fallback(self):
-        """막혔다가 풀린 PC — 막힌 동안 대신 자리에 쌓인 설정을 exe 옆으로 가져온다."""
-        with open(self.home, "w", encoding="utf-8") as f:
-            json.dump({"kiosk_url": "old"}, f)
-        self.block_home()
-        self.config().set("kiosk_url", "new")
-        os.utime(self.home, (1, 1))   # exe 옆 것이 더 옛것
-        self.blocked.clear()
-        config = self.config()
-        self.assertEqual(config.file, self.home)
-        self.assertEqual(config.get("kiosk_url"), "new")
-        saved = self.read(self.home)
-        self.assertEqual(saved["kiosk_url"], "new")
-        self.assertNotIn(config_mod.HOME_KEY, saved)
+    def test_once_settled_an_old_file_beside_a_new_exe_does_not_win(self):
+        """새 판을 옛 config.json 이 남은 폴더에 넣어도 — 고정 자리에 이미 있으면 그것을 쓴다."""
+        self.config(self.exe_dir("desktop")).set("kiosk_url", "new")
+        stale = self.exe_dir("downloads", {"kiosk_url": "old"})
+        os.utime(stale, None)   # 더 나중 시각이어도
+        self.assertEqual(self.config(stale).get("kiosk_url"), "new")
 
-    def test_another_exes_fallback_is_not_read(self):
-        """대신 자리는 PC 에 하나 — 다른 폴더의 exe(시험용 사본 등)가 남긴 설정을 이 exe 가 읽지 않는다."""
-        other = os.path.join(self.root, "other", "config.json")
-        os.makedirs(os.path.dirname(self.alt))
-        with open(self.alt, "w", encoding="utf-8") as f:
-            json.dump({"kiosk_url": "someone else", "auto_start": True, config_mod.HOME_KEY: other}, f)
-        config = self.config()
-        self.assertEqual(config.file, self.home)
-        self.assertIsNone(config.get("kiosk_url"))
-        self.assertIsNone(config.get("auto_start"))
+    def test_a_new_exe_somewhere_else_finds_the_earlier_settings(self):
+        """고정 자리도 exe 옆도 비었으면 — 자동 실행에 등록된 exe 의 폴더 · 바탕 화면 · 다운로드 가운데 가장 나중 것."""
+        older = self.exe_dir("downloads", {"kiosk_url": "older"})
+        newer = self.exe_dir("desktop", {"kiosk_url": "newer"})
+        os.utime(older, (1, 1))
+        config = self.config(self.exe_dir("new-folder"), earlier=[older, newer, os.path.join(self.root, "nowhere.json")])
+        self.assertEqual(config.get("kiosk_url"), "newer")
+        self.assertEqual(config.imported, newer)
 
-    def test_blocked_while_running_moves_to_fallback(self):
-        """켜 둔 사이에 exe 옆 쓰기가 막혀도(폴더가 사라짐 등) 저장은 대신 자리로 — 다음에 켜도 남는다."""
-        config = self.config()
+    def test_a_blocked_fixed_place_keeps_the_settings_beside_the_exe(self):
+        home = self.exe_dir("exe", {"kiosk_url": "a"})
+        self.blocked.add(os.path.dirname(os.path.abspath(self.fixed)))
+        config = self.config(home)
+        self.assertEqual(config.file, home)
+        self.assertTrue(config.beside_exe)
+        config.set("kiosk_url", "b")
+        self.assertEqual(self.read(home)["kiosk_url"], "b")
+
+    def test_blocked_while_running_moves_to_beside_the_exe(self):
+        home = self.exe_dir("exe")
+        config = self.config(home)
         config.set("printer", "P1")
-        shutil.rmtree(os.path.dirname(self.home))
+        shutil.rmtree(os.path.dirname(self.fixed))
+        os.makedirs(self.fixed)   # 같은 이름의 폴더 — 고정 자리에 파일을 바꿔 끼울 수 없다
         config.set("kiosk_url", "https://kiosk.example")
-        self.assertEqual(config.file, self.alt)
-        self.assertEqual(self.read(self.alt)["kiosk_url"], "https://kiosk.example")
-        self.assertEqual(self.read(self.alt)["printer"], "P1")
+        self.assertEqual(config.file, home)
+        self.assertEqual(self.read(home)["kiosk_url"], "https://kiosk.example")
+        self.assertEqual(self.read(home)["printer"], "P1")
 
-    def test_default_fallback_is_localappdata(self):
+    def test_a_2_10_9_fallback_file_is_read_without_its_marker(self):
+        os.makedirs(os.path.dirname(self.fixed))
+        with open(self.fixed, "w", encoding="utf-8") as f:
+            json.dump({"kiosk_url": "a", config_mod.HOME_KEY: r"C:\old\config.json"}, f)
+        config = self.config(self.exe_dir("exe"))
+        self.assertEqual(config.get("kiosk_url"), "a")
+        self.assertNotIn(config_mod.HOME_KEY, config._data)
+
+    def test_explicit_paths_keep_the_old_way(self):
+        """경로를 정해 준 시험 도구(chaos_node 등)는 예전처럼 그 파일 — 여러 대를 한 PC 에서 돌려도 섞이지 않게."""
+        home = self.exe_dir("node")
+        config = Config(home)
+        config.set("printer", "P1")
+        self.assertEqual(config.file, home)
+        self.assertFalse(config.beside_exe)
+        self.assertFalse(os.path.exists(self.fixed))
+
+    def test_default_fixed_place_is_localappdata(self):
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": self.root}):
-            self.assertEqual(config_mod.fallback_config_path(),
-                             os.path.join(self.root, "CoreDotPrinter", "config.json"))
+            self.assertEqual(config_mod.fixed_config_path(), os.path.join(self.root, "CoreDotPrinter", "config.json"))
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
-            self.assertIsNone(config_mod.fallback_config_path())
+            self.assertIsNone(config_mod.fixed_config_path())
+
+    def test_earlier_places_come_from_the_autostart_entry_desktop_and_downloads(self):
+        from app import autostart
+
+        exe = r"C:\Users\pc\Desktop\CoreDotPrinter-2.10.9.exe"
+        with mock.patch.object(autostart, "registered_command", return_value=f'"{exe}"'), \
+                mock.patch.dict(os.environ, {"USERPROFILE": r"C:\Users\pc"}):
+            paths = config_mod.REAL_EARLIER()
+        self.assertEqual(paths, [r"C:\Users\pc\Desktop\config.json", r"C:\Users\pc\Desktop\config.json",
+                                 r"C:\Users\pc\Downloads\config.json"])
+        with mock.patch.object(autostart, "registered_command", return_value=None), \
+                mock.patch.dict(os.environ, {"USERPROFILE": ""}):
+            self.assertEqual(config_mod.REAL_EARLIER(), [])
 
 
 if __name__ == "__main__":

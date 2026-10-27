@@ -20,7 +20,7 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, devmode, diag, emergency, entrusted, fake_printers
+from . import aliases, autostart, central, central_host, cleanup, devmode, diag, emergency, entrusted, fake_printers
 from . import firewall
 from . import giveback, infopage
 from . import kiosk, touch
@@ -295,6 +295,8 @@ class PrinterAPILauncher:
         # 프린터 상태 자동 갱신 타이머
         self.root.after(STATUS_REFRESH_MS, self._auto_refresh_printers)
         self.root.after(5000, self._refresh_outbox_count)
+        # 옛 판이 풀어 둔 프로그램 폴더(판마다 120~130MB) 정리 — 켜는 데 방해되지 않게 조금 뒤, 뒤 스레드에서 (app/cleanup.py)
+        self.root.after(20000, cleanup.start)
 
         # 종료 시 정리
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -1683,12 +1685,16 @@ class PrinterAPILauncher:
 
     def _apply_saved_settings(self):
         """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
-        # 이 프로그램 폴더에 쓸 수 없어 설정을 다른 곳(LOCALAPPDATA)에 두는 PC — 로그 창에 한 줄 (app/config.py
-        # fallback_config_path). 예전엔 저장이 조용히 실패해 껐다 켜면 자동 실행 · 키오스크 주소가 풀려 있었다
+        # 설정은 exe 가 어디 있든 %LOCALAPPDATA%\CoreDotPrinter 에 (app/config.py fixed_config_path) — 이번에 예전 자리에서
+        # 이어받았으면, 또는 그 자리에 쓸 수 없어 exe 옆에 두면 로그 창에 한 줄
+        imported = getattr(self.config, "imported", None)
         config_file = getattr(self.config, "file", None)
-        if isinstance(config_file, str) and config_file != getattr(self.config, "path", config_file):
-            self._append_log(f"설정을 이 프로그램 폴더에 저장할 수 없어 {config_file} 에 저장합니다 — "
-                             f"껐다 켜도 설정은 그대로 남습니다\n")
+        if isinstance(imported, str) and isinstance(config_file, str):
+            self._append_log(f"예전 설정({imported})을 이어받았습니다 — 이제 설정은 exe 가 어디 있든 "
+                             f"{os.path.dirname(config_file)} 에 저장됩니다\n")
+        if getattr(self.config, "beside_exe", False) is True:
+            self._append_log("설정 자리(%LOCALAPPDATA%\\CoreDotPrinter)에 쓸 수 없어 이 프로그램 폴더에 저장합니다 — "
+                             "exe 를 옮기면 설정이 따라가지 않습니다\n")
         # 저장된 포트 복원 + URL 라벨 갱신
         self.port_var.set(str(self.config.port))
         self._update_url_label()

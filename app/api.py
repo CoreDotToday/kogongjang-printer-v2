@@ -364,8 +364,8 @@ def _get_outbox():
     global _outbox
     with _outbox_lock:
         if _outbox is None:
-            path = getattr(get_config(), "path", None)
-            _outbox = outbox.Outbox(ledger.folder_for(path if isinstance(path, str) else None), _send_held)
+            key, legacy = ledger.paths_of(get_config())   # 설정과 같은 자리 (예전 exe 옆 보낼 줄은 옮겨 온다)
+            _outbox = outbox.Outbox(ledger.folder_for(key, legacy), _send_held)
             central.outbox_stats = _outbox.stats   # 신호에 실어 중앙 대시보드가 '못 보낸 카드 N장' 을 알린다
             _outbox.start()
             try:

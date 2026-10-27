@@ -866,12 +866,12 @@ class CentralLink:
         self._warned = set()       # 한 번만 말할 경고들 (같은 경고가 3초마다 쌓이지 않게)
         # 끝낸 명령 id — 신호에 "이 보고를 만들기 전에 끝낸 것"으로 실어 중앙이 대기열 보고를 믿을지 가린다
         # 끝낸 · 실패한 · 넘기는 중인 지시와 '직접 뽑았으니 빼 달라' 를 디스크에 — 다시 켜져도 남는다
-        path = getattr(config, "path", None)
-        path = path if isinstance(path, str) and path else None   # 시험의 가짜 설정 — 디스크에 쓰지 않는다
-        # 일지는 보낼 줄과 같은 폴더의 commands.json (app/ledger.py)
+        # 일지는 보낼 줄과 같은 폴더의 commands.json (app/ledger.py) — 설정과 같은 자리, 예전 exe 옆 일지는 옮겨 온다.
+        # 시험의 가짜 설정(경로 없음)은 디스크에 쓰지 않는다
         from . import ledger
 
-        self.journal = Journal(ledger.journal_path(path) if path else None, keep=FINISHED_KEEP)
+        path, legacy = ledger.paths_of(config)
+        self.journal = Journal(ledger.journal_path(path, legacy) if path else None, keep=FINISHED_KEEP)
         self.finished = self.journal.finished
         self.failed = self.journal.failed   # finished 가운데 실패한 것 — 같은 신호에 싣는다
         self.boot = uuid.uuid4().hex[:12]   # 켤 때마다 — 중앙이 '다시 켜졌다' 를 안다

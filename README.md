@@ -26,7 +26,14 @@ pip install -r requirements.txt
 python printer_server.py
 ```
 
-- `config.json`, `data/`, `error.log`, `server.log`는 **실행 파일(또는 스크립트) 옆**에 생깁니다.
+- **설정(`config.json`)과 보낼 줄(`outbox/`)은 `%LOCALAPPDATA%\CoreDotPrinter`** 에 둡니다 — exe 를 어디에 두든, 옮기든, 새 판을
+  다른 폴더에서 켜든 같은 설정을 씁니다 (2.10.10, `app/config.py` `fixed_config_path`). 처음 켤 때는 예전 판이 exe 옆에 둔
+  `config.json`(없으면 자동 실행에 등록된 exe 의 폴더 · 바탕 화면 · 다운로드 가운데 가장 나중 것)을 이어받고, exe 옆의 옛
+  보낼 줄도 옮겨 옵니다. 그 자리에 쓸 수 없는 PC 만 예전처럼 exe 옆. 경로를 정해 준 시험 도구(`Config(path)`)도 예전처럼.
+- `data/`, `error.log`, `server.log`, `startup.log` 는 **실행 파일(또는 스크립트) 옆**에 생깁니다 (못 쓰면 `%LOCALAPPDATA%\CoreDotPrinter`).
+- exe 가 풀어 두는 프로그램 파일은 `%LOCALAPPDATA%\CoreDotPrinter\<판>` (두 번째 실행부터 빠른 까닭) — 켜진 지 20초 뒤 옛 판의
+  폴더(판마다 120~130MB)를 지웁니다. 지금 켜진 판 · 다른 프로그램이 쥔 폴더는 두고, 이름을 바꾼 뒤 지워 반쯤 지운 폴더가 남지 않게
+  (`app/cleanup.py`, 개발 실행에서는 안 함).
 - 프로젝트 루트에서 `python src/printer_server.py`로 실행해도 경로가 `src/` 기준으로 잡힙니다 (`_normalize_argv0`).
 
 ### 단위 테스트
@@ -214,7 +221,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 - **누락 · 두 장 막기**: 지시에 `ack` 가 실려 오면 뽑기 전에 `POST /agents/{host}/ack` — 409 면 버린다(중앙이 이미 다른 프린터로
   보냄). 끝낸 · 실패한 · 넘기던(spooling) 지시와 '빼 달라' 를 보낼 줄 폴더(`outbox`)의 `commands.json` 에 남기고 신호에 `boot` · `spooling` 을 싣는다. 중앙에 보낸 장 · 이 PC 에서 뽑은 장 · 들고 있는 장은 열쇠마다 같은 폴더에 남는다 (`app/ledger.py`).
   지시는 프린터마다 따로 처리(`_lane_loop`). 결과에 실패 단계(`stage`: download · queue · spool)
-- **보낼 줄** (`app/outbox.py`, 설정 옆 `outbox/`): 받았을 수도 있을 때(시간 초과 · 리셋 · 5xx)와 넘기기만 하는 PC 가 중앙에 닿지 않을 때
+- **보낼 줄** (`app/outbox.py`, 설정과 같은 자리의 `outbox/` — 2.10.10 부터 `%LOCALAPPDATA%\CoreDotPrinter\outbox`): 받았을 수도 있을 때(시간 초과 · 리셋 · 5xx)와 넘기기만 하는 PC 가 중앙에 닿지 않을 때
   카드를 디스크에 들고 같은 `job_key` 로 다시 보낸다. 사이트에는 `job_id: pending-<열쇠>` (200). 프린터가 있는 PC 는 30초 뒤 직접
   뽑고 뽑은 **뒤에** '빼 달라'. 15분이 지나면 버린다. `GET /print-jobs/by-key/<열쇠>` — 사이트가 화면이 닫힌 장을 찾는다
 - **기기 ID** (`device_id`, 처음 켤 때 만듦): 이름이 같은 PC 를 중앙이 가린다 — 중앙이 `-2` 같은 이름을 주면 그 이름을 쓴다
@@ -287,7 +294,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.9","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
+| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.10","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다 | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->
@@ -304,6 +311,8 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 ---
 
 ## 5. 설정 (`config.json`)
+
+자리: `%LOCALAPPDATA%\CoreDotPrinter\config.json` (2.10.10 — exe 위치와 상관없이. 위 '실행' 참고). 옛 판(≤2.10.9)은 exe 옆.
 
 | 키 | 타입 | 기본 | 설명 |
 |---|---|---|---|

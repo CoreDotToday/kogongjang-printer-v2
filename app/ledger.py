@@ -66,22 +66,43 @@ def _gather(folder, candidates):
             _absorb(journal, os.path.join(folder, JOURNAL_NAME), folder, after=None)
 
 
-def candidates(config_path):
-    """기록 폴더 후보 — 설정 옆 → LOCALAPPDATA → 임시 폴더."""
+def paths_of(config):
+    """설정 → (기록 폴더를 고를 설정 경로, 예전 자리). 2.10.10 부터 설정은 고정 자리(`config.file`, %LOCALAPPDATA%\
+    CoreDotPrinter)라 보낼 줄 · 일지도 그 옆에 둔다 — exe 가 옮겨지거나 새 판이 다른 폴더에서 켜져도 못 보낸 카드가 따라온다.
+    예전 판이 exe 옆(`config.path`)에 남긴 보낼 줄 · 일지는 처음 켤 때 옮겨 온다. 시험의 가짜 설정(경로 없음)은 (None, None)."""
+    file, path = getattr(config, "file", None), getattr(config, "path", None)
+    file = file if isinstance(file, str) and file else None
+    path = path if isinstance(path, str) and path else None
+    key = file or path
+    if not (key and path) or os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(key)):
+        return key, None
+    return key, path
+
+
+def candidates(config_path, legacy=None):
+    """기록 폴더 후보 — 설정 옆 → LOCALAPPDATA → 예전 자리(exe 옆, 옮겨 오기만) → 임시 폴더."""
     places = [os.path.dirname(config_path)] if isinstance(config_path, str) and config_path else []
     if os.environ.get("LOCALAPPDATA"):
         places.append(os.path.join(os.environ["LOCALAPPDATA"], "CoreDotPrinter"))
+    if isinstance(legacy, str) and legacy:
+        places.append(os.path.dirname(legacy))
     places.append(tempfile.gettempdir())
-    return [os.path.join(base, "outbox") for base in places]
+    folders = []
+    for base in places:
+        folder = os.path.join(base, "outbox")
+        if all(os.path.normcase(os.path.abspath(folder)) != os.path.normcase(os.path.abspath(f)) for f in folders):
+            folders.append(folder)
+    return folders
 
 
-def folder_for(config_path):
-    """기록 폴더 — 처음 쓸 수 있는 후보. 한 번 고르면 이 실행 동안 그대로 (보낼 줄 · 일지가 같은 폴더)."""
+def folder_for(config_path, legacy=None):
+    """기록 폴더 — 처음 쓸 수 있는 후보. 한 번 고르면 이 실행 동안 그대로 (보낼 줄 · 일지가 같은 폴더).
+    legacy: 예전 판이 쓰던 설정 자리(exe 옆) — 그 옆의 보낼 줄 · 일지도 이 폴더로 옮겨 온다."""
     key = config_path if isinstance(config_path, str) else ""
     with _lock:
         if key in _folders:
             return _folders[key]
-        folders = candidates(config_path)
+        folders = candidates(config_path, legacy)
         for i, folder in enumerate(folders):
             try:
                 _probe_write(folder)
@@ -197,7 +218,7 @@ def _absorb(src, dst, folder, after):
         pass
 
 
-def journal_path(config_path):
+def journal_path(config_path, legacy=None):
     """지시 일지 — 기록 폴더의 commands.json (어느 후보 폴더도 쓸 수 없으면 설정 옆). 설정 경로가 없으면(시험의 가짜 설정) None.
 
     설정 옆에 둔 일지는 다음에 기록 폴더를 쓸 수 있게 되면 그 폴더의 일지에 합친다 — 예전엔 기록 폴더의 일지만 합쳐, 설정
@@ -206,7 +227,7 @@ def journal_path(config_path):
         return None
     beside = os.path.join(os.path.dirname(config_path) or ".", JOURNAL_NAME)
     try:
-        folder = folder_for(config_path)
+        folder = folder_for(config_path, legacy)
     except OSError as exc:
         logger.warning("지시 일지 폴더를 쓸 수 없습니다 — 설정 옆에 둡니다 (%s)", exc)
         return beside

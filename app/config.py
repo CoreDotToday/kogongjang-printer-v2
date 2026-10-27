@@ -3,8 +3,8 @@
 import json
 import logging
 import os
+import re
 import sys
-import tempfile
 import threading
 
 from . import DEFAULT_PORT, PORT_MIN, PORT_MAX
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 # 감추는 값 — 윈도우 DPAPI(이 PC 범위, app/secret.py). 다른 PC 로 옮긴 config.json 에서는 빈칸으로 읽힌다
 SECRET_KEYS = ("central_join_key",)
 SECRET_MAPS = {"central_tokens": "token"}   # 중앙마다 {id: {token, host, url}} — 그 안의 token
-# 대신 자리(LOCALAPPDATA)의 설정에 적는 '어느 exe 의 설정인가' (exe 옆 config.json 경로) — 읽을 때 뗀다
+# 2.10.9 가 대신 자리(LOCALAPPDATA)의 설정에 적던 '어느 exe 의 설정인가' — 이제 쓰지 않고, 읽을 때 뗀다
 HOME_KEY = "_config_home"
 
 
@@ -35,14 +35,35 @@ def default_config_path():
     return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "config.json")
 
 
-def fallback_config_path():
-    """exe 옆에 쓸 수 없을 때 설정을 두는 곳 — %LOCALAPPDATA%\\CoreDotPrinter\\config.json (LOCALAPPDATA 가 없으면 None).
+def fixed_config_path():
+    """설정을 두는 고정 자리 — %LOCALAPPDATA%\\CoreDotPrinter\\config.json (LOCALAPPDATA 가 없으면 None).
 
-    exe 를 둔 폴더에 쓰기가 막힌 PC 가 있다 — 디펜더의 '제어된 폴더 액세스'(바탕 화면 · 문서 폴더), 쓰기 권한이 없는 폴더,
-    압축 파일 안에서 바로 연 exe(윈도우가 임시 폴더에 풀었다가 지운다). 예전엔 저장이 로그 한 줄만 남기고 실패해, 껐다 켜면
-    윈도우 시작 시 자동 실행 · 키오스크 주소 · 크롬 시작 옵션이 모두 풀려 있었다 (현장 2026-10-27)."""
+    2.10.10 부터 설정은 exe 가 어디 있든 여기에 둔다. 예전(≤2.10.9)엔 exe 옆 config.json 이라, 다운로드 폴더에서 켠 exe 를
+    바탕 화면으로 옮기거나 새 판을 다른 폴더에서 켜면 빈 설정으로 시작했다 — 주소 · 자동 실행 · 프린터 줄이 풀리고, 기기 ID 가
+    새로 생겨 중앙은 같은 PC 를 'PC-2' 로 받았다 (현장 2026-10-27). 사용자 폴더라 관리자 권한도, 디펜더의 '제어된 폴더
+    액세스'(바탕 화면 · 문서) 보호도 걸리지 않는다 — exe 를 푼 폴더(…\\CoreDotPrinter\\<판>)와 같은 곳이다."""
     base = os.environ.get("LOCALAPPDATA")
     return os.path.join(base, "CoreDotPrinter", "config.json") if base else None
+
+
+def earlier_config_paths():
+    """고정 자리에 설정이 아직 없을 때(이 PC 에서 2.10.10 이상을 처음 켤 때) 이어받을 예전 설정 후보 — exe 옆 다음으로.
+    자동 실행에 등록된 exe 의 폴더(지난번에 쓰던 exe), 바탕 화면, 다운로드. 있는 것 가운데 가장 나중에 저장된 것을 쓴다."""
+    paths = []
+    try:
+        from . import autostart
+
+        command = autostart.registered_command() or ""
+    except Exception:   # 윈도우가 아님 · 레지스트리를 못 읽음
+        command = ""
+    quoted = re.findall(r'"([^"]+)"', command)
+    exe = quoted[-1] if quoted else command.strip()
+    if exe:
+        paths.append(os.path.join(os.path.dirname(exe), "config.json"))
+    profile = os.environ.get("USERPROFILE")
+    if profile:
+        paths += [os.path.join(profile, "Desktop", "config.json"), os.path.join(profile, "Downloads", "config.json")]
+    return paths
 
 
 def _writable(folder):
@@ -54,16 +75,6 @@ def _writable(folder):
         os.remove(tmp)
         return True
     except OSError:
-        return False
-
-
-def _volatile(path):
-    """임시 폴더 안인지 — 압축 파일 안의 exe 를 바로 열면 윈도우가 임시 폴더에 풀어 연다. 거기 쓴 설정은 곧 지워진다."""
-    try:
-        tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
-        here = os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(path))))
-        return os.path.commonpath([tmp, here]) == tmp
-    except (ValueError, OSError):   # 다른 드라이브 등
         return False
 
 
@@ -79,47 +90,57 @@ def _same(a, b):
 
 
 class Config:
-    """설정 하나. `path` 는 이 프로그램의 자리(exe 옆 config.json) — 보낼 줄 폴더 · 중앙 데이터 폴더 · 방화벽 확인이 이 자리를
-    기준으로 고른다. 실제로 읽고 쓰는 파일은 `file` — 보통 `path` 와 같고, exe 옆에 쓸 수 없으면 대신 자리(fallback)."""
+    """설정 하나. 실제로 읽고 쓰는 파일은 `file` — 보통은 고정 자리(%LOCALAPPDATA%\\CoreDotPrinter\\config.json),
+    경로를 정해 준 시험 · 고정 자리에 쓸 수 없는 PC 는 exe 옆. `path` 는 exe 옆 config.json 자리 그대로 — 중앙 데이터 폴더 ·
+    방화벽 확인이 이 자리를 기준으로 고르고, 옛 판(≤2.10.9)의 설정 · 보낼 줄이 여기 남아 있다."""
 
-    def __init__(self, path=None, fallback=None):
+    def __init__(self, path=None, fixed=None, earlier=None):
         if path is None:
-            path, fallback = default_config_path(), fallback_config_path()
+            path, fixed = default_config_path(), fixed_config_path()
+            earlier = earlier_config_paths if earlier is None else earlier
         self.path = path
-        self._fallback = fallback
+        self._fixed = fixed
+        self._earlier = earlier or (lambda: [])
         self._lock = threading.Lock()
         self.file, source = self._choose()
+        #: 이번에 다른 자리에서 이어받은 설정 파일 (화면 로그에 한 줄) — 없으면 None
+        self.imported = None
         self._data = self._load(source)
         if not _same(source, self.file):
-            # 다른 자리에 저장된 설정을 이어받았다 — 바로 이 자리에 써 둔다 (다음에 켤 때도 같은 것을 읽게)
+            if os.path.isfile(source):
+                self.imported = source
+                logger.info("예전 설정 %s 을 이어받아 %s 에 둡니다", source, self.file)
             with self._lock:
-                self._save_locked()
-        if not _same(self.file, self.path):
-            logger.warning("설정을 이 프로그램 폴더(%s)에 저장할 수 없어 %s 에 저장합니다",
-                           os.path.dirname(self.path), self.file)
+                self._save_locked()   # 바로 이 자리에 써 둔다 — 다음에 켤 때는 여기서 읽는다
         self._conceal_plain()
 
-    def _choose(self):
-        """(쓸 파일, 읽을 파일). 쓸 파일은 exe 옆 — 거기 쓸 수 없거나 임시 폴더면 대신 자리."""
-        home, alt = self.path, self._fallback
-        if not alt or _same(alt, home):
-            return home, home
-        if _volatile(home) or not _writable(os.path.dirname(os.path.abspath(home))):
-            # 처음 옮길 때는 exe 옆의 설정(읽히면)을 이어받는다
-            return alt, (alt if os.path.isfile(alt) else home)
-        # exe 옆에 쓸 수 있다 — 막혔던 동안 대신 자리에 쌓인 '이 exe 의' 설정이 더 새것이면 이어받는다.
-        # 다른 폴더의 exe(시험용 사본 등)가 대신 자리에 남긴 설정은 읽지 않는다 — 대신 자리는 PC 에 하나다
-        if os.path.isfile(alt) and _mtime(alt) > _mtime(home) and self._left_by_me(alt):
-            return home, alt
-        return home, home
+    @property
+    def beside_exe(self):
+        """설정을 exe 옆에 두고 있는지 — 고정 자리에 쓸 수 없는 PC (경로를 정해 준 시험은 아님)."""
+        return bool(self._fixed) and _same(self.file, self.path) and not _same(self._fixed, self.path)
 
-    def _left_by_me(self, alt):
+    def _choose(self):
+        """(쓸 파일, 읽을 파일). 쓸 파일은 고정 자리 — 거기 쓸 수 없으면 exe 옆 (예전처럼).
+        읽을 파일은 고정 자리에 이미 있으면 그것, 처음이면 exe 옆 설정, 그것도 없으면 예전에 쓰던 다른 자리의 설정."""
+        home, fixed = self.path, self._fixed
+        if not fixed or _same(fixed, home):
+            return home, home
+        if not _writable(os.path.dirname(os.path.abspath(fixed))):
+            logger.warning("설정 자리(%s)에 쓸 수 없어 이 프로그램 폴더에 둡니다", os.path.dirname(fixed))
+            return home, home
+        if os.path.isfile(fixed):
+            return fixed, fixed
+        if os.path.isfile(home):
+            return fixed, home
+        others = [p for p in self._earlier_paths() if os.path.isfile(p) and not _same(p, fixed)]
+        return fixed, (max(others, key=_mtime) if others else fixed)
+
+    def _earlier_paths(self):
         try:
-            with open(alt, "r", encoding="utf-8-sig") as f:
-                owner = json.load(f).get(HOME_KEY)
+            return list(self._earlier())
         except Exception:
-            return False
-        return isinstance(owner, str) and _same(owner, self.path)
+            logger.exception("예전 설정 자리를 찾지 못했습니다")
+            return []
 
     def _conceal_plain(self):
         """평문 비밀(손으로 적어 넣은 연결 키 등)을 감춰 다시 저장한다 (한 번)."""
@@ -171,24 +192,24 @@ class Config:
 
     def _save_locked(self):
         """임시 파일에 쓴 뒤 os.replace — 전원 차단 중에도 반쯤 쓰인 파일이 남지 않는다.
-        켜 둔 사이에 exe 옆 쓰기가 막히면(제어된 폴더 액세스를 켬 등) 대신 자리로 옮겨 저장한다."""
+        켜 둔 사이에 이 자리에 쓸 수 없게 되면 다른 자리(고정 자리 ↔ exe 옆)로 옮겨 저장한다 — 껐다 켜도 남게."""
         if self._write(self.file):
             return
-        alt = self._fallback
-        if alt and not _same(alt, self.file) and self._write(alt):
-            logger.warning("설정을 %s 에 저장할 수 없어 %s 에 저장합니다", self.file, alt)
-            self.file = alt
+        for other in (self._fixed, self.path):
+            if other and not _same(other, self.file) and self._write(other):
+                logger.warning("설정을 %s 에 저장할 수 없어 %s 에 저장합니다", self.file, other)
+                self.file = other
+                return
 
     def _write(self, target):
         tmp_path = None
         try:
             folder = os.path.dirname(target) or "."
             if not _same(target, self.path):
-                os.makedirs(folder, exist_ok=True)   # 대신 자리(LOCALAPPDATA\CoreDotPrinter)는 처음엔 없다
-            data = self._data if _same(target, self.path) else {**self._data, HOME_KEY: os.path.abspath(self.path)}
+                os.makedirs(folder, exist_ok=True)   # 고정 자리(LOCALAPPDATA\CoreDotPrinter)는 처음엔 없을 수 있다
             fd, tmp_path = safefile.new_temp(folder, "config.")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(self._data, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, target)

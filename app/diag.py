@@ -4,7 +4,8 @@
 표준 라이브러리만 사용한다 (진입점이 다른 어떤 것보다 먼저 import하므로).
 
 - startup.log : 기동 단계(stage)를 시각과 함께 기록. 어느 단계에서 죽었는지 바로 보인다.
-- 로그 폴더   : exe 옆이 원칙. 쓰기 불가(Program Files·네트워크 드라이브 등)면 %LOCALAPPDATA%\\CoreDotPrinter.
+- 로그 폴더   : %LOCALAPPDATA%\\CoreDotPrinter\\logs — 설정과 같은 자리라 exe 가 바탕 화면이든 다운로드든 그 옆에 아무것도 남기지
+                않는다 (2.10.12, 사용자 결정 2026-10-28). 거기 쓸 수 없으면 exe 옆. 예전 판이 exe 옆에 남긴 로그는 처음 켤 때 옮긴다.
 - Tee        : cmd에서 실행했을 때(콘솔 attach) stderr를 콘솔과 error.log 양쪽에 쓴다.
 - 스플래시    : Nuitka onefile 스플래시를 창 생성 직후 내린다.
 """
@@ -14,9 +15,13 @@ import tempfile
 import time
 
 APP_DIR_NAME = "CoreDotPrinter"
+LOG_DIR_NAME = "logs"
 STARTUP_LOG_NAME = "startup.log"
 ERROR_LOG_NAME = "error.log"
 STARTUP_LOG_MAX_BYTES = 256 * 1024
+#: 2.10.11 까지 exe 옆에 남던 로그 (server.log 는 app/server.py 가 1MB × 3 으로 돌린다)
+OLD_LOG_NAMES = ("startup.log", "startup.log.1", "error.log", "error.log.1",
+                 "server.log", "server.log.1", "server.log.2", "server.log.3")
 
 _log_dir_cache = None
 
@@ -27,9 +32,14 @@ def base_dir():
 
 
 def fallback_dir():
-    """exe 옆에 쓸 수 없을 때 쓰는 사용자 폴더."""
+    """이 프로그램의 사용자 폴더 — %LOCALAPPDATA%\\CoreDotPrinter (설정 · 맡긴 장도 여기)."""
     root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     return os.path.join(root, APP_DIR_NAME)
+
+
+def fixed_log_dir():
+    """로그를 두는 자리 — %LOCALAPPDATA%\\CoreDotPrinter\\logs."""
+    return os.path.join(fallback_dir(), LOG_DIR_NAME)
 
 
 def _short_name(path):
@@ -103,16 +113,46 @@ def is_writable_dir(path):
 
 
 def log_dir():
-    """로그 폴더 (1회 판정 후 캐시). exe 옆 → %LOCALAPPDATA%\\CoreDotPrinter → exe 옆(쓰기 실패는 무시)."""
+    """로그 폴더 (1회 판정 후 캐시). %LOCALAPPDATA%\\CoreDotPrinter\\logs → exe 옆 → (둘 다 못 쓰면) 그 logs (쓰기 실패는 무시)."""
     global _log_dir_cache
     if _log_dir_cache is None:
-        base = base_dir()
-        if is_writable_dir(base):
-            _log_dir_cache = base
+        fixed = fixed_log_dir()
+        if is_writable_dir(fixed):
+            _log_dir_cache = fixed
         else:
-            fb = fallback_dir()
-            _log_dir_cache = fb if is_writable_dir(fb) else base
+            base = base_dir()
+            _log_dir_cache = base if is_writable_dir(base) else fixed
     return _log_dir_cache
+
+
+def frozen():
+    """exe 로 도는가 (소스 실행 · 시험이 아닌가)."""
+    return bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
+
+
+def gather_old_logs():
+    """예전 판(2.10.11 까지)이 exe 옆에 남긴 로그를 로그 폴더로 옮긴다 — 바탕 화면에 startup.log · error.log · server.log 가 남지 않게.
+    exe 로 돌 때만 (소스 실행의 exe 옆은 저장소 · 파이썬 폴더다). 같은 이름이 이미 있으면 'exe옆-' 을 붙인다. 옮긴 개수, 실패는 넘긴다
+    (예전 판이 아직 그 파일을 쥐고 있으면 다음에)."""
+    if not frozen():
+        return 0
+    base, target = base_dir(), log_dir()
+    if os.path.normcase(os.path.abspath(base)) == os.path.normcase(os.path.abspath(target)):
+        return 0
+    moved = 0
+    for name in OLD_LOG_NAMES:
+        old = os.path.join(base, name)
+        if not os.path.isfile(old):
+            continue
+        new = os.path.join(target, name)
+        if os.path.exists(new):
+            new = os.path.join(target, "exe옆-" + name)
+        try:
+            os.replace(old, new)
+            moved += 1
+        except OSError:
+            continue
+    return moved
 
 
 def reset_log_dir_cache():

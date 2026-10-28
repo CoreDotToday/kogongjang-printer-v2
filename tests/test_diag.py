@@ -28,13 +28,17 @@ class LogDirTest(unittest.TestCase):
         os.chmod(self.exe_dir, stat.S_IRWXU)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_prefers_exe_dir_when_writable(self):
-        self.assertEqual(diag.log_dir(), self.exe_dir)
-        self.assertFalse(os.path.exists(self.fallback))
+    def logs(self):
+        return os.path.join(self.fallback, "logs")
 
-    def test_falls_back_when_exe_dir_not_writable(self):
-        with mock.patch.object(diag, "is_writable_dir", side_effect=lambda p: p != self.exe_dir):
-            self.assertEqual(diag.log_dir(), self.fallback)
+    def test_logs_live_with_the_settings_not_next_to_the_exe(self):
+        # 2.10.12 (사용자 결정 2026-10-28) — exe 가 바탕 화면에 있어도 그 옆에 로그가 쌓이지 않게
+        self.assertEqual(diag.log_dir(), self.logs())
+        self.assertEqual(os.listdir(self.exe_dir), [])
+
+    def test_next_to_the_exe_when_the_settings_folder_cannot_be_written(self):
+        with mock.patch.object(diag, "is_writable_dir", side_effect=lambda p: p != self.logs()):
+            self.assertEqual(diag.log_dir(), self.exe_dir)
 
     def test_result_is_cached(self):
         first = diag.log_dir()
@@ -44,6 +48,49 @@ class LogDirTest(unittest.TestCase):
     def test_probe_file_removed(self):
         self.assertTrue(diag.is_writable_dir(self.exe_dir))
         self.assertEqual(os.listdir(self.exe_dir), [])
+
+    def put(self, folder, name, text):
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_logs_an_older_version_left_next_to_the_exe_are_moved(self):
+        for name in ("startup.log", "error.log", "server.log", "server.log.2"):
+            self.put(self.exe_dir, name, "옛 " + name)
+        self.put(self.exe_dir, "config.json", "{}")                      # 로그가 아닌 것은 그대로
+        self.put(self.logs(), "error.log", "새 error")                  # 이미 있으면 덮지 않는다
+        with mock.patch.object(diag, "frozen", return_value=True):
+            self.assertEqual(diag.gather_old_logs(), 4)
+        self.assertEqual(os.listdir(self.exe_dir), ["config.json"])
+        with open(os.path.join(self.logs(), "server.log.2"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "옛 server.log.2")
+        with open(os.path.join(self.logs(), "error.log"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "새 error")
+        with open(os.path.join(self.logs(), "exe옆-error.log"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "옛 error.log")
+
+    def test_old_logs_are_left_alone_when_running_from_source_or_logging_beside_the_exe(self):
+        self.put(self.exe_dir, "error.log", "x")
+        self.assertEqual(diag.gather_old_logs(), 0)                     # 소스 실행 — exe 옆은 저장소 · 파이썬 폴더
+        diag.reset_log_dir_cache()
+        with mock.patch.object(diag, "frozen", return_value=True), \
+                mock.patch.object(diag, "is_writable_dir", side_effect=lambda p: p != self.logs()):
+            self.assertEqual(diag.gather_old_logs(), 0)                 # 로그가 exe 옆에 남는 PC
+        self.assertEqual(os.listdir(self.exe_dir), ["error.log"])
+
+    def test_a_log_still_held_by_an_old_version_is_skipped(self):
+        self.put(self.exe_dir, "server.log", "x")
+        self.put(self.exe_dir, "startup.log", "y")
+        real = os.replace
+
+        def held(src, dst):
+            if src.endswith("server.log"):
+                raise PermissionError("다른 프로세스가 사용 중")
+            return real(src, dst)
+
+        with mock.patch.object(diag, "frozen", return_value=True), mock.patch.object(diag.os, "replace", side_effect=held):
+            self.assertEqual(diag.gather_old_logs(), 1)
+        self.assertEqual(os.listdir(self.exe_dir), ["server.log"])
 
 
 class StartupLogTest(unittest.TestCase):

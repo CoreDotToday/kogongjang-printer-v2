@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""이 PC 를 중앙으로 — 중앙 프로그램(central.exe)을 옆에 두고 띄우고, 지켜보고, 끈다.
+"""이 PC 를 중앙으로 — 중앙 프로그램(central.exe)을 옆의 '중앙제어' 폴더에 두고 띄우고, 지켜보고, 끈다.
 
 **중앙을 띄우는 곳은 이 모듈 하나뿐이다** (개편 16-8). 나중에 코어닷프린트와 중앙을 한 exe 로 합치면 `command()` 만
 `코어닷프린트.exe --central …` 으로 바꾼다 — 받기 · 감시 · 다시 띄우기 · 끄기 · 로그는 그대로.
@@ -7,7 +7,10 @@
 - central.exe 가 옆에 없거나 판이 다르면 GitHub Releases 에서 **이 코어닷프린트와 함께 쓰는 판**(CENTRAL_VERSION)을 받는다.
   받은 파일은 크기와 SHA-256 을 확인한다 — 릴리스의 central.json(판 · 크기 · 해시), 없으면 GitHub 가 적어 둔 해시(digest).
   확인이 안 되면 쓰지 않는다. 인터넷이 없으면 "central.exe 를 이 폴더에 넣으세요".
-- 띄우기: `central.exe --data <이 폴더>\\중앙데이터 --port 8100 --no-browser`. 코어닷프린트는 8000 을 그대로 쓴다 — 키오스크 PC 들은
+- 자리: 코어닷프린트 옆의 **'중앙제어' 폴더 하나** — central.exe · central.exe.json · 데이터 가 다 그 안에 (2.10.12, 사용자 결정
+  2026-10-28: 바탕 화면에 하나씩 흩어져 생겼다). 2.10.11 까지 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 는
+  중앙이 돌고 있지 않을 때 그 폴더로 옮긴다 (`_gather_old`). 못 옮긴 동안은 예전 자리를 그대로 쓴다 — 데이터가 둘로 갈리지 않게.
+- 띄우기: `central.exe --data <중앙제어>\\데이터 --port 8100 --no-browser`. 코어닷프린트는 8000 을 그대로 쓴다 — 키오스크 PC 들은
   중앙의 방송으로 포트까지 알아낸다.
 - 이미 그 포트에서 중앙이 돌고 있으면(코어닷프린트만 다시 켠 경우) 새로 띄우지 않고 그것을 지켜본다.
 - 중앙이 죽으면 다시 띄운다 (2초 → 30초까지 늘려 가며). 켜자마자 죽기를 5번 되풀이하면 멈추고 알린다.
@@ -33,7 +36,9 @@ RELEASE_REPO = "CoreDotToday/coredot-printer-central"
 EXE_NAME = "central.exe"
 MANIFEST_NAME = "central.json"     # 릴리스에 central.exe 와 함께 올리는 {version, size, sha256}
 MARKER_NAME = "central.exe.json"   # 이 폴더에 받아 확인한 central.exe 의 {version, size, sha256}
-DATA_DIR_NAME = "중앙데이터"
+FOLDER_NAME = "중앙제어"            # 코어닷프린트 옆 — 중앙의 것은 다 이 안에
+DATA_DIR_NAME = "데이터"
+OLD_DATA_DIR_NAME = "중앙데이터"     # 2.10.11 까지 코어닷프린트 옆에 바로 두던 데이터 폴더
 CENTRAL_PORT = 8100
 
 START_WAIT = 90.0          # 띄운 뒤 중앙이 답할 때까지 (처음엔 Redis 를 풀고 대시보드를 싣느라 느리다)
@@ -85,11 +90,12 @@ def parse_digest(text):
 
 
 class CentralHost:
-    """이 PC 의 중앙 하나. folder = 코어닷프린트가 있는 폴더 (config.json 옆)."""
+    """이 PC 의 중앙 하나. base = 코어닷프린트가 있는 폴더 (exe 옆), folder = 그 안의 '중앙제어'."""
 
-    def __init__(self, folder, version=CENTRAL_VERSION, port=CENTRAL_PORT, fetch=http_fetch,
+    def __init__(self, base, version=CENTRAL_VERSION, port=CENTRAL_PORT, fetch=http_fetch,
                  popen=subprocess.Popen, on_state=None, base_url=None, api=None, kill_tree=None):
-        self.folder = folder
+        self.base = base
+        self.folder = os.path.join(base, FOLDER_NAME)
         self.version = version
         self.port = port
         self.fetch = fetch
@@ -110,13 +116,40 @@ class CentralHost:
         self.progress = (0, 0)   # 받는 중 (받은 바이트, 전체)
 
     # -- 경로 ------------------------------------------------------------
+    def _here_or_old(self, new, old):
+        """'중앙제어' 안의 것. 그것이 없고 예전 자리(코어닷프린트 옆)에만 있으면 예전 것 — 아직 옮기지 못했다
+        (그 자리의 중앙이 돌고 있거나 옮기기가 실패). 데이터를 새 빈 폴더로 시작하면 큐가 둘로 갈린다."""
+        if not os.path.exists(new) and os.path.exists(old):
+            return old
+        return new
+
     @property
     def exe_path(self):
-        return os.path.join(self.folder, EXE_NAME)
+        return self._here_or_old(os.path.join(self.folder, EXE_NAME), os.path.join(self.base, EXE_NAME))
 
     @property
     def data_dir(self):
-        return os.path.join(self.folder, DATA_DIR_NAME)
+        return self._here_or_old(os.path.join(self.folder, DATA_DIR_NAME), os.path.join(self.base, OLD_DATA_DIR_NAME))
+
+    def _gather_old(self):
+        """2.10.11 까지 코어닷프린트 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 를 '중앙제어' 로 옮긴다.
+        중앙이 돌고 있지 않을 때만 부른다 (도는 중앙의 Redis 가 데이터를 쥐고 있다). 새 자리에 이미 있으면 그대로 두고,
+        못 옮기면 다음에 — 그동안은 `_here_or_old` 가 예전 자리를 쓴다. 옮긴 것의 이름 목록."""
+        moved = []
+        for old_name, new_name in ((OLD_DATA_DIR_NAME, DATA_DIR_NAME), (EXE_NAME, EXE_NAME), (MARKER_NAME, MARKER_NAME)):
+            old = os.path.join(self.base, old_name)
+            new = os.path.join(self.folder, new_name)
+            if not os.path.exists(old) or os.path.exists(new):
+                continue
+            try:
+                os.makedirs(self.folder, exist_ok=True)
+                os.replace(old, new)
+                moved.append(old_name)
+            except OSError as e:
+                logger.warning("[이 PC 를 중앙으로] %s 를 %s 폴더로 옮기지 못했습니다 — 이번엔 예전 자리를 씁니다: %s", old_name, FOLDER_NAME, e)
+        if moved:
+            logger.info("[이 PC 를 중앙으로] %s 를 %s 로 옮겼습니다", " · ".join(moved), self.folder)
+        return moved
 
     @property
     def url(self):
@@ -183,8 +216,9 @@ class CentralHost:
 
     # -- 받기 ------------------------------------------------------------
     def _read_marker(self):
+        """쓸 central.exe 옆의 표시 (예전 자리의 exe 면 예전 자리의 표시)."""
         try:
-            with open(os.path.join(self.folder, MARKER_NAME), "r", encoding="utf-8-sig") as f:
+            with open(os.path.join(os.path.dirname(self.exe_path), MARKER_NAME), "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             return data if isinstance(data, dict) else None
         except (OSError, ValueError):
@@ -211,11 +245,12 @@ class CentralHost:
         return {"size": int(asset.get("size") or 0), "sha256": digest}
 
     def download(self):
-        """central.exe 를 받아 크기 · 해시를 확인하고 옆에 둔다. 틀리면 지우고 CentralBadFile."""
+        """central.exe 를 받아 크기 · 해시를 확인하고 '중앙제어' 폴더에 둔다. 틀리면 지우고 CentralBadFile."""
         self._set("downloading", f"v{self.version}")
         expected = self._expected()
         os.makedirs(self.folder, exist_ok=True)
-        part = self.exe_path + ".part"
+        target = os.path.join(self.folder, EXE_NAME)   # 예전 자리의 exe 가 있어도 받은 것은 늘 이 폴더에
+        part = target + ".part"
         h = hashlib.sha256()
         got = 0
         try:
@@ -234,7 +269,7 @@ class CentralHost:
                 raise CentralBadFile(f"받은 크기 {got} ≠ 릴리스의 {expected['size']} — 받다 끊겼을 수 있습니다")
             if h.hexdigest() != expected["sha256"]:
                 raise CentralBadFile("받은 파일의 해시가 릴리스와 다릅니다 — 쓰지 않습니다")
-            os.replace(part, self.exe_path)
+            os.replace(part, target)
         finally:
             if os.path.exists(part):
                 try:
@@ -261,6 +296,10 @@ class CentralHost:
                 return self.exe_path
             if isinstance(e, CentralBadFile):
                 raise
+            try:
+                os.makedirs(self.folder, exist_ok=True)   # 넣으라는 그 폴더가 있게
+            except OSError:
+                pass
             raise CentralMissing(f"central.exe 를 받지 못했습니다 ({e}).\n인터넷이 안 되면 central.exe(v{self.version})를 "
                                  f"이 폴더에 넣고 다시 켜세요:\n{self.folder}") from e
 
@@ -281,6 +320,7 @@ class CentralHost:
             self._thread.start()
 
     def _spawn(self):
+        os.makedirs(self.folder, exist_ok=True)
         os.makedirs(self.data_dir, exist_ok=True)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with self._spawn_lock:
@@ -337,6 +377,7 @@ class CentralHost:
                         self._stop.wait(min(5.0, BUSY_GRACE / 10))
                         continue
                     busy_since = None
+                    self._gather_old()   # 아무것도 안 돌 때만 — 예전 자리의 것을 '중앙제어' 로
                     self.ensure_exe()
                     if self._stop.is_set():
                         break

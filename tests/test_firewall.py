@@ -94,6 +94,16 @@ class ProgramsTest(unittest.TestCase):
         with mock.patch.object(firewall.sys, "executable", r"C:\Python312\python.exe"):
             self.assertEqual(firewall.programs(folder), [os.path.join(os.path.abspath(folder), "central.exe")])
 
+    def test_the_central_in_its_own_folder_is_looked_at(self):
+        # 2.10.12 — central.exe 는 옆 '중앙제어' 폴더에. 아직 옮기지 못한 바로 옆의 것도 본다
+        folder = tempfile.mkdtemp()
+        os.makedirs(os.path.join(folder, "중앙제어"))
+        open(os.path.join(folder, "중앙제어", "central.exe"), "wb").close()
+        with mock.patch.object(firewall.sys, "executable", r"C:\Python312\python.exe"):
+            self.assertEqual(firewall.programs(folder), [os.path.join(os.path.abspath(folder), "중앙제어", "central.exe")])
+            open(os.path.join(folder, "central.exe"), "wb").close()
+            self.assertEqual(len(firewall.programs(folder)), 2)
+
 
 @unittest.skipUnless(os.name == "nt", "윈도우 방화벽")
 class RealFirewallTest(unittest.TestCase):

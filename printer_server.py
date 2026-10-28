@@ -27,7 +27,7 @@ def _base_dir():
 
 def _emergency_log(message):
     """app.diag조차 import되지 않을 때(onefile 손상 등)의 최후 기록. 실패는 무시."""
-    for folder in (_base_dir(), os.path.join(os.environ.get("LOCALAPPDATA", ""), "CoreDotPrinter")):
+    for folder in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "CoreDotPrinter", "logs"), _base_dir()):
         try:
             os.makedirs(folder, exist_ok=True)
             with open(os.path.join(folder, "startup.log"), "a", encoding="utf-8") as f:
@@ -120,7 +120,10 @@ if __name__ == "__main__":
         _emergency_log("app.diag import 실패 (배포 파일 손상 가능):\n" + traceback.format_exc())
         raise
 
+    gathered = diag.gather_old_logs()   # 예전 판이 exe 옆에 남긴 로그 → 로그 폴더 (첫 기록보다 먼저 — 옛 startup.log 를 잇게)
     diag.mark("start", " | ".join(diag.environment_summary()))
+    if gathered:
+        diag.mark("old logs moved", f"{gathered}개 — exe 옆 → {diag.log_dir()}")
     diag.redirect_output()          # stderr → error.log (+콘솔), 이전 로그는 error.log.1
     diag.mark("output redirected", f"console={diag.has_console()}")
 

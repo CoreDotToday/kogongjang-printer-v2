@@ -30,7 +30,7 @@ _file_handler = None   # 지연 생성 — 실패하면 False로 표시해 재�
 
 
 def server_log_path():
-    """server.log 경로 — startup.log·error.log 와 같은 폴더 (exe 옆, 못 쓰면 %LOCALAPPDATA%\\CoreDotPrinter)."""
+    """server.log 경로 — startup.log·error.log 와 같은 폴더 (%LOCALAPPDATA%\\CoreDotPrinter\\logs, 못 쓰면 exe 옆)."""
     try:
         from . import diag
 

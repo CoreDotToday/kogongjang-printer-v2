@@ -30,7 +30,14 @@ python printer_server.py
   다른 폴더에서 켜든 같은 설정을 씁니다 (2.10.10, `app/config.py` `fixed_config_path`). 처음 켤 때는 예전 판이 exe 옆에 둔
   `config.json`(없으면 자동 실행에 등록된 exe 의 폴더 · 바탕 화면 · 다운로드 가운데 가장 나중 것)을 이어받고, exe 옆의 옛
   보낼 줄도 옮겨 옵니다. 그 자리에 쓸 수 없는 PC 만 예전처럼 exe 옆. 경로를 정해 준 시험 도구(`Config(path)`)도 예전처럼.
-- `data/`, `error.log`, `server.log`, `startup.log` 는 **실행 파일(또는 스크립트) 옆**에 생깁니다 (못 쓰면 `%LOCALAPPDATA%\CoreDotPrinter`).
+- **로그(`startup.log` · `error.log` · `server.log`)도 `%LOCALAPPDATA%\CoreDotPrinter\logs`** (2.10.12 — 바탕 화면의 exe 옆에
+  쌓이지 않게). 예전 판이 exe 옆에 남긴 로그는 처음 켤 때 그리로 옮깁니다(같은 이름이 있으면 `exe옆-` 을 붙여서). 거기 쓸 수
+  없는 PC 만 exe 옆.
+- '이 PC 를 중앙으로' 를 켜면 exe 옆에 **`중앙제어` 폴더 하나**가 생기고 `central.exe` · `central.exe.json` · `데이터`(중앙의 큐 ·
+  기록)가 다 그 안에 들어갑니다 (2.10.12). 2.10.11 까지 exe 옆에 바로 두던 `central.exe` · `central.exe.json` · `중앙데이터` 는
+  중앙이 돌고 있지 않을 때 그 폴더로 옮깁니다 — 못 옮긴 동안은 예전 자리를 그대로 써 데이터가 둘로 갈리지 않습니다.
+  자리가 바뀌므로 윈도우 방화벽 창이 한 번 더 뜹니다 (central.exe 의 [허용]).
+- `data/`(틀 · 배경 · 글꼴을 직접 넣을 때)는 실행 파일 옆입니다.
 - exe 가 풀어 두는 프로그램 파일은 `%LOCALAPPDATA%\CoreDotPrinter\<판>` (두 번째 실행부터 빠른 까닭) — 켜진 지 20초 뒤 옛 판의
   폴더(판마다 120~130MB)를 지웁니다. 지금 켜진 판 · 다른 프로그램이 쥔 폴더는 두고, 이름을 바꾼 뒤 지워 반쯤 지운 폴더가 남지 않게
   (`app/cleanup.py`, 개발 실행에서는 안 함).
@@ -117,7 +124,7 @@ requirements.txt       고정 버전 의존성 (런타임 + 빌드)
 .github/workflows/ci.yml  GitHub Actions — Windows 테스트·빌드
 ```
 
-런타임 생성물(커밋 금지, `.gitignore` 처리됨): `config.json`, `data/`, `error.log*`, `server.log*`,
+런타임 생성물(커밋 금지, `.gitignore` 처리됨): `config.json`, `data/`, `error.log*`, `server.log*`, `중앙제어/`,
 `build_venv/`, `dist/`, `release/`.
 
 ---
@@ -338,7 +345,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | `device_id` | str | (자동) | 이 PC 의 기기 ID — 프로그램이 만든다. 다른 PC 로 복사하지 말 것 |
 | `device_machine` | str | (자동) | 그 기기 ID 를 만든 PC 의 지문 (sha256(MachineGuid\|PC 이름) 앞 16자). 지금 PC 와 다르면(설정째 옮김 · PC 이름 바꿈) 기기 ID · 중앙 토큰을 새로 한다 |
 | `central_tokens` | dict | {} | 중앙 ID → {token, host, url, proof} — 연결 번호 · 연결 키로 받은 이 PC 의 토큰. 프로그램이 저장·삭제한다 (DPAPI 로 감춤 — 다른 PC 로 복사하면 빈칸) |
-| `central_here` | bool | false | 이 PC 를 중앙으로 — 켜면 central.exe 를 옆에 띄우고(`app/central_host.py`) 이 PC 의 중앙제어도 그 중앙에 붙는다 |
+| `central_here` | bool | false | 이 PC 를 중앙으로 — 켜면 exe 옆 `중앙제어` 폴더의 central.exe 를 띄우고(`app/central_host.py`) 이 PC 의 중앙제어도 그 중앙에 붙는다 |
 | `central_rows` | dict | {} | 프린터 이름 → 중앙이 그 줄에 적어 준 설정 {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}. 신호의 `printers[].row_settings` 로 다시 알려 중앙을 바꿔도 새 중앙이 같은 설정으로 시작한다 (B4). 프로그램이 저장 |
 | `central_driver_settings` | dict | {} | 프린터 이름 → 중앙 대시보드의 '드라이버 설정' 으로 고른 설정 (DEVMODE base64). 중앙의 지시로 그 프린터에 뽑을 때는 이것만 쓴다 — 중앙의 용지 칸보다 먼저, 프린터 줄 속성과 따로 (2.10.11 — 그 전엔 줄이 없는 프린터만 여기, 줄이 있으면 그 줄에). 대시보드의 [지우기] (`driver-clear` 지시)로 지운다 |
 | `central_driver_papers` | dict | {} | 프린터 이름 → 그 설정의 용지 `{name, width_mm, height_mm, landscape}` — 신호의 `printers[].central_driver` 로 중앙 화면에 (2.10.11) |
@@ -354,9 +361,10 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 ## 6. 로그와 진단
 
-exe 옆 폴더에 쓸 수 없으면(Program Files·네트워크 드라이브) `%LOCALAPPDATA%\CoreDotPrinter\`에 기록된다.
+`%LOCALAPPDATA%\CoreDotPrinter\logs\` 에 기록된다 (2.10.12 — 그 전엔 exe 옆). 거기 쓸 수 없으면 exe 옆.
+기동이 실패하면 오류 창에 그 폴더가 적힌다.
 
-| 파일 (exe 옆) | 내용 |
+| 파일 (`logs\`) | 내용 |
 |---|---|
 | `startup.log` | 기동 단계: start(환경 정보) → output redirected → imports ok → config ok → gui created → mainloop → exit/FATAL. 어느 단계에서 멈췄는지 바로 보인다. 256KB 넘으면 `.1`로 회전 |
 | `error.log` | stderr. 시작 실패 traceback, `logging` WARNING 이상. 기동마다 새로 씀 |
@@ -398,7 +406,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류) |
 | `test_netutil.py` | 내부 IP 폴백 |
 | `test_entry.py` | argv0 정규화, error.log 회전, 중복 실행 감지 |
-| `test_diag.py` | 기동 진단 — 로그 폴더 폴백, startup.log 단계·회전, error.log 회전·stderr Tee, 스플래시 내리기, 8.3 짧은 이름의 Tcl/Tk 경로 |
+| `test_diag.py` | 기동 진단 — 로그 폴더(`%LOCALAPPDATA%\CoreDotPrinter\logs`, 못 쓰면 exe 옆) · exe 옆 옛 로그 옮기기, startup.log 단계·회전, error.log 회전·stderr Tee, 스플래시 내리기, 8.3 짧은 이름의 Tcl/Tk 경로 |
 | `test_changelog.py` | 릴리스 노트 파서·형태 |
 | `test_routing.py` † | 요청 → 프린터 줄 (용지 크기 먼저, 겹치면 이름, 엇갈리면 이름 + 경고) — `kind_rules.json`, 줄 별칭의 다른 이름 |
 | `test_infopage.py` | 프린터 줄 [시험] 한 장의 내용 |
@@ -423,7 +431,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_emergency.py` † | 비상용 줄 (16-12) — 같은 드라이버의 프린터를 옮겨 꽂으면 켬, 중앙이 그 종류를 다시 뽑을 수 있으면 끔 |
 | `test_driver_dialog.py` | 중앙의 '드라이버 설정 창 열기' (C-7) — 인쇄 줄과 따로, 시간 상한 · 중앙의 드라이버 설정이 먼저 (용지 칸보다, 줄 속성은 안 봄) · 못 쓰게 된 설정 · 지우기 · 신호의 용지 (2.10.11) |
 | `test_c_recheck.py` † | C 재검증 — 멈춤·다시 켬을 단계마다 넣어 본 것 (큐에 넣은 채 꺼진 돌려받은 장 등) |
-| `test_central_host.py` | 이 PC 를 중앙으로 — 받기(크기·해시)·띄우기·지켜보기·다시 띄우기·끄기 (가짜 서버·가짜 프로세스, 게시 안 함) |
+| `test_central_host.py` | 이 PC 를 중앙으로 — 받기(크기·해시)·띄우기·지켜보기·다시 띄우기·끄기, `중앙제어` 폴더 하나 · 2.10.11 까지의 자리(exe 옆 central.exe · 중앙데이터)에서 옮기기 · 못 옮기면 예전 자리 (가짜 서버·가짜 프로세스, 게시 안 함) |
 | `test_fake_printers.py` | 가짜 프린터 (부하 시험) — 걸리는 시간·'용지 없음'·신호 mode simulate |
 | `test_gui_code.py` | 중앙제어 탭의 연결 번호 칸 — 번호는 늘 있는 칸에, 없어지면 칸은 남긴 채 비움 (창은 띄우지 않음) |
 | `test_firewall.py` | 방화벽 상태 읽기 — 규칙으로 허용/막힘/없음, 화면 문구, 진짜 방화벽 읽기 (다른 프로그램을 띄우지 않음 · 바꾸지 않음) |

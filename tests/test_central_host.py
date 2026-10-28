@@ -63,13 +63,14 @@ class DownloadTest(unittest.TestCase):
     def host(self, files):
         return CentralHost(self.tmp, fetch=fake_fetch(files), port=1)
 
-    def test_a_verified_download_lands_next_to_the_program(self):
+    def test_a_verified_download_lands_in_the_central_folder(self):
         host = self.host({"central.json": manifest(), "central.exe": EXE})
-        self.assertEqual(host.ensure_exe(), os.path.join(self.tmp, "central.exe"))
+        self.assertEqual(host.ensure_exe(), os.path.join(self.tmp, "중앙제어", "central.exe"))
         with open(host.exe_path, "rb") as f:
             self.assertEqual(f.read(), EXE)
-        with open(os.path.join(self.tmp, central_host.MARKER_NAME), encoding="utf-8") as f:
+        with open(os.path.join(self.tmp, "중앙제어", central_host.MARKER_NAME), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["version"], central_host.CENTRAL_VERSION)
+        self.assertEqual(os.listdir(self.tmp), ["중앙제어"])      # 코어닷프린트 옆엔 그 폴더 하나뿐
         # 확인한 그 판이 있으면 다시 받지 않는다
         again = self.host({})
         self.assertEqual(again.ensure_exe(), host.exe_path)
@@ -103,15 +104,30 @@ class DownloadTest(unittest.TestCase):
         host = self.host({"central.json": OSError("인터넷 없음")})
         with self.assertRaises(CentralMissing) as caught:
             host.ensure_exe()
-        self.assertIn(self.tmp, str(caught.exception))
+        self.assertIn(os.path.join(self.tmp, "중앙제어"), str(caught.exception))
         self.assertIn("central.exe", str(caught.exception))
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "중앙제어")))   # 넣으라는 그 폴더가 있다
 
     def test_offline_with_a_file_put_there_by_hand_uses_it(self):
+        for where in (os.path.join(self.tmp, "중앙제어"), self.tmp):      # 그 폴더에, 또는 예전처럼 바로 옆에
+            os.makedirs(where, exist_ok=True)
+            with open(os.path.join(where, "central.exe"), "wb") as f:
+                f.write(EXE)
+            host = self.host({"central.json": OSError("인터넷 없음")})
+            with self.assertLogs("app.central_host", "WARNING"):
+                self.assertEqual(host.ensure_exe(), os.path.join(where, "central.exe"))
+            os.remove(os.path.join(where, "central.exe"))
+
+    def test_an_old_version_beside_the_program_is_replaced_in_the_folder(self):
+        """2.10.11 까지 바로 옆에 받아 둔 옛 판 — 새 판은 '중앙제어' 에 받고, 그 뒤로는 그것을 쓴다."""
         with open(os.path.join(self.tmp, "central.exe"), "wb") as f:
-            f.write(EXE)
-        host = self.host({"central.json": OSError("인터넷 없음")})
-        with self.assertLogs("app.central_host", "WARNING"):
-            self.assertEqual(host.ensure_exe(), host.exe_path)
+            f.write(b"old")
+        with open(os.path.join(self.tmp, central_host.MARKER_NAME), "w", encoding="utf-8") as f:
+            json.dump({"version": "2.2.7"}, f)
+        host = self.host({"central.json": manifest(), "central.exe": EXE})
+        self.assertEqual(host.ensure_exe(), os.path.join(self.tmp, "중앙제어", "central.exe"))
+        self.assertEqual(host.exe_path, os.path.join(self.tmp, "중앙제어", "central.exe"))
+        self.assertEqual(self.host({}).ensure_exe(), host.exe_path)     # 다시 받지 않는다
 
     def test_a_real_http_download(self):
         """urllib 길 그대로 — 이 PC 안의 HTTP 서버에서 받는다 (게시하지 않고)."""
@@ -207,10 +223,7 @@ class LifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        with open(os.path.join(self.tmp, "central.exe"), "wb") as f:
-            f.write(EXE)
-        with open(os.path.join(self.tmp, central_host.MARKER_NAME), "w", encoding="utf-8") as f:
-            json.dump({"version": central_host.CENTRAL_VERSION}, f)
+        LifecycleTest.put_exe(os.path.join(self.tmp, "중앙제어"))   # RestartRulesTest · OldLayoutTest 도 이 setUp 을 쓴다
         self.central = FakeCentral()
         self.addCleanup(self.central.server.server_close)
         self.addCleanup(self.central.server.shutdown)
@@ -221,8 +234,17 @@ class LifecycleTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.states = []
 
+    @staticmethod
+    def put_exe(folder):
+        """받아서 확인한 central.exe 가 그 폴더에 있다."""
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "central.exe"), "wb") as f:
+            f.write(EXE)
+        with open(os.path.join(folder, central_host.MARKER_NAME), "w", encoding="utf-8") as f:
+            json.dump({"version": central_host.CENTRAL_VERSION}, f)
+
     def popen(self, args, **kw):
-        self.args = args
+        self.args, self.kw = args, kw
         proc = FakeProc(self.central)
         self.procs.append(proc)
         return proc
@@ -246,9 +268,12 @@ class LifecycleTest(unittest.TestCase):
         with mock.patch.object(central_host, "_port_busy", return_value=False):
             host.start()
             self.assertTrue(self.wait(lambda: host.running))
-        self.assertEqual(self.args, [host.exe_path, "--data", os.path.join(self.tmp, "중앙데이터"),
+        self.assertEqual(self.args, [os.path.join(self.tmp, "중앙제어", "central.exe"),
+                                     "--data", os.path.join(self.tmp, "중앙제어", "데이터"),
                                      "--port", str(self.central.port), "--no-browser", "--behind-coredot"])
         self.assertTrue(os.path.isdir(host.data_dir))
+        self.assertEqual(self.kw["cwd"], os.path.join(self.tmp, "중앙제어"))
+        self.assertEqual(os.listdir(self.tmp), ["중앙제어"])
         self.assertEqual(host.join_key(), "4821")
         self.assertEqual(host.handover()["summary"], "대기 1장")
 
@@ -426,3 +451,73 @@ class RestartRulesTest(unittest.TestCase):
             self.assertNotEqual(host.state, "failed")
             self.central.up = True
             self.assertTrue(self.wait(lambda: host.running))
+
+
+class OldLayoutTest(unittest.TestCase):
+    """2.10.11 까지 코어닷프린트 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 — 2.10.12 는 '중앙제어' 폴더 하나에
+    모은다 (사용자 결정 2026-10-28: 바탕 화면에 하나씩 흩어져 생겼다). 데이터(큐)가 둘로 갈리면 안 된다."""
+
+    popen = LifecycleTest.popen
+    host = LifecycleTest.host
+    wait = LifecycleTest.wait
+
+    def setUp(self):
+        LifecycleTest.setUp(self)
+        shutil.rmtree(os.path.join(self.tmp, "중앙제어"))
+        LifecycleTest.put_exe(self.tmp)
+        self.folder = os.path.join(self.tmp, "중앙제어")
+        self.old_data = os.path.join(self.tmp, "중앙데이터")
+        os.makedirs(os.path.join(self.old_data, "data", "redis"))
+        with open(os.path.join(self.old_data, "data", "redis", "appendonly.aof"), "w", encoding="utf-8") as f:
+            f.write("기다리는 장")
+
+    def test_the_old_files_are_moved_into_the_folder_before_it_starts(self):
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=False):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+        self.assertEqual(os.listdir(self.tmp), ["중앙제어"])
+        self.assertEqual(sorted(os.listdir(self.folder)), sorted(["central.exe", central_host.MARKER_NAME, "데이터"]))
+        with open(os.path.join(self.folder, "데이터", "data", "redis", "appendonly.aof"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "기다리는 장")
+        self.assertEqual(self.args[:3], [os.path.join(self.folder, "central.exe"), "--data", os.path.join(self.folder, "데이터")])
+        self.assertEqual(host.fetch.calls, [])                              # 옮긴 exe 를 그대로 — 다시 받지 않는다
+
+    def test_a_central_still_running_from_the_old_place_is_left_there(self):
+        """옛 판이 띄운 중앙이 돌고 있다 — 그 Redis 가 데이터를 쥐고 있어 옮기지 않고, 그 자리의 '사람이 껐음' 표시를 본다."""
+        self.central.up = True
+        host = self.host()
+        host.start()
+        self.assertTrue(self.wait(lambda: host.running and host.adopted))
+        self.assertTrue(os.path.isdir(self.old_data))
+        self.assertEqual(host.data_dir, self.old_data)
+        with open(os.path.join(self.old_data, central_host.STOPPED_MARK), "w", encoding="utf-8") as f:
+            f.write('{"by": "대시보드"}')
+        self.central.up = False
+        self.assertTrue(self.wait(lambda: host.state == "off"))
+        self.assertEqual(self.procs, [])                                  # 껐다고 남겼으니 다시 켜지 않는다
+
+    def test_data_that_cannot_be_moved_is_used_where_it_is(self):
+        real = os.replace
+
+        def held(src, dst):
+            if src.endswith("중앙데이터"):
+                raise PermissionError("다른 프로세스가 사용 중")
+            return real(src, dst)
+
+        host = self.host()
+        with mock.patch.object(central_host, "_port_busy", return_value=False), \
+                mock.patch.object(central_host.os, "replace", side_effect=held), \
+                self.assertLogs("app.central_host", "WARNING"):
+            host.start()
+            self.assertTrue(self.wait(lambda: host.running))
+        self.assertEqual(self.args[2], self.old_data)          # 새 빈 데이터로 시작하지 않는다 — 큐가 둘로 갈린다
+        self.assertEqual(self.args[0], os.path.join(self.folder, "central.exe"))
+
+    def test_nothing_is_moved_over_a_folder_that_already_has_it(self):
+        LifecycleTest.put_exe(self.folder)
+        os.makedirs(os.path.join(self.folder, "데이터"))
+        host = self.host()
+        self.assertEqual(host._gather_old(), [])
+        self.assertTrue(os.path.isdir(self.old_data))           # 둘을 합치지 않는다 — 새 자리를 쓴다
+        self.assertEqual(host.data_dir, os.path.join(self.folder, "데이터"))

@@ -32,7 +32,7 @@ class LogDirTest(unittest.TestCase):
         return os.path.join(self.fallback, "logs")
 
     def test_logs_live_with_the_settings_not_next_to_the_exe(self):
-        # 2.10.12 (사용자 결정 2026-10-28) — exe 가 바탕 화면에 있어도 그 옆에 로그가 쌓이지 않게
+        # 2.10.11 을 10-28 다시 낸 판 (사용자 결정 2026-10-28) — exe 가 바탕 화면에 있어도 그 옆에 로그가 쌓이지 않게
         self.assertEqual(diag.log_dir(), self.logs())
         self.assertEqual(os.listdir(self.exe_dir), [])
 

@@ -27,7 +27,7 @@ NETWORK_NAMES = {1: "도메인", 2: "개인", 4: "공용"}
 
 def programs(folder):
     """받기를 여는 프로그램 경로 — 지금 도는 이 프로그램(onefile 이면 풀린 곳의 exe — 윈도우가 묻고 규칙을 만드는 것은 그것),
-    옆 '중앙제어' 폴더의 central.exe (2.10.11 까지는 바로 옆 — 아직 옮기지 못한 것도 본다)."""
+    옆 '중앙제어' 폴더의 central.exe (10-28 전 판까지는 바로 옆 — 아직 옮기지 못한 것도 본다)."""
     from .central_host import EXE_NAME, FOLDER_NAME
 
     out = []

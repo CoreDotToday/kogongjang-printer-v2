@@ -119,7 +119,7 @@ class DownloadTest(unittest.TestCase):
             os.remove(os.path.join(where, "central.exe"))
 
     def test_an_old_version_beside_the_program_is_replaced_in_the_folder(self):
-        """2.10.11 까지 바로 옆에 받아 둔 옛 판 — 새 판은 '중앙제어' 에 받고, 그 뒤로는 그것을 쓴다."""
+        """10-28 전 판까지 바로 옆에 받아 둔 옛 판 — 새 판은 '중앙제어' 에 받고, 그 뒤로는 그것을 쓴다."""
         with open(os.path.join(self.tmp, "central.exe"), "wb") as f:
             f.write(b"old")
         with open(os.path.join(self.tmp, central_host.MARKER_NAME), "w", encoding="utf-8") as f:
@@ -454,7 +454,7 @@ class RestartRulesTest(unittest.TestCase):
 
 
 class OldLayoutTest(unittest.TestCase):
-    """2.10.11 까지 코어닷프린트 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 — 2.10.12 는 '중앙제어' 폴더 하나에
+    """10-28 전 판까지 코어닷프린트 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 — 10-28 에 다시 낸 2.10.11 은 '중앙제어' 폴더 하나에
     모은다 (사용자 결정 2026-10-28: 바탕 화면에 하나씩 흩어져 생겼다). 데이터(큐)가 둘로 갈리면 안 된다."""
 
     popen = LifecycleTest.popen

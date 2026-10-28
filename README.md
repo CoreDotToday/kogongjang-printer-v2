@@ -30,11 +30,11 @@ python printer_server.py
   다른 폴더에서 켜든 같은 설정을 씁니다 (2.10.10, `app/config.py` `fixed_config_path`). 처음 켤 때는 예전 판이 exe 옆에 둔
   `config.json`(없으면 자동 실행에 등록된 exe 의 폴더 · 바탕 화면 · 다운로드 가운데 가장 나중 것)을 이어받고, exe 옆의 옛
   보낼 줄도 옮겨 옵니다. 그 자리에 쓸 수 없는 PC 만 예전처럼 exe 옆. 경로를 정해 준 시험 도구(`Config(path)`)도 예전처럼.
-- **로그(`startup.log` · `error.log` · `server.log`)도 `%LOCALAPPDATA%\CoreDotPrinter\logs`** (2.10.12 — 바탕 화면의 exe 옆에
+- **로그(`startup.log` · `error.log` · `server.log`)도 `%LOCALAPPDATA%\CoreDotPrinter\logs`** (2.10.11 을 10-28 다시 낸 판 — 바탕 화면의 exe 옆에
   쌓이지 않게). 예전 판이 exe 옆에 남긴 로그는 처음 켤 때 그리로 옮깁니다(같은 이름이 있으면 `exe옆-` 을 붙여서). 거기 쓸 수
   없는 PC 만 exe 옆.
 - '이 PC 를 중앙으로' 를 켜면 exe 옆에 **`중앙제어` 폴더 하나**가 생기고 `central.exe` · `central.exe.json` · `데이터`(중앙의 큐 ·
-  기록)가 다 그 안에 들어갑니다 (2.10.12). 2.10.11 까지 exe 옆에 바로 두던 `central.exe` · `central.exe.json` · `중앙데이터` 는
+  기록)가 다 그 안에 들어갑니다 (2.10.11 을 10-28 다시 낸 판). 10-28 전 판까지 exe 옆에 바로 두던 `central.exe` · `central.exe.json` · `중앙데이터` 는
   중앙이 돌고 있지 않을 때 그 폴더로 옮깁니다 — 못 옮긴 동안은 예전 자리를 그대로 써 데이터가 둘로 갈리지 않습니다.
   자리가 바뀌므로 윈도우 방화벽 창이 한 번 더 뜹니다 (central.exe 의 [허용]).
 - `data/`(틀 · 배경 · 글꼴을 직접 넣을 때)는 실행 파일 옆입니다.
@@ -361,7 +361,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 ## 6. 로그와 진단
 
-`%LOCALAPPDATA%\CoreDotPrinter\logs\` 에 기록된다 (2.10.12 — 그 전엔 exe 옆). 거기 쓸 수 없으면 exe 옆.
+`%LOCALAPPDATA%\CoreDotPrinter\logs\` 에 기록된다 (2.10.11 을 10-28 다시 낸 판 — 그 전엔 exe 옆). 거기 쓸 수 없으면 exe 옆.
 기동이 실패하면 오류 창에 그 폴더가 적힌다.
 
 | 파일 (`logs\`) | 내용 |
@@ -431,7 +431,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_emergency.py` † | 비상용 줄 (16-12) — 같은 드라이버의 프린터를 옮겨 꽂으면 켬, 중앙이 그 종류를 다시 뽑을 수 있으면 끔 |
 | `test_driver_dialog.py` | 중앙의 '드라이버 설정 창 열기' (C-7) — 인쇄 줄과 따로, 시간 상한 · 중앙의 드라이버 설정이 먼저 (용지 칸보다, 줄 속성은 안 봄) · 못 쓰게 된 설정 · 지우기 · 신호의 용지 (2.10.11) |
 | `test_c_recheck.py` † | C 재검증 — 멈춤·다시 켬을 단계마다 넣어 본 것 (큐에 넣은 채 꺼진 돌려받은 장 등) |
-| `test_central_host.py` | 이 PC 를 중앙으로 — 받기(크기·해시)·띄우기·지켜보기·다시 띄우기·끄기, `중앙제어` 폴더 하나 · 2.10.11 까지의 자리(exe 옆 central.exe · 중앙데이터)에서 옮기기 · 못 옮기면 예전 자리 (가짜 서버·가짜 프로세스, 게시 안 함) |
+| `test_central_host.py` | 이 PC 를 중앙으로 — 받기(크기·해시)·띄우기·지켜보기·다시 띄우기·끄기, `중앙제어` 폴더 하나 · 10-28 전 판까지의 자리(exe 옆 central.exe · 중앙데이터)에서 옮기기 · 못 옮기면 예전 자리 (가짜 서버·가짜 프로세스, 게시 안 함) |
 | `test_fake_printers.py` | 가짜 프린터 (부하 시험) — 걸리는 시간·'용지 없음'·신호 mode simulate |
 | `test_gui_code.py` | 중앙제어 탭의 연결 번호 칸 — 번호는 늘 있는 칸에, 없어지면 칸은 남긴 채 비움 (창은 띄우지 않음) |
 | `test_firewall.py` | 방화벽 상태 읽기 — 규칙으로 허용/막힘/없음, 화면 문구, 진짜 방화벽 읽기 (다른 프로그램을 띄우지 않음 · 바꾸지 않음) |

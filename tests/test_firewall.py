@@ -95,7 +95,7 @@ class ProgramsTest(unittest.TestCase):
             self.assertEqual(firewall.programs(folder), [os.path.join(os.path.abspath(folder), "central.exe")])
 
     def test_the_central_in_its_own_folder_is_looked_at(self):
-        # 2.10.12 — central.exe 는 옆 '중앙제어' 폴더에. 아직 옮기지 못한 바로 옆의 것도 본다
+        # 2.10.11 을 10-28 다시 낸 판 — central.exe 는 옆 '중앙제어' 폴더에. 아직 옮기지 못한 바로 옆의 것도 본다
         folder = tempfile.mkdtemp()
         os.makedirs(os.path.join(folder, "중앙제어"))
         open(os.path.join(folder, "중앙제어", "central.exe"), "wb").close()

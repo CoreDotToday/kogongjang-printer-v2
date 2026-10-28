@@ -7,8 +7,8 @@
 - central.exe 가 옆에 없거나 판이 다르면 GitHub Releases 에서 **이 코어닷프린트와 함께 쓰는 판**(CENTRAL_VERSION)을 받는다.
   받은 파일은 크기와 SHA-256 을 확인한다 — 릴리스의 central.json(판 · 크기 · 해시), 없으면 GitHub 가 적어 둔 해시(digest).
   확인이 안 되면 쓰지 않는다. 인터넷이 없으면 "central.exe 를 이 폴더에 넣으세요".
-- 자리: 코어닷프린트 옆의 **'중앙제어' 폴더 하나** — central.exe · central.exe.json · 데이터 가 다 그 안에 (2.10.12, 사용자 결정
-  2026-10-28: 바탕 화면에 하나씩 흩어져 생겼다). 2.10.11 까지 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 는
+- 자리: 코어닷프린트 옆의 **'중앙제어' 폴더 하나** — central.exe · central.exe.json · 데이터 가 다 그 안에 (2.10.11 을 10-28 다시 낸 판, 사용자 결정
+  2026-10-28: 바탕 화면에 하나씩 흩어져 생겼다). 10-28 전 판까지 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 는
   중앙이 돌고 있지 않을 때 그 폴더로 옮긴다 (`_gather_old`). 못 옮긴 동안은 예전 자리를 그대로 쓴다 — 데이터가 둘로 갈리지 않게.
 - 띄우기: `central.exe --data <중앙제어>\\데이터 --port 8100 --no-browser`. 코어닷프린트는 8000 을 그대로 쓴다 — 키오스크 PC 들은
   중앙의 방송으로 포트까지 알아낸다.
@@ -38,7 +38,7 @@ MANIFEST_NAME = "central.json"     # 릴리스에 central.exe 와 함께 올리�
 MARKER_NAME = "central.exe.json"   # 이 폴더에 받아 확인한 central.exe 의 {version, size, sha256}
 FOLDER_NAME = "중앙제어"            # 코어닷프린트 옆 — 중앙의 것은 다 이 안에
 DATA_DIR_NAME = "데이터"
-OLD_DATA_DIR_NAME = "중앙데이터"     # 2.10.11 까지 코어닷프린트 옆에 바로 두던 데이터 폴더
+OLD_DATA_DIR_NAME = "중앙데이터"     # 10-28 전 판까지 코어닷프린트 옆에 바로 두던 데이터 폴더
 CENTRAL_PORT = 8100
 
 START_WAIT = 90.0          # 띄운 뒤 중앙이 답할 때까지 (처음엔 Redis 를 풀고 대시보드를 싣느라 느리다)
@@ -132,7 +132,7 @@ class CentralHost:
         return self._here_or_old(os.path.join(self.folder, DATA_DIR_NAME), os.path.join(self.base, OLD_DATA_DIR_NAME))
 
     def _gather_old(self):
-        """2.10.11 까지 코어닷프린트 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 를 '중앙제어' 로 옮긴다.
+        """10-28 전 판까지 코어닷프린트 옆에 바로 두던 central.exe · central.exe.json · 중앙데이터 를 '중앙제어' 로 옮긴다.
         중앙이 돌고 있지 않을 때만 부른다 (도는 중앙의 Redis 가 데이터를 쥐고 있다). 새 자리에 이미 있으면 그대로 두고,
         못 옮기면 다음에 — 그동안은 `_here_or_old` 가 예전 자리를 쓴다. 옮긴 것의 이름 목록."""
         moved = []

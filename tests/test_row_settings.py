@@ -94,12 +94,14 @@ class MakeRowTest(unittest.TestCase):
         self.assertEqual(asked, [("EPSON", "")])
         self.assertIsNone(config.get("printer_rows"))
 
-    def test_add_row_keeps_names_unique_and_respects_the_limit(self):
+    def test_add_row_shares_the_kind_name_and_respects_the_limit(self):
         rows = [{"alias": "", "printer": "IDP", "devmode": None, "paper": None},
                 {"alias": "포토카드", "printer": "HITI", "devmode": None, "paper": None}]
         self.assertIsNone(aliases.add_row(rows, "IDP", "스티커"))               # 이미 줄이 있다
-        added = aliases.add_row(rows, "EPSON", "포토카드")                       # 별칭이 겹친다 → 별칭 없이
-        self.assertEqual((added[-1]["alias"], added[-1]["printer"]), ("", "EPSON"))
+        added = aliases.add_row(rows, "EPSON", "포토카드")                       # 같은 종류의 다른 프린터 — 같은 별칭으로 (2.10.11)
+        self.assertEqual((added[-1]["alias"], added[-1]["printer"]), ("포토카드", "EPSON"))
+        shadow = aliases.add_row(rows, "EPSON", "HITI", installed_printers=["HITI", "EPSON"])
+        self.assertEqual(shadow[-1]["alias"], "")                               # 실제 프린터 이름과 같은 별칭 → 별칭 없이
         full = [{"alias": f"p{i}", "printer": f"P{i}", "devmode": None, "paper": None} for i in range(aliases.MAX_ROWS)]
         self.assertIsNone(aliases.add_row(full, "NEW", "스티커"))
 

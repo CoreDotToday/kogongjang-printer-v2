@@ -126,9 +126,9 @@ def _paper_match(papers, paper_name, paper_mm):
 
 
 def _row(name, entry, kinds, papers_of=None, rev=""):
-    """비상용 줄 하나. 드라이버 설정은 이 PC 의 드라이버에서 쓸 수 있을 때만 — 판이 달라 못 쓰면 이 PC 드라이버의 기본 설정에.
-    용지는 이 PC 의 드라이버에서 중앙 PC 에서 쓰던 이름, 없으면 그 종류의 크기로 찾아 넣는다 (중앙 인쇄의 with_paper 와 같다 —
-    C 재검증: 판이 다르면 설정 없이 기본 용지로 뽑았고, 설정 없는 줄은 용지 크기로 고를 수도 없었다)."""
+    """비상용 줄 하나. 중앙 인쇄와 같은 차례 (2.10.11): 중앙 PC 에서 쓰던 드라이버 설정을 이 PC 의 드라이버에서 쓸 수 있으면
+    **그것 그대로** (용지도 그 설정의 것). 없거나 판이 달라 못 쓰면 이 PC 드라이버의 기본 설정에 용지만 — 중앙 PC 에서 쓰던 이름,
+    없으면 그 종류의 크기로 찾아 넣는다 (C 재검증: 판이 다르면 기본 용지로 뽑았고, 설정 없는 줄은 용지 크기로 고를 수도 없었다)."""
     info = kinds.get(entry.get("kind")) or {}
     names = [n for n in [info.get("label"), *(info.get("names") or [])] if n] or [str(entry.get("kind"))]
     names = list(dict.fromkeys(names))
@@ -141,15 +141,16 @@ def _row(name, entry, kinds, papers_of=None, rev=""):
             raw = None
     paper_name = str(entry.get("paper") or "")
     paper_mm = info.get("paper_mm")
-    try:
-        match = _paper_match(list(papers_of(name) or []) if papers_of is not None else [], paper_name, paper_mm)
-        if match is not None:
-            raw = devmode.with_paper(raw or devmode.default_devmode(name), match["id"], match.get("name") or "")
-            paper_name = match.get("name") or paper_name
-        elif raw is None:
-            raw = devmode.default_devmode(name)   # 이 PC 드라이버의 기본 설정 — 줄은 그 종류의 용지 크기로 고른다
-    except Exception:
-        logger.debug("비상용 줄 용지를 맞추지 못함 (%s)", name, exc_info=True)
+    if raw is None:
+        try:
+            match = _paper_match(list(papers_of(name) or []) if papers_of is not None else [], paper_name, paper_mm)
+            if match is not None:
+                raw = devmode.with_paper(devmode.default_devmode(name), match["id"], match.get("name") or "")
+                paper_name = match.get("name") or paper_name
+            else:
+                raw = devmode.default_devmode(name)   # 이 PC 드라이버의 기본 설정 — 줄은 그 종류의 용지 크기로 고른다
+        except Exception:
+            logger.debug("비상용 줄 용지를 맞추지 못함 (%s)", name, exc_info=True)
     paper = ({"name": paper_name, "width_mm": paper_mm[0], "height_mm": paper_mm[1]}
              if isinstance(paper_mm, (list, tuple)) and len(paper_mm) == 2 else None)
     offset = entry.get("offset") if isinstance(entry.get("offset"), (list, tuple)) else None

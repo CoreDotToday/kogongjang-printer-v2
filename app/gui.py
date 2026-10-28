@@ -1205,8 +1205,8 @@ class PrinterAPILauncher:
         label.configure(text=(
             "지금은 중앙이 정함 — 이 PC 는 사이트의 장을 중앙으로 넘기기만 합니다 (프린터는 중앙 PC 에). "
             "아래 줄은 중앙제어를 끄거나 비상용 줄일 때만 씁니다" if forward else
-            "지금은 중앙이 정함 — 사이트의 장을 어느 프린터로 보낼지는 중앙이 정합니다 (이 PC 의 프린터도 중앙 대시보드에서). "
-            "아래 줄 고르기는 중앙에 닿지 않을 때 · 중앙제어를 끄면 씁니다"))
+            "지금은 중앙이 정함 — 어느 프린터로 · 어떤 드라이버 설정 · 용지로 찍을지는 중앙 대시보드에서 정합니다. "
+            "아래 줄(별칭 · 속성)은 중앙에 닿지 않을 때 · 중앙제어를 끄면 씁니다"))
         label.pack(after=self.printer_rows_container, padx=10, pady=(4, 2), anchor='w')
 
     def _apply_central_event(self, kind, value):
@@ -2125,14 +2125,11 @@ class PrinterAPILauncher:
 
     def _show_driver_dialog(self, printer, timeout, paper=""):
         """GUI 스레드 — 이 창을 잠깐 맨 위로(크롬 전체화면 뒤로 숨지 않게) 올리고 그 창을 주인으로 드라이버 창을 연다. 시간 상한이
-        지나면 닫는다. 고른 설정은 그 프린터의 줄에, 줄이 없으면 중앙에서 정한 설정으로 따로 (줄을 새로 만들지 않는다)."""
+        지나면 닫는다. 고른 설정은 **중앙의 드라이버 설정**으로 저장한다 — 이 PC 의 프린터 줄은 건드리지 않는다 (2.10.11, 중앙 지시
+        인쇄는 이것만 쓰고 줄은 이 PC 가 혼자 뽑을 때만 쓴다). paper(중앙의 용지 칸)는 예전 중앙이 보내는 값 — 쓰지 않는다."""
         if self._driver_dialog is not None:
             raise ValueError("다른 드라이버 창이 이미 떠 있습니다 — 먼저 닫으세요")
-        rows = [r for r in self._printer_rows if r["combo"].get().strip() == printer]
-        # 중앙의 지시 인쇄가 쓰는 줄 — 중앙이 정한 용지와 같은 용지의 줄, 없으면 첫 줄 (central.LocalPrinters.devmode_for 와 같게)
-        row = next((r for r in rows if paper and (r.get("paper") or {}).get("name") == paper), rows[0] if rows else None)
-        stored = (self.config.get(central.KEY_DRIVER, {}) or {}).get(printer)
-        current = row["devmode"] if row else (devmode.decode(stored) if isinstance(stored, str) and stored else None)
+        current = central.central_driver(self.config.get, printer)
         get_parent = ctypes.windll.user32.GetParent
         get_parent.restype = ctypes.c_void_p   # HWND 를 부호 없이 (기본 c_int 는 0x80000000 넘으면 음수)
         hwnd = get_parent(self.root.winfo_id())
@@ -2173,24 +2170,10 @@ class PrinterAPILauncher:
             return why
         paper = devmode.paper_info(printer, chosen)
         text = devmode.describe(paper)
-        if row is not None:
-            before = (row["devmode"], row["paper"])
-            row["devmode"], row["paper"] = chosen, paper
-            self._refresh_row_summary(row)
-            if not self._save_printer_row(row):
-                row["devmode"], row["paper"] = before
-                self._refresh_row_summary(row)
-                raise ValueError("그 줄을 저장하지 못했습니다 (이 PC 화면에 저장 안 한 고친 내용이 있습니다) — 그 PC 의 [속성] 으로 "
-                                 "고르세요")
-            where = "row"
-        else:
-            saved = dict(self.config.get(central.KEY_DRIVER, {}) or {})
-            saved[printer] = devmode.encode(chosen)
-            self.config.set(central.KEY_DRIVER, saved)
-            where = "central"
-        self._append_log(f"[중앙제어] {printer} 드라이버 설정을 " + ("그 줄에" if where == "row" else "중앙에서 정한 설정으로")
-                         + f" 저장했습니다 — {text}\n")
-        return f"saved:{where} {text}".strip()
+        central.keep_central_driver(self.config, printer, chosen, paper)
+        self._append_log(f"[중앙제어] {printer} 드라이버 설정을 저장했습니다 — {text}. 중앙이 이 프린터로 보내는 장은 이 설정으로 "
+                         "찍습니다 (중앙의 용지 칸보다 먼저, 이 PC 의 프린터 줄과 따로)\n")
+        return f"saved:central {text}".strip()
 
     def _remote_close_driver(self, printer):
         """중앙의 '닫기' — 그 프린터의 원격 드라이버 창이 떠 있으면 닫는다 (취소와 같다)."""

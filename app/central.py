@@ -55,7 +55,7 @@ AGENT_VERSION = f"coredot-{VERSION}"
 #: 개편 동안 판 번호를 올리지 않아 같은 2.10.6 이라도 기능이 다를 수 있다 — 중앙은 판 번호가 아니라 이것으로 지시를 가린다
 CAPS = ("ack", "journal", "outbox", "forward-role", "result-stage", "cancel", "jobs-null", "journal-lost", "row-settings",
         "failed-stage", "clock", "caps", "pin-join", "job-id", "image-cache", "leave", "return-cards", "driver-dialog",
-        "emergency-rows")
+        "emergency-rows", "central-driver")
 HEARTBEAT_SECONDS = 3.0
 #: 중앙제어를 끈 뒤 보기 전용으로 상태를 묻다 실패하면 이만큼(초) 묻지 않는다 — 사이트의 상태 묻기를 붙잡지 않게 (개편 C-5)
 READONLY_RETRY = 15.0
@@ -114,9 +114,11 @@ KEY_CENTRALS = "central_tokens"    # 붙었던 중앙마다 {id: {token, host, u
 # 중앙이 프린터 줄마다 적어 준 설정 {프린터 이름: {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}}.
 # 중앙을 다른 PC 로 바꾸면 새 중앙이 신호의 printers[].row_settings 로 이것을 받아 같은 설정으로 시작한다 (B4)
 KEY_ROW_SETTINGS = "central_rows"
-#: 중앙의 '드라이버 창 열기' 로 고른 설정 — 프린터 줄이 없는 프린터(중앙이 접혀 있던 프린터를 고른 경우)는 줄을 새로 만들지 않고
-#: 여기 따로 둔다 (개편 C-7 · 16-11 #3 — 줄을 만들면 단독 모드의 줄 고르기가 바뀐다). 중앙의 지시로 그 프린터에 뽑을 때만 쓴다
+#: 중앙의 '드라이버 설정' 으로 고른 설정 {프린터: DEVMODE base64} — 중앙의 지시로 그 프린터에 뽑을 때는 **이것만** 쓴다
+#: (2.10.11, 사용자 결정 2026-10-28: 중앙제어를 쓰면 이 PC 의 프린터 줄 속성은 상관없다). 중앙의 용지 칸보다 먼저다.
+#: 프린터 줄은 이 PC 가 혼자 뽑을 때(중앙제어 끔 · 중앙이 못 뽑음 · 돌려받은 장)만 쓴다
 KEY_DRIVER = "central_driver_settings"
+KEY_DRIVER_PAPER = "central_driver_papers"   # {프린터: 그 설정의 용지 {name, width_mm, height_mm, landscape}} — 중앙 화면에 알린다
 KEY_HERE = "central_here"          # 이 PC 를 중앙으로 — 켜면 이 PC 에서 중앙(central.exe)을 함께 켜고 그 중앙에 붙는다
 LOCAL_KEY_SECONDS = 30.0           # 이 PC 중앙의 연결 키를 이만큼마다 다시 묻는다 (키 바꾸기를 따라가게)
 ROW_ASK_AGAIN = 30.0   # 중앙이 [줄로 만들기] 를 되풀이해 보내도 이만큼 안에는 한 번만 만든다 (화면이 줄을 쓰는 사이)
@@ -526,6 +528,38 @@ _PRINTER_STATUS_FLAGS = (
 )
 
 
+def central_driver(config_get, printer):
+    """중앙의 '드라이버 설정' 으로 그 프린터에 고른 설정 (DEVMODE bytes). 없거나 깨졌으면 None."""
+    from . import devmode
+
+    stored = (config_get(KEY_DRIVER, {}) or {}).get(printer)
+    return devmode.decode(stored) if isinstance(stored, str) and stored else None
+
+
+def keep_central_driver(config, printer, blob, paper):
+    """중앙의 '드라이버 설정' 으로 고른 설정을 그 프린터에 저장한다 (이 PC 의 프린터 줄과 따로)."""
+    from . import devmode
+
+    settings = dict(config.get(KEY_DRIVER, {}) or {})
+    papers = dict(config.get(KEY_DRIVER_PAPER, {}) or {})
+    settings[printer] = devmode.encode(blob)
+    papers[printer] = {k: paper[k] for k in ("name", "width_mm", "height_mm", "landscape") if k in paper} \
+        if isinstance(paper, dict) else {}
+    config.set(KEY_DRIVER, settings)
+    config.set(KEY_DRIVER_PAPER, papers)
+
+
+def forget_central_driver(config, printer):
+    """중앙의 '드라이버 설정 지우기' — 그 프린터는 다시 윈도우 기본 설정 + 용지 칸으로. 지운 것이 있었나."""
+    settings = dict(config.get(KEY_DRIVER, {}) or {})
+    papers = dict(config.get(KEY_DRIVER_PAPER, {}) or {})
+    had = settings.pop(printer, None) is not None
+    papers.pop(printer, None)
+    config.set(KEY_DRIVER, settings)
+    config.set(KEY_DRIVER_PAPER, papers)
+    return had
+
+
 def mark_configured(entries, rows):
     """보고할 프린터마다 '이 PC 에서 쓰려고 설정해 둔 것인지'와 그 별칭을 붙인다.
 
@@ -559,6 +593,7 @@ class LocalPrinters:
         self.cancel = cancel or (lambda job_id: False)
         self._papers_cache = {}   # 프린터 → (시각, 용지 목록)
         self._paper_cache = {}    # 프린터 → (시각, 지금 기본 용지) — 3초마다 드라이버를 깨우지 않게
+        self._driver_papers = {}  # (프린터, 설정 지문) → 중앙 드라이버 설정의 용지 — 용지를 함께 적지 않은 예전(≤2.10.10) 설정
 
     # -- 보고 --------------------------------------------------------------
     def report(self):
@@ -578,6 +613,7 @@ class LocalPrinters:
             for e in out:
                 if e["name"] in fake_printers.NAMES:
                     e["configured"], e["alias"] = True, e["name"]
+                e["central_driver"] = self.central_driver_paper(e["name"])
             return out
         presence = usbport.usb_port_presence()
         out = []
@@ -591,6 +627,8 @@ class LocalPrinters:
                 "papers": self.papers(name),
                 # 드라이버 이름 — 중앙이 넘기기만 하는 PC 에 비상용 줄로 보낸다 (같은 프린터를 옮겨 꽂았나를 이것으로, 16-12)
                 "driver": printing.driver_name(name),
+                # 중앙의 '드라이버 설정' 으로 고른 것의 용지 (없으면 None) — 중앙 화면이 무엇으로 찍는지 보인다 (2.10.11)
+                "central_driver": self.central_driver_paper(name),
             })
         return mark_configured(out, aliases.load_rows(self.config_get))
 
@@ -697,37 +735,53 @@ class LocalPrinters:
 
     # -- 인쇄 --------------------------------------------------------------
     def devmode_for(self, printer, paper):
-        """이 인쇄에 쓸 드라이버 설정. 프린터 줄에 속성이 있으면 그것, 없으면 윈도우 기본 설정.
-        중앙이 용지를 지정했으면 그 용지로 바꾼다 (이 인쇄에만).
+        """중앙의 지시로 뽑을 때 쓸 드라이버 설정 — 정하는 곳은 중앙 하나다 (2.10.11, 사용자 결정 2026-10-28).
 
-        같은 프린터로 줄을 여러 개 둔 경우(용지만 다르게) 중앙이 고른 용지와 같은 용지를 가진 줄의 속성을
-        쓴다 — 맨 위 줄만 보면 둘째 줄의 속성(품질·여백 등)은 중앙 지시 인쇄에서 영영 안 쓰였다.
+        1. 중앙의 '드라이버 설정' 으로 고른 설정이 있으면 **그것 그대로** — 용지 칸(paper)보다 먼저다
+        2. 없으면 윈도우 기본 설정에, 중앙의 용지 칸에서 고른 용지(paper)가 있으면 그 용지만 바꿔서
+        3. 둘 다 없으면 윈도우 기본 설정 (None)
+
+        이 PC 의 프린터 줄 속성은 보지 않는다 — 예전엔 줄 속성 위에 용지 칸이 덮어 '드라이버 창에서 고른 용지가 안 먹는다' 가
+        났다 (현장 2026-10-24). 줄은 이 PC 가 혼자 뽑을 때만 쓴다.
         """
-        from . import aliases, devmode, fake_printers
+        from . import devmode, fake_printers
 
         if fake_printers.active() is not None and printer in fake_printers.NAMES:
             if paper and paper not in {p["name"] for p in fake_printers.PAPERS}:
                 raise ValueError(f"가짜 프린터에 {paper!r} 용지가 없습니다")
             return None   # 가짜 프린터 — 드라이버가 없다
-        rows = [r for r in aliases.load_rows(self.config_get) if r["printer"] == printer]
-        row = next((r for r in rows if paper and r.get("devmode") and (r.get("paper") or {}).get("name") == paper),
-                   rows[0] if rows else None)
-        blob = devmode.decode(row["devmode"]) if row and row.get("devmode") else None
-        if row is None:
-            # 줄이 없는 프린터 — 중앙의 '드라이버 창 열기' 로 고른 설정 (개편 C-7)
-            stored = (self.config_get(KEY_DRIVER, {}) or {}).get(printer)
-            blob = devmode.decode(stored) if isinstance(stored, str) and stored else None
+        blob = central_driver(self.config_get, printer)
+        if blob:
+            base = devmode.validated(printer, blob)
+            if base is not None:
+                return base
+            logger.warning("[중앙제어] %s 의 드라이버 설정을 지금 드라이버에서 쓸 수 없어 %s 찍습니다 — 중앙 대시보드에서 "
+                           "드라이버 설정을 다시 고르세요", printer, "용지 칸의 용지로" if paper else "윈도우 기본 설정으로")
         if not paper:
-            return blob
+            return None
         match = next((p for p in self.papers(printer) if p["name"] == paper), None)
         if match is None:
             raise ValueError(f"프린터 {printer!r} 드라이버에 {paper!r} 용지가 없습니다 — 중앙 대시보드에서 다시 고르세요")
-        base = devmode.validated(printer, blob) if blob else None
-        if blob and base is None:
-            logger.warning("[중앙제어] %s 줄의 속성을 지금 드라이버에서 쓸 수 없어 기본 설정에 용지만 바꿉니다", printer)
-        if base is None:
-            base = devmode.default_devmode(printer)
-        return devmode.with_paper(base, match["id"], paper)
+        return devmode.with_paper(devmode.default_devmode(printer), match["id"], paper)
+
+    def central_driver_paper(self, printer):
+        """중앙의 드라이버 설정이 있으면 그 용지 {name, width_mm, height_mm, landscape} (모르면 빈 dict), 없으면 None.
+        중앙 화면이 '드라이버 설정: 10×15 · 세로' 로 보인다."""
+        from . import devmode
+
+        stored = (self.config_get(KEY_DRIVER, {}) or {}).get(printer)
+        if not (isinstance(stored, str) and stored):
+            return None
+        kept = (self.config_get(KEY_DRIVER_PAPER, {}) or {}).get(printer)
+        if not isinstance(kept, dict):
+            key = (printer, hash(stored))
+            if key not in self._driver_papers:
+                try:
+                    self._driver_papers[key] = devmode.paper_info(printer, devmode.decode(stored)) or {}
+                except Exception:
+                    self._driver_papers[key] = {}
+            kept = self._driver_papers[key]
+        return {k: kept[k] for k in ("name", "width_mm", "height_mm", "landscape") if k in kept}
 
     def cancel_document(self, printer, title):
         """그 프린터의 윈도우 대기열에서 문서 이름이 title 인 작업을 지운다. 지운 수."""
@@ -1620,27 +1674,27 @@ class CentralLink:
     DEVMODES_EVERY = 600.0
 
     def _attach_devmodes(self, printers):
-        """프린터 줄의 드라이버 설정(DEVMODE)을 그 프린터에 싣는다 — 중앙이 넘기기만 하는 PC 에 비상용 줄 사본으로 보낸다 (16-12).
-        그 기능을 아는 중앙에만, 바뀌었을 때 · DEVMODES_EVERY 마다만 (수 KB). (보낼 목록, 실은 것)."""
+        """중앙의 드라이버 설정(DEVMODE — 중앙 지시 인쇄가 쓰는 것)을 그 프린터에 싣는다 — 중앙이 넘기기만 하는 PC 에 비상용 줄
+        사본으로 보낸다 (16-12). 그 기능을 아는 중앙에만, 바뀌었을 때 · DEVMODES_EVERY 마다만 (수 KB). 지웠으면 한 번 빈 값을
+        실어 중앙의 사본도 지우게 한다. (보낼 목록, 실은 것)."""
         if not printers or self.forward_only or not self.central_caps or "emergency-rows" not in self.central_caps:
             return printers, {}
-        from . import aliases
-
-        rows = aliases.load_rows(self.config.get)
+        settings = self.config.get(KEY_DRIVER, {}) or {}
         now = time.monotonic()
         carried = {}
         out = []
         for p in printers:
-            if not isinstance(p, dict) or not p.get("configured"):
+            if not isinstance(p, dict):
                 out.append(p)
                 continue
             name = str(p.get("name"))
-            blob = next((r.get("devmode") for r in rows if r.get("printer") == name and r.get("devmode")), None)
-            if not isinstance(blob, str) or not blob:
-                out.append(p)
-                continue
-            sig = str(hash(blob))
+            blob = settings.get(name)
+            blob = blob if isinstance(blob, str) and blob else ""
             last = self._devmodes_sent.get(name)
+            if not blob and (last is None or last[0] == ""):
+                out.append(p)   # 보낸 적도 없고 지금도 없다 (또는 지운 것을 이미 알렸다)
+                continue
+            sig = str(hash(blob)) if blob else ""
             if last and last[0] == sig and now - last[1] < self.DEVMODES_EVERY:
                 out.append(p)
                 continue
@@ -1737,7 +1791,8 @@ class CentralLink:
 
     def _do_driver_dialog(self, command):
         """중앙의 '드라이버 설정 창 열기' (개편 C-7) — 이 PC 화면에 그 프린터 드라이버의 인쇄 설정 창. 결과 글:
-        saved:row … (그 프린터 줄에 저장) · saved:central … (줄이 없어 따로 저장) · cancelled · closed (시간 상한 · 닫기 지시)."""
+        saved:central … (중앙의 드라이버 설정으로 저장 — 2.10.11 부터 늘 이것, 이 PC 의 프린터 줄과 따로) · cancelled ·
+        closed (시간 상한 · 닫기 지시)."""
         printer = str(command.get("printer") or "")
         if self.forward_only:
             raise ValueError("넘기기만 하는 PC 입니다 — 이 PC 에는 그 프린터의 드라이버가 없습니다")
@@ -1750,6 +1805,17 @@ class CentralLink:
         except (TypeError, ValueError):
             timeout = 180.0
         return self.open_driver(printer, min(max(timeout, 10.0), self.DRIVER_DIALOG_MAX), str(command.get("paper") or ""))
+
+    def _do_driver_clear(self, command):
+        """중앙의 '드라이버 설정 지우기' (2.10.11) — 그 프린터는 다시 윈도우 기본 설정 + 중앙의 용지 칸으로 찍는다.
+        결과 글: cleared (지움) · none (지울 것이 없었음)."""
+        printer = str(command.get("printer") or "")
+        if not printer:
+            raise ValueError("프린터 이름이 없습니다")
+        if forget_central_driver(self.config, printer):
+            self._say(f"중앙의 지시로 {printer} 의 드라이버 설정을 지웠습니다 — 윈도우 기본 설정 + 중앙의 용지로 찍습니다")
+            return "cleared"
+        return "none"
 
     def can_leave(self):
         """정리하고 끄기를 할 수 있나 (개편 C-5) — 붙어 있고, 프린터가 이 PC 에 있고, 중앙이 그 기능을 안다고 **알려 왔다**
@@ -1882,9 +1948,9 @@ class CentralLink:
 
     def _dispatch(self, command):
         """지시를 그 프린터의 줄에. 같은 프린터의 지시는 온 순서대로, 다른 프린터의 지시는 따로 돈다."""
-        if command.get("type") in ("cancel", "driver-dialog", "driver-dialog-close"):
+        if command.get("type") in ("cancel", "driver-dialog", "driver-dialog-close", "driver-clear"):
             # 지우기는 줄을 기다리지 않는다 — 그 프린터의 줄이 막혀 있을 때 쓰는 것이다. 드라이버 창은 사람이 고를 때까지 떠 있다 —
-            # 그 프린터의 인쇄 줄을 붙잡지 않게 따로 (개편 C-7)
+            # 그 프린터의 인쇄 줄을 붙잡지 않게 따로 (개편 C-7). 드라이버 설정 지우기도 인쇄 줄을 기다리지 않는다
             threading.Thread(target=self.handle, args=(command,), daemon=True,
                              name=f"central-{command.get('type')}").start()
             return
@@ -1946,6 +2012,8 @@ class CentralLink:
             elif kind == "driver-dialog-close":
                 printer = str(command.get("printer") or "")
                 result = self.close_driver(printer) if self.close_driver else "none"
+            elif kind == "driver-clear":
+                result = self._do_driver_clear(command)
             else:
                 raise ValueError(f"모르는 명령: {kind!r}")
             ok, error = True, ""

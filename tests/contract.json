@@ -359,7 +359,8 @@
     "test-print",
     "cancel",
     "driver-dialog",
-    "driver-dialog-close"
+    "driver-dialog-close",
+    "driver-clear"
   ],
   "result_stages": [
     "download",
@@ -447,11 +448,15 @@
       },
       "driver-dialog": {
         "since": "개편 C",
-        "meaning": "중앙의 '드라이버 설정 창 열기' 지시(driver-dialog · driver-dialog-close) — 이 PC 화면에 그 프린터 드라이버의 인쇄 설정 창을 맨 위로, 시간 상한, 고른 설정은 그 줄에(줄이 없으면 중앙에서 정한 설정으로 따로)"
+        "meaning": "중앙의 '드라이버 설정 창 열기' 지시(driver-dialog · driver-dialog-close) — 이 PC 화면에 그 프린터 드라이버의 인쇄 설정 창을 맨 위로, 시간 상한, 고른 설정은 그 줄에(줄이 없으면 중앙에서 정한 설정으로 따로). central-driver 가 있는 PC 는 늘 중앙의 드라이버 설정으로 (줄은 건드리지 않음)"
       },
       "emergency-rows": {
         "since": "개편 C",
-        "meaning": "비상용 줄 (16-12) — 프린터를 가진 PC 는 신호에 그 프린터의 드라이버 이름(driver)과 줄의 드라이버 설정(devmode, 바뀔 때 · 가끔)을 싣고, 넘기기만 하는 PC 는 중앙 PC 프린터 설정 사본(답의 emergency)을 들고 있다가 중앙이 3분 넘게 안 닿을 때 같은 드라이버의 프린터를 꽂으면 그 설정으로 켠다 (후보가 여럿이면 화면에서 고름), 중앙이 돌아오면 끈다"
+        "meaning": "비상용 줄 (16-12) — 프린터를 가진 PC 는 신호에 그 프린터의 드라이버 이름(driver)과 드라이버 설정(devmode, 바뀔 때 · 가끔 — central-driver 가 있으면 중앙의 드라이버 설정, 지웠으면 한 번 빈 값)을 싣고, 넘기기만 하는 PC 는 중앙 PC 프린터 설정 사본(답의 emergency)을 들고 있다가 중앙이 3분 넘게 안 닿을 때 같은 드라이버의 프린터를 꽂으면 그 설정으로 켠다 (후보가 여럿이면 화면에서 고름), 중앙이 돌아오면 끈다"
+      },
+      "central-driver": {
+        "since": "2.10.11",
+        "meaning": "중앙 지시 인쇄(print · test-print)는 중앙의 드라이버 설정(대시보드의 '드라이버 설정' 으로 고른 것)만 쓴다 — 있으면 그대로(용지 칸보다 먼저), 없으면 윈도우 기본 설정에 용지 칸의 용지. 이 PC 의 프린터 줄 속성은 보지 않는다. 신호의 printers[].central_driver 에 그 설정의 용지({name, width_mm, height_mm, landscape}, 없으면 null)를 싣고, driver-clear 지시로 지운다"
       },
       "claim-direct": {
         "planned": "D",

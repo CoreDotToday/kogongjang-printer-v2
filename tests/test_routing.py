@@ -53,10 +53,23 @@ class OtherNamesTest(unittest.TestCase):
         self.assertEqual(aliases.resolve("card", rows), ("EPSON", rows[0], "포토카드"))
         self.assertEqual(central.kind_for_request("card", rows), "포토카드")   # 중앙에는 줄 이름(첫 이름)
 
-    def test_rows_may_share_other_names_but_not_the_row_name(self):
+    def test_rows_may_share_names_unless_they_are_the_same_printer(self):
         self.assertIsNone(aliases.validate([("포토카드1, card", "EPSON"), ("포토카드2, card", "EPSON (1 복사)")]))
-        self.assertIn("중복", aliases.validate([("포토카드, a", "EPSON"), ("포토카드, b", "HP")]))
+        self.assertIsNone(aliases.validate([("포토카드, a", "EPSON"), ("포토카드, b", "HP")]))     # 2.10.11 — 프린터가 다르면 된다
+        self.assertIn("이미 있습니다", aliases.validate([("포토카드, a", "EPSON"), ("포토카드, b", "EPSON")]))
         self.assertIn("실제 프린터", aliases.validate([("포토카드, HP", "EPSON")], installed_printers=["HP"]))
+
+    def test_rows_sharing_the_row_name_take_turns_by_kind_and_by_printer_name(self):
+        from app import api
+
+        rows = [row("photo", "EPSON", (101.6, 152.4)), row("photo", "EPSON2", (101.6, 152.4)), row("plan", "HP", (210, 297))]
+        choice = routing.choose_rows(rows, "photo")
+        self.assertEqual([r["printer"] for r in choice.rows], ["EPSON", "EPSON2"])
+        with mock.patch.object(api.aliases, "load_rows", return_value=rows), \
+                mock.patch.object(api.printing, "printer_exists", return_value=True), \
+                mock.patch.object(api.emergency, "active_rows", return_value=[]):
+            got = [api._route_card("photo", None, None, None, None)[0] for _ in range(4)]   # 사이트가 printer=photo
+        self.assertEqual(sorted(got), ["EPSON", "EPSON", "EPSON2", "EPSON2"])
 
     def test_the_central_hears_the_row_name_only(self):
         entries = [{"name": "EPSON", "paper": {}}]

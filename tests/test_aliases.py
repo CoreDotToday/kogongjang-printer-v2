@@ -143,9 +143,19 @@ class ValidateTest(unittest.TestCase):
         self.assertIn("이미 있습니다", aliases.validate([("", LABEL), ("", LABEL)], self.INSTALLED))
         self.assertIsNone(aliases.validate([("", LABEL), ("라벨-소", LABEL)], self.INSTALLED))
 
-    def test_duplicate_alias(self):
-        message = aliases.validate([("Card", "a"), ("card", "b")], self.INSTALLED)
-        self.assertIn("중복", message)
+    def test_printers_may_share_an_alias(self):
+        """같은 용도의 프린터 여러 대 — 'photo' · 'photo' (2.10.11). 같은 프린터에 같은 별칭 두 줄만 안 된다."""
+        self.assertIsNone(aliases.validate([("Card", "a"), ("card", "b")], self.INSTALLED))
+        self.assertIn("이미 있습니다", aliases.validate([("photo", "a"), ("Photo", "a")], self.INSTALLED))
+
+    def test_a_shared_alias_names_a_group(self):
+        rows = aliases.normalize_rows([{"alias": "photo", "printer": LABEL}, {"alias": "plan", "printer": PHOTO},
+                                       {"alias": "Photo", "printer": PHOTO + " (복사 1)"}])
+        self.assertEqual([r["printer"] for r in aliases.find_rows("photo", rows)], [LABEL, PHOTO + " (복사 1)"])
+        self.assertEqual([r["printer"] for r in aliases.find_rows("plan", rows)], [PHOTO])
+        self.assertEqual(aliases.find_rows("없음", rows), [])
+        self.assertEqual(list(aliases.describe_all(rows)), ["photo", "plan"])     # 사이트에는 이름마다 하나 (맨 위 줄)
+        self.assertEqual(aliases.describe_all(rows)["photo"]["printer"], LABEL)
 
     def test_alias_must_not_shadow_a_real_printer(self):
         """별칭이 실제 프린터 이름과 같으면 그 프린터를 이름으로 지정할 수 없게 된다."""

@@ -158,8 +158,9 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 - 요청 `printer`에는 실제 프린터 이름 대신 **별칭**을 보낼 수 있다 — 한 PC에 종류가 다른 프린터가 여러 대일 때
   사이트는 `printer=라벨용`만 보내고 실제 프린터는 PC마다 줄에서 연결한다.
   별칭은 비워도 된다 — 그 줄은 Windows 프린터 이름으로 불린다 (같은 기종 여러 대는 Windows가 `… (복사 1)`처럼
-  이름을 나눠 주므로 별칭 없이도 구분된다). 줄 이름(별칭 또는 프린터 이름)만 서로 다르면 되므로,
-  같은 프린터를 두 줄 이상 쓸 때만 별칭이 필요하다
+  이름을 나눠 주므로 별칭 없이도 구분된다). **프린터가 다르면 같은 별칭을 붙여도 된다** (2.10.11 — `photo` 두 대:
+  `printer=photo` · kind `photo` 로 온 장은 그 줄들을 번갈아 쓴다, `aliases.find_rows`). 같은 프린터를 두 줄 이상 쓸 때만
+  별칭으로 갈라야 한다 (그 줄들은 속성 · 용지가 다르다)
 - **속성** 버튼으로 줄마다 **드라이버 인쇄 설정**(용지 크기·종류·방향·품질·여백 없음 등)을 지정한다 —
   드라이버 설정 창에서 고른 결과(DEVMODE)를 통째로 저장했다가 인쇄할 때마다 함께 넘긴다.
   Windows의 '인쇄 기본 설정'은 바꾸지 않으므로 다른 프로그램의 인쇄에는 영향이 없다.
@@ -167,7 +168,9 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   프린터 이름으로 온 요청은 그 프린터의 별칭 없는 줄(없으면 맨 위 줄)의 속성을, 프린터 미지정 요청은 첫 줄의 속성을 쓴다.
   속성이 없는 줄은 Windows 기본 설정.
   저장된 속성이 지금 드라이버와 맞지 않으면(드라이버 교체, 다른 PC에서 복사한 config.json) 경고를 남기고
-  Windows 기본 설정으로 인쇄한다. 프린터에 등록하는 설정(용지 정의 등록, 장치 옵션)은 여전히 Windows의 프린터 속성에서 해야 한다
+  Windows 기본 설정으로 인쇄한다. 프린터에 등록하는 설정(용지 정의 등록, 장치 옵션)은 여전히 Windows의 프린터 속성에서 해야 한다.
+  **줄의 속성은 이 PC 가 혼자 뽑을 때만 쓴다** — 중앙제어로 중앙이 보낸 장은 중앙 대시보드에서 고른 드라이버 설정
+  (`central_driver_settings`) 그대로, 없으면 Windows 기본 설정 + 중앙의 용지 칸 (2.10.11, `central.LocalPrinters.devmode_for`)
 - 줄 맨 앞 표시등이 그 프린터의 **연결 여부**를 보여 준다 (초록 연결됨 / 빨강 미연결, 마우스를 올리면 글자로도 표시).
   프린터 선택 목록에도 프린터마다 `이름 · 연결됨/미연결`이 붙는다. 프린터 목록 조회(30초 주기·새로고침) 때 함께 갱신되고,
   바뀌면 서버 로그에 `프린터 연결 상태 변경: …`을 남긴다.
@@ -294,7 +297,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.10","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
+| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.11","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다 | 400 프린터 없음/이미지 아님 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->
@@ -337,7 +340,8 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | `central_tokens` | dict | {} | 중앙 ID → {token, host, url, proof} — 연결 번호 · 연결 키로 받은 이 PC 의 토큰. 프로그램이 저장·삭제한다 (DPAPI 로 감춤 — 다른 PC 로 복사하면 빈칸) |
 | `central_here` | bool | false | 이 PC 를 중앙으로 — 켜면 central.exe 를 옆에 띄우고(`app/central_host.py`) 이 PC 의 중앙제어도 그 중앙에 붙는다 |
 | `central_rows` | dict | {} | 프린터 이름 → 중앙이 그 줄에 적어 준 설정 {by, kind, kind_label, kind_paper_mm, kind_image_px, paper, offset, label}. 신호의 `printers[].row_settings` 로 다시 알려 중앙을 바꿔도 새 중앙이 같은 설정으로 시작한다 (B4). 프로그램이 저장 |
-| `central_driver_settings` | dict | {} | 프린터 이름 → 중앙의 '드라이버 창 열기'(C-7)로 고른 설정 — 줄이 없는 프린터만 (줄을 새로 만들지 않는다). 중앙의 지시로 그 프린터에 뽑을 때만 쓴다 |
+| `central_driver_settings` | dict | {} | 프린터 이름 → 중앙 대시보드의 '드라이버 설정' 으로 고른 설정 (DEVMODE base64). 중앙의 지시로 그 프린터에 뽑을 때는 이것만 쓴다 — 중앙의 용지 칸보다 먼저, 프린터 줄 속성과 따로 (2.10.11 — 그 전엔 줄이 없는 프린터만 여기, 줄이 있으면 그 줄에). 대시보드의 [지우기] (`driver-clear` 지시)로 지운다 |
+| `central_driver_papers` | dict | {} | 프린터 이름 → 그 설정의 용지 `{name, width_mm, height_mm, landscape}` — 신호의 `printers[].central_driver` 로 중앙 화면에 (2.10.11) |
 | `central_emergency` | dict | {} | 비상용 줄 묶음 {rev, kinds, printers} — 넘기기만 하는 PC 가 중앙에서 받은 중앙 PC 프린터 설정 사본 (`app/emergency.py`). 프로그램이 저장 |
 | `central_emergency_choice` | dict | {} | 이 PC 의 프린터 → 비상용으로 고른 종류 (한 드라이버에 종류가 여럿일 때 화면에서). 비상이 끝나면 잊는다 |
 | `fake_printers` | bool | false | 가짜 프린터 (부하 시험, 중앙제어 탭) — 켜 두면 다시 켜도 가짜. **행사 중에는 끌 것** ('완료' 인데 안 나온다) |
@@ -388,7 +392,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain·작업별 드라이버 설정 전달 |
 | `test_template.py` | 스키마 검증·기본값·data/ 우선·경로 조작 방지·저장 라운드트립 |
 | `test_kiosk.py` | subprocess mock — 재실행 시 이전 핸들 종료, 죽은 핸들에도 프로필 정리 (WMI 결과는 가짜, Windows 에선 진짜 WMI 조회도 — 다른 프로그램은 띄우지 않음) |
-| `test_aliases.py` | 프린터 줄 정리(형식 오류 무시, 첫 줄 유지)·요청 해석(별칭은 그 줄, 프린터 이름은 별칭 없는 줄 우선, 대소문자 무시)·검증(별칭 선택, 줄 이름 중복·실제 이름과 충돌) |
+| `test_aliases.py` | 프린터 줄 정리(형식 오류 무시, 첫 줄 유지)·요청 해석(별칭은 그 줄, 프린터 이름은 별칭 없는 줄 우선, 대소문자 무시)·검증(별칭 선택, 같은 프린터의 줄 이름 중복 · 실제 이름과 충돌, 다른 프린터끼리는 같은 별칭 — 2.10.11) |
 | `test_devmode.py` | 설정 덩어리 헤더 해석·일관성·드라이버 일치 검사·base64. Windows에서는 Microsoft Print to PDF로 꺼내기→방향 변경→적용 왕복 |
 | `test_touch.py` | 마우스 메시지가 터치에서 왔는지 판정(터치·펜·마우스 구분), 비Windows에서 무동작 |
 | `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류) |
@@ -417,7 +421,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_giveback.py` † | 정리하고 끄기·돌려받기 (C-5) — 맞는 줄로만, 디스크에 적은 뒤 take, take 뒤 뽑기, 켤 때 이어서 |
 | `test_entrusted.py` † | 맡긴 장 되찾기 (C-6) — 그림 남기기, 중앙이 3분 안 닿으면 내놓기, 고른 장만 뽑고 '빼 달라' |
 | `test_emergency.py` † | 비상용 줄 (16-12) — 같은 드라이버의 프린터를 옮겨 꽂으면 켬, 중앙이 그 종류를 다시 뽑을 수 있으면 끔 |
-| `test_driver_dialog.py` | 중앙의 '드라이버 설정 창 열기' (C-7) — 인쇄 줄과 따로, 시간 상한, 줄 없는 프린터의 설정 |
+| `test_driver_dialog.py` | 중앙의 '드라이버 설정 창 열기' (C-7) — 인쇄 줄과 따로, 시간 상한 · 중앙의 드라이버 설정이 먼저 (용지 칸보다, 줄 속성은 안 봄) · 못 쓰게 된 설정 · 지우기 · 신호의 용지 (2.10.11) |
 | `test_c_recheck.py` † | C 재검증 — 멈춤·다시 켬을 단계마다 넣어 본 것 (큐에 넣은 채 꺼진 돌려받은 장 등) |
 | `test_central_host.py` | 이 PC 를 중앙으로 — 받기(크기·해시)·띄우기·지켜보기·다시 띄우기·끄기 (가짜 서버·가짜 프로세스, 게시 안 함) |
 | `test_fake_printers.py` | 가짜 프린터 (부하 시험) — 걸리는 시간·'용지 없음'·신호 mode simulate |

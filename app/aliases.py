@@ -9,8 +9,8 @@
 용지를 다르게 쓸 수 있다 (덩어리 처리는 devmode 모듈).
 
 별칭 칸에는 쉼표로 **다른 이름**을 더 적을 수 있다 ('포토카드, card'). 첫 이름이 줄 이름이고, 뒤의 이름들은
-키오스크 사이트가 보내는 종류 이름(kind)과 맞춰 보는 데 쓴다 (routing). 다른 이름은 여러 줄이 나눠 가져도 된다
-('포토카드1, card' · '포토카드2, card' — 같은 용지라 번갈아 쓴다). 줄 이름(첫 이름)만 서로 달라야 한다.
+키오스크 사이트가 보내는 종류 이름(kind)과 맞춰 보는 데 쓴다 (routing). 별칭은 **프린터가 다르면 여러 줄이 같아도 된다**
+('photo' · 'photo' 두 대 — 같은 용지라 번갈아 쓴다, 2.10.11). 같은 프린터의 줄끼리만 별칭으로 갈라야 한다.
 
 외부 의존성이 없는 순수 로직이라 어디서든 테스트할 수 있다.
 """
@@ -93,6 +93,16 @@ def find_alias(name, rows):
     return None
 
 
+def find_rows(name, rows):
+    """별칭이 그 이름인 줄들 — 같은 별칭을 여러 프린터에 붙였으면 모두 (번갈아 쓴다). 줄 이름(첫 이름)이 먼저,
+    그런 줄이 없으면 다른 이름. 없으면 빈 목록."""
+    folded = _text(name).casefold()
+    if not folded:
+        return []
+    first = [r for r in rows if primary_alias(r).casefold() == folded]
+    return first or [r for r in rows if folded in (n.casefold() for n in names_of(r)[1:])]
+
+
 def first_row_for(printer, rows):
     """그 프린터를 쓰는 맨 위 줄. 없으면 None."""
     if not printer:
@@ -145,17 +155,21 @@ def describe_all(rows):
     custom_settings가 False면 그 줄은 Windows 기본 설정으로 인쇄되고 paper는 None이다
     (호출자가 드라이버에 물어 채운다).
     """
-    return {
-        row_name(row): {"printer": row["printer"], "custom_settings": bool(row["devmode"]), "paper": row["paper"]}
-        for row in rows if row["printer"]
-    }
+    out, seen = {}, set()
+    for row in rows:
+        name = row_name(row)
+        if row["printer"] and name.casefold() not in seen:
+            # 같은 별칭의 줄이 여럿이면 맨 위 줄로 알린다 (같은 용도의 줄들이라 사이트에는 하나다 — 그 이름으로 보내면 번갈아)
+            seen.add(name.casefold())
+            out[name] = {"printer": row["printer"], "custom_settings": bool(row["devmode"]), "paper": row["paper"]}
+    return out
 
 
 def add_row(rows, printer, alias="", installed_printers=()):
     """그 프린터의 줄을 끝에 더한 새 목록 — 중앙의 [줄로 만들기]. 이미 줄이 있거나 꽉 찼으면 None.
 
-    별칭은 중앙의 종류 이름(포토카드 …)을 붙여 본다 — 이 PC 가 혼자 뽑을 때도 그 이름으로 줄을 찾게. 다른 줄과 겹치면
-    별칭 없이 (그 줄은 프린터 이름으로 불린다)."""
+    별칭은 중앙의 종류 이름(포토카드 …)을 붙여 본다 — 이 PC 가 혼자 뽑을 때도 그 이름으로 줄을 찾게 (같은 종류의 다른 프린터
+    줄과 같은 별칭이면 둘을 번갈아 쓴다). 실제 프린터 이름과 같아 쓸 수 없으면 별칭 없이 (그 줄은 프린터 이름으로 불린다)."""
     printer = _text(printer)
     if not printer or any(r.get("printer") == printer for r in rows) or len(rows) >= MAX_ROWS:
         return None
@@ -169,8 +183,8 @@ def add_row(rows, printer, alias="", installed_printers=()):
 def validate(pairs, installed_printers=()):
     """(별칭, 프린터) 목록 검증. 문제가 있으면 사용자에게 보여줄 메시지, 없으면 None.
 
-    별칭은 비워도 된다 — 그 줄은 프린터 이름으로 불린다. 다만 줄 이름(별칭 또는 프린터 이름)은
-    서로 달라야 하므로, 같은 프린터를 두 줄 이상 쓰려면 별칭으로 구분해야 한다.
+    별칭은 비워도 된다 — 그 줄은 프린터 이름으로 불린다. 별칭은 프린터가 다르면 같아도 된다 ('photo' 두 대 — 번갈아 쓴다).
+    같은 프린터를 두 줄 이상 쓸 때만 별칭으로 갈라야 한다 (그 줄들은 속성 · 용지가 다르다).
     """
     installed = {p.casefold() for p in installed_printers}
     seen = set()
@@ -184,10 +198,10 @@ def validate(pairs, installed_printers=()):
             if one.casefold() in installed:
                 return f"별칭이 실제 프린터 이름과 같습니다: {one}\n다른 이름을 써주세요."
         alias = names_of(alias)[0] if names_of(alias) else ""
-        name = (alias or printer).casefold()
-        if name in seen:
+        key = (alias.casefold(), printer.casefold())
+        if key in seen:
             if alias:
-                return f"별칭이 중복됩니다: {alias}"
+                return f"'{printer}' 에 별칭 '{alias}' 줄이 이미 있습니다.\n같은 프린터를 한 줄 더 쓰려면 다른 별칭으로 구분해주세요."
             return f"'{printer}' 줄이 이미 있습니다.\n같은 프린터를 한 줄 더 쓰려면 별칭을 적어 구분해주세요."
-        seen.add(name)
+        seen.add(key)
     return None

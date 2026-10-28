@@ -113,7 +113,7 @@ _turns = routing.RoundRobin()      # 같은 용지 줄 여럿은 번갈아
 def _route_card(printer, kind, width_mm, height_mm, image_size):
     """키오스크 카드를 이 PC 의 어느 프린터로 — (프린터 이름, 드라이버 설정 bytes 또는 None, 무엇으로 골랐나).
 
-    1. 사이트가 printer(줄 이름 · 프린터 이름)를 보냈고 이 PC 에 있으면 그 줄 (예전과 같다)
+    1. 사이트가 printer(줄 이름 · 프린터 이름)를 보냈고 이 PC 에 있으면 그 줄 (같은 별칭의 줄이 여럿이면 번갈아)
     2. 아니면 routing 규칙 — 용지 크기가 먼저, 겹치면 이름(kind), 엇갈리면 이름 + 경고
     3. 못 정했어도 사이트가 크기를 안 보냈거나 용지를 정한 줄이 하나도 없으면 예전처럼 기본 프린터(첫 줄).
        거절(400)은 크기를 보냈는데 그 크기로 줄을 못 정할 때뿐이다 — 엉뚱한 용지에 찍지 않으려고
@@ -124,6 +124,13 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
     requested_error = None
     if requested:
         target, row, alias = aliases.resolve(requested, rows)
+        group = aliases.find_rows(requested, rows)
+        if len(group) > 1:
+            # 같은 별칭의 줄이 여럿 (프린터만 다름 — 'photo' 두 대) — 이 PC 에 있는 것끼리 번갈아
+            here = [r for r in group if printing.printer_exists(r["printer"])]
+            if here:
+                row = _turns.pick(here)
+                target = row["printer"]
         if target and printing.printer_exists(target):
             row = row or aliases.first_row_for(target, rows)
             if row and routing.row_paper(row) and routing._pair(width_mm, height_mm) \

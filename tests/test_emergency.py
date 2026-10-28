@@ -4,7 +4,7 @@
 - 넘기기만 하는 PC 가 중앙 PC 프린터 설정 사본을 들고 있다가, 중앙이 3분 넘게 안 닿을 때 같은 드라이버의 프린터가 이 PC 에 있으면 켠다
   (그 드라이버의 종류가 하나면 저절로, 여럿이면 화면에서 고른 것) — 중앙이 돌아오면 끈다
 - 켜져 있는 동안 이 PC 는 '넘기기만' 이 아니다 (이 PC 에서 뽑는다), 줄 고르기에 비상용 줄이 들어간다
-- 프린터를 가진 PC 는 줄의 드라이버 설정을 그 기능을 아는 중앙에만, 바뀌었을 때만 싣는다
+- 프린터를 가진 PC 는 중앙의 드라이버 설정(중앙 지시 인쇄가 쓰는 것)을 그 기능을 아는 중앙에만, 바뀌었을 때만 싣는다
 """
 import os
 import tempfile
@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from app import emergency, ledger
+from app import central, emergency, ledger
 from app.central import CentralLink
 
 BUNDLE = {"rev": "r1",
@@ -108,19 +108,40 @@ class EmergencyTest(unittest.TestCase):
             target, _blob, how = api._route_card(None, "card", None, None, (1200, 1800))
         self.assertEqual((target, how), ("IDP SMART-31", "name"))
 
-    def test_a_printer_pc_sends_row_settings_only_to_a_central_that_knows_and_only_when_changed(self):
+    def test_a_printer_pc_sends_the_central_driver_settings_only_to_a_central_that_knows_and_only_when_changed(self):
         self.cfg.set("central_role", "agent")
-        self.cfg.set("printer_rows", [{"alias": "포토카드", "printer": "IDP", "devmode": "QUFBQQ==", "paper": None}])
-        printers = [{"name": "IDP", "configured": True}]
+        # 프린터 줄의 속성은 싣지 않는다 — 중앙 지시 인쇄가 쓰는 중앙의 드라이버 설정만 (2.10.11)
+        self.cfg.set("printer_rows", [{"alias": "포토카드", "printer": "IDP", "devmode": "Uk9XUk9X", "paper": None}])
+        self.cfg.set(central.KEY_DRIVER, {"IDP": "QUFBQQ=="})
+        printers = [{"name": "IDP", "configured": True}, {"name": "OTHER", "configured": False}]
         self.link.central_caps = None
         self.assertEqual(self.link._attach_devmodes(printers), (printers, {}))  # 그 기능을 모르는 중앙 — 싣지 않는다
         self.link.central_caps = {"emergency-rows"}
         out, carried = self.link._attach_devmodes(printers)
         self.assertEqual(out[0]["devmode"], "QUFBQQ==")
+        self.assertNotIn("devmode", out[1])                                     # 설정이 없는 프린터
         self.link._devmodes_sent.update(carried)
         out, carried = self.link._attach_devmodes(printers)
         self.assertNotIn("devmode", out[0])                                     # 그대로면 다시 싣지 않는다
         self.assertEqual(carried, {})
+        central.forget_central_driver(self.cfg, "IDP")                          # 대시보드에서 지웠다
+        out, carried = self.link._attach_devmodes(printers)
+        self.assertEqual(out[0]["devmode"], "")                                 # 한 번 빈 값 — 중앙의 사본도 지우게
+        self.link._devmodes_sent.update(carried)
+        out, carried = self.link._attach_devmodes(printers)
+        self.assertNotIn("devmode", out[0])                                     # 그 뒤로는 싣지 않는다
+
+    def test_the_central_pcs_driver_settings_are_used_as_they_are(self):
+        # 중앙 인쇄와 같은 차례 (2.10.11) — 이 PC 드라이버에서 쓸 수 있는 설정이면 용지를 덮지 않는다
+        bundle = dict(BUNDLE, printers=[dict(BUNDLE["printers"][0], devmode=emergency.devmode.encode(b"central-pc"))])
+        emergency.keep(self.cfg, bundle)
+        self.papers = {"IDP SMART-31": [{"name": "4x6", "id": 256, "width_mm": 101.6, "height_mm": 152.4}]}
+        self.down(emergency.EMERGENCY_AFTER + 1)
+        with mock.patch.object(emergency.devmode, "validated", return_value=b"merged"), \
+                mock.patch.object(emergency.devmode, "with_paper") as paper:
+            self.check()
+        paper.assert_not_called()
+        self.assertEqual(emergency.devmode.decode(emergency.active_rows()[0]["devmode"]), b"merged")
 
 
 class EmergencyRecheckTest(unittest.TestCase):

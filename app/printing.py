@@ -95,6 +95,41 @@ def is_printer_connected(name, usb_presence=None):
     return not usbport.is_disconnected(info.get('pPortName'), usb_presence)
 
 
+_DC_DUPLEX = 7
+
+
+def supports_duplex(printer, devmode_blob=None):
+    """이 프린터로 양면(앞·뒤 한 장)을 찍을 수 있나.
+
+    줄의 [인쇄 설정]에 양면을 골라 저장해 두었으면 그것을 믿는다 (카드 프린터 중에는 윈도우에 양면 능력을 알리지 않고 자기
+    설정 창에서만 양면을 받는 것이 있다). 아니면 드라이버에 묻는다 (DeviceCapabilities DC_DUPLEX). 못 물으면 False —
+    양면을 못 하는 프린터에 두 쪽을 보내면 뒷면이 **다음 카드 한 장에** 찍혀 카드가 버려진다."""
+    if devmode.duplex_of(devmode_blob) in (devmode.DMDUP_VERTICAL, devmode.DMDUP_HORIZONTAL):
+        return True
+    from . import fake_printers
+
+    if fake_printers.active() is not None and printer in fake_printers.NAMES:
+        return True   # 부하 시험의 가짜 프린터 — 윈도우에 물을 수 없다 (두 쪽짜리도 그대로 받아 준다)
+    try:
+        handle = win32print.OpenPrinter(printer)
+        try:
+            port = win32print.GetPrinter(handle, 2)["pPortName"]
+        finally:
+            win32print.ClosePrinter(handle)
+        return win32print.DeviceCapabilities(printer, port, _DC_DUPLEX) == 1
+    except Exception as e:
+        logger.debug("양면 지원 조회 실패 (%s): %s", printer, e)
+        return False
+
+
+def _duplex_devmode(printer, devmode_blob):
+    """두 쪽짜리 인쇄에 쓸 설정 — 저장해 둔 설정(없으면 윈도우 기본)에 양면을 켠다. 이미 양면이면 그대로 (넘김 방향도)."""
+    base = devmode_blob or devmode.default_devmode(printer)
+    if devmode.duplex_of(base) in (devmode.DMDUP_VERTICAL, devmode.DMDUP_HORIZONTAL):
+        return base
+    return devmode.with_duplex(base, devmode.DMDUP_VERTICAL)
+
+
 def _create_printer_dc(printer, devmode_blob=None):
     """프린터 DC 생성. devmode_blob(용도별 프린터에 저장한 드라이버 설정)이 있으면 이 인쇄에만 적용한다.
 
@@ -148,6 +183,11 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
     dx, dy = (int(offset[0]), int(offset[1])) if offset else (0, 0)
 
     image = Image.open(path)
+    # 두 쪽짜리 그림(앞·뒤 — /print-image 의 back 으로 받은 양면 카드)이면 한 작업에 두 쪽, 양면으로 (2026-11-09).
+    # 양면을 켠 설정은 이 인쇄에만 쓴다 — 윈도우 기본 설정 · 줄에 저장한 설정은 그대로
+    pages = max(1, int(getattr(image, "n_frames", 1) or 1))
+    if pages > 1:
+        devmode_blob = _duplex_devmode(printer, devmode_blob)
     win_job = None
     try:
         # CreatePrinterDC 실패 시 hdc는 네이티브 핸들이 없는 상태이므로
@@ -160,17 +200,21 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
 
             win_job = _start_doc(hdc, doc_name)
             doc_started = True
-            hdc.StartPage()
+            for page in range(pages):
+                if pages > 1:
+                    image.seek(page)
+                hdc.StartPage()
 
-            dib = ImageWin.Dib(image)
-            dib.draw(hdc.GetHandleOutput(), (
-                -printer_margins[0] + dx,
-                -printer_margins[1] + dy,
-                printable_area[0] - printer_margins[0] + dx,
-                printable_area[1] - printer_margins[1] + dy,
-            ))
+                frame = image if pages == 1 else image.convert("RGB")
+                dib = ImageWin.Dib(frame)
+                dib.draw(hdc.GetHandleOutput(), (
+                    -printer_margins[0] + dx,
+                    -printer_margins[1] + dy,
+                    printable_area[0] - printer_margins[0] + dx,
+                    printable_area[1] - printer_margins[1] + dy,
+                ))
 
-            hdc.EndPage()
+                hdc.EndPage()
             hdc.EndDoc()
             doc_started = False
         except Exception:

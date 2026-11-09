@@ -88,6 +88,37 @@ def with_paper(blob, paper_id, paper_name=""):
     return bytes(out)
 
 
+_DM_DUPLEX = 0x1000
+_DUPLEX_OFFSET = 94                       # dmDuplex: short — dmColor(92) 다음
+DMDUP_SIMPLEX, DMDUP_VERTICAL, DMDUP_HORIZONTAL = 1, 2, 3   # 단면 · 긴 변 넘김 · 짧은 변 넘김
+
+
+def duplex_of(blob):
+    """설정 덩어리가 고른 양면 값 (DMDUP_*). 양면 칸을 쓰지 않는 설정이거나 읽을 수 없으면 None. 순수 로직."""
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) < _HEADER_MIN:
+        return None
+    (fields,) = struct.unpack_from("<I", blob, 72)
+    if not fields & _DM_DUPLEX:
+        return None
+    (value,) = struct.unpack_from("<h", blob, _DUPLEX_OFFSET)
+    return value
+
+
+def with_duplex(blob, mode=DMDUP_VERTICAL):
+    """설정 덩어리의 양면만 바꾼 사본 (앞·뒤 두 쪽짜리 카드를 한 장에). 순수 로직.
+
+    양면은 윈도우 공통 칸(dmDuplex)이라 제조사 전용 부분을 건드리지 않고 바꿀 수 있다. 실제로 양면을 하는지는 드라이버가
+    정한다 — 카드 프린터 중에는 이 칸 대신 자기 설정 창의 '양면' 을 보는 것도 있어, 그때는 줄의 [인쇄 설정]에서 양면을 골라
+    저장해 두면 그대로 쓴다 (`duplex_of` 가 이미 양면이면 손대지 않는다)."""
+    out = bytearray(blob)
+    if len(out) < _HEADER_MIN:
+        raise ValueError("프린터 설정 덩어리가 너무 짧습니다")
+    (fields,) = struct.unpack_from("<I", out, 72)
+    struct.pack_into("<I", out, 72, fields | _DM_DUPLEX)
+    struct.pack_into("<h", out, _DUPLEX_OFFSET, int(mode))
+    return bytes(out)
+
+
 def encode(blob):
     return base64.b64encode(blob).decode("ascii")
 

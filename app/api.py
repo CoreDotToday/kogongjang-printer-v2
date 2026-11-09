@@ -18,7 +18,8 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, emergency, entrusted, giveback, kiosk, ledger, outbox, printing
+from . import VERSION, aliases, central, compose, devmode, duplex, emergency, entrusted, giveback, kiosk, ledger, outbox
+from . import printing
 from . import routing
 from . import template as tpl
 from .config import get_config
@@ -325,8 +326,14 @@ def print_image(
     code: Optional[str] = Form(None),
     kiosk: Optional[str] = Form(None),
     replaces: Optional[str] = Form(None),
+    back: Optional[UploadFile] = File(None),
 ):
     """이미지를 지정된 프린터로 인쇄 (여백 없이).
+
+    **양면 카드**: `back`(뒷면 그림)을 함께 보내면 앞·뒤를 한 작업 두 쪽으로, 드라이버의 양면을 켜고 찍는다 (2026-11-09).
+    양면 카드는 중앙으로 넘기지 않고 이 PC 의 프린터로 찍는다 (중앙이 두 쪽짜리를 다루는지 아직 모른다).
+    그 프린터가 양면을 못 하면 400 + `X-Print-Reason: no-duplex` — 큐에 넣기 전이라 받지 않은 것이고, 사이트는 뒷면 없이
+    다시 보내면 앞면만 찍힌다 (양면을 못 하는 프린터에 두 쪽을 보내면 뒷면이 다음 카드 한 장을 버린다).
 
     프린터 고르기: 요청의 printer(줄 이름·프린터 이름) > 사이트가 보낸 **용지 크기**(width_mm·height_mm)와 같은 용지로
     정해 둔 줄 (겹치면 kind 이름으로) > GUI 첫 줄 > Windows 기본 — `_route_card`.
@@ -341,9 +348,11 @@ def print_image(
     tag = {k: v.strip() for k, v in tag.items() if isinstance(v, str) and v.strip()}
     if tag.get("job_key"):
         tag["job_key"] = _norm_key(tag["job_key"])   # 중앙이 받는 길이 — 넘기기에서만 자르면 빼기 · 상태 묻기의 열쇠와 어긋났다
+    # 업로드된 파일일 때만 뒷면 — 함수로 바로 부르면(시험) 기본값 자리에 File(None) 의 설정 객체가 들어온다
+    back = back if hasattr(back, "file") else None
     try:
         result, again = _once.run(tag.get("job_key", ""),
-                                  lambda: _take_print(file, printer, kind, name, ref, tag))
+                                  lambda: _take_print(file, printer, kind, name, ref, tag, back))
     except StillWorking:
         raise HTTPException(status_code=409, detail="같은 인쇄(job_key)를 아직 처리하는 중입니다 — 다시 보내지 마세요",
                             headers={"X-Print-Reason": "still-working"})   # 사이트는 '받았을 수도' 로 열쇠 확인
@@ -587,7 +596,7 @@ def _resume_outbox():
         logger.warning("보낼 줄을 열지 못했습니다: %s", e)
 
 
-def _take_print(file, printer, kind, name, ref, tag):
+def _take_print(file, printer, kind, name, ref, tag, back=None):
     key = (tag or {}).get("job_key", "")
     done = _get_outbox().get(key) if key else None
     if done is not None:
@@ -609,17 +618,24 @@ def _take_print(file, printer, kind, name, ref, tag):
         except Exception:
             raise HTTPException(status_code=400, detail="유효한 이미지 파일이 아닙니다.")
 
-        forwarded = _forward_to_central(tmp_path, file.filename or "", printer, kind, name, ref, tag)
+        two_sided = back is not None
+        if two_sided:
+            # 앞·뒤를 두 쪽짜리 한 파일로 — 이 뒤로는 지금처럼 그림 파일 하나 (app/duplex.py)
+            tmp_path = _join_back(tmp_path, back)
+
+        forwarded = None if two_sided else _forward_to_central(tmp_path, file.filename or "", printer, kind, name, ref, tag)
         if forwarded is not None:
             os.remove(tmp_path)
             return forwarded
+        if two_sided and _central_on():
+            logger.info("양면 카드는 중앙으로 넘기지 않고 이 PC 의 프린터로 찍습니다")
         try:
             target_printer, devmode_blob, how = _route_card(printer, kind, tag.get("width_mm"), tag.get("height_mm"),
                                                             image_size)
         except HTTPException as e:
             link = central.get_link()
             if (e.status_code == 400 and tag.get("job_key") and link is not None and link.enabled
-                    and getattr(link, "central_id", "")):
+                    and getattr(link, "central_id", "") and not two_sided):
                 # 중앙에 닿지 않아 이 PC 에서 뽑으려 했는데 이 PC 엔 그 용지 프린터가 없다(예: A4 프린터는 다른 PC 에) —
                 # 오류로 돌려주면 다시 누르지 않는 한 빠진다. 들고 있다가 중앙이 돌아오면 보낸다
                 answer = _hold(tmp_path, file.filename or "", printer, kind, name, ref, tag,
@@ -627,6 +643,10 @@ def _take_print(file, printer, kind, name, ref, tag):
                 os.remove(tmp_path)
                 return answer
             raise
+        if two_sided and not printing.supports_duplex(target_printer, devmode_blob):
+            raise HTTPException(status_code=400,
+                                detail=f"이 프린터는 양면 인쇄를 할 수 없습니다 ({target_printer}) — 뒷면 없이 보내면 앞면만 찍습니다",
+                                headers={"X-Print-Reason": "no-duplex"})
         job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob,
                              offset=emergency.offset_for(target_printer))   # 비상용 줄이면 중앙 PC 에서 쓰던 위치 보정
         if tag.get("job_key"):
@@ -653,13 +673,54 @@ def _take_print(file, printer, kind, name, ref, tag):
                 logger.warning("임시 파일 삭제 실패: %s", e)
         raise
 
-    return {
+    answer = {
         "status": "queued",
         "file": file.filename,
         "printer": target_printer,
         "job_id": job_id,
         "chosen_by": how,
     }
+    if two_sided:
+        answer["duplex"] = True
+    return answer
+
+
+def _central_on():
+    link = central.get_link()
+    return bool(link is not None and getattr(link, "enabled", False))
+
+
+def _join_back(front_path, back):
+    """받은 뒷면을 앞면과 두 쪽짜리 한 파일로 묶는다. 돌려주는 값: 묶은 파일 (앞면 임시 파일은 지운다).
+    뒷면이 그림이 아니면 400 — 앞면만 찍지 않는다 (사이트가 양면을 바랐다)."""
+    back_path = joined = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+            back_path = tmp.name
+            _copy_upload_limited(back.file, tmp)
+        try:
+            with Image.open(back_path) as img:
+                img.verify()
+        except Exception:
+            raise HTTPException(status_code=400, detail="뒷면이 유효한 이미지 파일이 아닙니다.")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=duplex.SUFFIX) as tmp:
+            joined = tmp.name
+        duplex.two_sided(front_path, back_path, joined)
+    except Exception:
+        if joined:
+            try:
+                os.remove(joined)
+            except OSError:
+                pass
+        raise
+    finally:
+        if back_path:
+            try:
+                os.remove(back_path)
+            except OSError:
+                pass
+    os.remove(front_path)
+    return joined
 
 
 @api.get("/print-jobs/by-key/{job_key:path}")

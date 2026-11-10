@@ -111,12 +111,33 @@ class PrintImageDuplexTest(unittest.TestCase):
         self.assertNotIn("duplex", result)
         forward.assert_called_once()
 
-    def test_back_makes_one_two_page_job_and_is_not_sent_to_central(self):
-        link = mock.Mock(enabled=True)
-        result, submitted, forward = self.take(Upload(png(color="blue")), central_link=link)
+    def test_back_makes_one_two_page_job(self):
+        result, submitted, forward = self.take(Upload(png(color="blue")))
         self.assertEqual(submitted, {"pages": 2, "printer": "CARD"})
         self.assertTrue(result["duplex"])
-        forward.assert_not_called()
+
+    def test_back_goes_to_central_as_one_two_page_tiff(self):
+        """현장(11-10): 넘기기만 하는 PC 에 온 양면 카드가 그 PC 에 없는 카드 프린터를 찾다 못 나왔다 — 중앙으로 넘긴다."""
+        sent = {}
+
+        def forward(tmp_path, filename, *args):
+            sent["pages"], sent["filename"] = duplex.pages(tmp_path), filename
+            return {"status": "queued", "central": True}
+
+        box = mock.Mock()
+        box.get.return_value = None
+        with mock.patch.object(api, "_get_outbox", return_value=box), \
+                mock.patch.object(api, "_forward_to_central", side_effect=forward), \
+                mock.patch.object(api.jobs, "submit", side_effect=AssertionError("이 PC 에서 찍지 않는다")):
+            result = api._take_print(Upload(png()), None, None, None, None, {"job_key": "k-1"}, Upload(png(color="blue")))
+        self.assertEqual(sent, {"pages": 2, "filename": "card.tif"})
+        self.assertTrue(result["central"])
+
+    def test_two_page_tiff_is_labelled_for_central(self):
+        self.assertEqual(api._content_type("card.tif"), "image/tiff")
+        self.assertEqual(api._content_type("card.png"), "image/png")
+        self.assertEqual(api._content_type("card.JPG"), "image/jpeg")
+        self.assertEqual(api._content_type(None), "image/png")
 
     def test_a_printer_without_duplex_is_refused_before_queueing(self):
         with self.assertRaises(HTTPException) as caught:
@@ -129,6 +150,59 @@ class PrintImageDuplexTest(unittest.TestCase):
             self.take(Upload(b"not an image"))
         self.assertEqual(caught.exception.status_code, 400)
         self.assertIn("뒷면", caught.exception.detail)
+
+
+class CentralCommandDuplexTest(unittest.TestCase):
+    """중앙이 보낸 양면 카드(두 쪽짜리) — 양면을 못 하는 프린터면 큐에 넣지 않고 실패로 (뒷면이 다음 카드를 버리지 않게)."""
+
+    def printers(self):
+        from app import central
+
+        submit = mock.Mock(return_value="job-1")
+        printers = central.LocalPrinters(submit, mock.Mock(return_value={"status": "done", "win_job": 7}),
+                                         lambda k, d=None: d)
+        printers.devmode_for = lambda printer, paper: None
+        return printers, submit
+
+    def two_pages(self):
+        folder = tempfile.mkdtemp()
+        out = os.path.join(folder, "card_0001_.png")   # 지시로 받은 그림은 이름이 늘 .png 다 — 내용으로 쪽을 센다
+        front, back = os.path.join(folder, "f.png"), os.path.join(folder, "b.png")
+        for path, color in ((front, "red"), (back, "blue")):
+            with open(path, "wb") as f:
+                f.write(png(color=color))
+        tif = os.path.join(folder, "card.tif")
+        duplex.two_sided(front, back, tif)
+        os.replace(tif, out)
+        return out
+
+    def test_a_one_sided_printer_refuses_before_the_queue(self):
+        from app import central
+
+        printers, submit = self.printers()
+        path = self.two_pages()
+        with mock.patch.object(printing, "supports_duplex", return_value=False):
+            with self.assertRaises(central.NotSpooled) as caught:
+                printers.print_file(path, "PHOTO", "card-0001")
+        self.assertIn("양면", str(caught.exception))
+        submit.assert_not_called()
+        self.assertFalse(os.path.exists(path))   # 큐에 넣기 전 실패 — 파일은 여기서 지운다
+
+    def test_a_duplex_printer_takes_the_two_pages(self):
+        printers, submit = self.printers()
+        path = self.two_pages()
+        with mock.patch.object(printing, "supports_duplex", return_value=True):
+            printers.print_file(path, "CARD", "card-0001")
+        submit.assert_called_once()
+
+    def test_a_single_card_does_not_ask_about_duplex(self):
+        printers, submit = self.printers()
+        fd, path = tempfile.mkstemp(suffix=".png")
+        with os.fdopen(fd, "wb") as f:
+            f.write(png())
+        with mock.patch.object(printing, "supports_duplex", side_effect=AssertionError("묻지 않는다")):
+            printers.print_file(path, "PHOTO", "card-0001")
+        submit.assert_called_once()
 
 
 class SupportsDuplexTest(unittest.TestCase):

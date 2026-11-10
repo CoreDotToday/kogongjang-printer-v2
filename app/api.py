@@ -260,11 +260,10 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
         kind = central.kind_for_request(printer, aliases.load_rows(get_config().get))
     with open(tmp_path, "rb") as f:
         data = f.read()
-    suffix = os.path.splitext(filename or "")[1].lower()
-    content_type = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
     try:
         job = link.forward_print(data, filename or "card.png", kind=kind, name=name, ref=ref,
-                                 source=f"{printer or 'kiosk'}-{link.host}", content_type=content_type, tag=tag)
+                                 source=f"{printer or 'kiosk'}-{link.host}", content_type=_content_type(filename),
+                                 tag=tag)
     except central.CentralRefused as e:
         if e.status == 409 and e.reason == "before-reset" and key:
             # 중앙이 초기화되기 전에 이미 받은 장 — 오류로 돌려주면 사이트가 다시 인쇄를 연다. '모름' 으로 운영자에게
@@ -312,6 +311,16 @@ def _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag=None):
     }
 
 
+def _content_type(filename):
+    """중앙에 넘길 그림의 형식 — 이름의 확장자로. 중앙은 내용으로 열어 보므로 표시일 뿐이다 (양면 카드는 두 쪽짜리 TIFF)."""
+    suffix = os.path.splitext(filename or "")[1].lower()
+    if suffix in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if suffix in (".tif", ".tiff"):
+        return "image/tiff"
+    return "image/png"
+
+
 @api.post("/print-image")
 def print_image(
     file: UploadFile = File(...),
@@ -331,13 +340,14 @@ def print_image(
     """이미지를 지정된 프린터로 인쇄 (여백 없이).
 
     **양면 카드**: `back`(뒷면 그림)을 함께 보내면 앞·뒤를 한 작업 두 쪽으로, 드라이버의 양면을 켜고 찍는다 (2026-11-09).
-    양면 카드는 중앙으로 넘기지 않고 이 PC 의 프린터로 찍는다 (중앙이 두 쪽짜리를 다루는지 아직 모른다).
-    그 프린터가 양면을 못 하면 400 + `X-Print-Reason: no-duplex` — 큐에 넣기 전이라 받지 않은 것이고, 사이트는 뒷면 없이
-    다시 보내면 앞면만 찍힌다 (양면을 못 하는 프린터에 두 쪽을 보내면 뒷면이 다음 카드 한 장을 버린다).
+    중앙제어를 쓰면 한 장짜리처럼 중앙으로 넘긴다 — 두 쪽짜리 TIFF 그대로 (2026-11-10, 현장: 넘기기만 하는 PC 에 온 양면
+    카드가 그 PC 에 없는 카드 프린터를 찾다 못 나왔다). 중앙은 그림을 그대로 두었다 내려보내고, 받은 PC 가 양면을 켜고 찍는다
+    (그 프린터가 양면을 못 하면 찍지 않고 실패로 — `LocalPrinters.print_file`).
+    이 PC 에서 찍을 때 그 프린터가 양면을 못 하면 400 + `X-Print-Reason: no-duplex` — 큐에 넣기 전이라 받지 않은 것이고,
+    사이트는 뒷면 없이 다시 보내면 앞면만 찍힌다 (양면을 못 하는 프린터에 두 쪽을 보내면 뒷면이 다음 카드 한 장을 버린다).
 
     **PDF** (2026-11-10): `file` 에 PDF 를 보내도 된다 — 쪽마다 300dpi 그림으로 그려 찍는다. 두 쪽이면 1쪽 앞 · 2쪽 뒤의
-    양면 카드로 (back 을 보낸 것과 같다 — 양면을 못 하는 프린터면 no-duplex, 중앙으로 넘기지 않음). 세 쪽 이상이나
-    PDF 와 back 을 함께 보내면 400. 한 쪽 PDF 는 그림 한 장과 같다.
+    양면 카드로 (back 을 보낸 것과 같다). 세 쪽 이상이나 PDF 와 back 을 함께 보내면 400. 한 쪽 PDF 는 그림 한 장과 같다.
 
     프린터 고르기: 요청의 printer(줄 이름·프린터 이름) > 사이트가 보낸 **용지 크기**(width_mm·height_mm)와 같은 용지로
     정해 둔 줄 (겹치면 kind 이름으로) > GUI 첫 줄 > Windows 기본 — `_route_card`.
@@ -485,13 +495,11 @@ def _send_held(meta, image_path):
     if link is not None and link.enabled and link.connected:
         with open(image_path, "rb") as f:
             data = f.read()
-        suffix = os.path.splitext(meta.get("filename") or "")[1].lower()
-        content_type = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
         try:
             job = link.forward_print(data, meta.get("filename") or "card.png", kind=meta.get("kind") or "",
                                      name=meta.get("name") or "", ref=meta.get("ref") or "",
-                                     source=f"{meta.get('printer') or 'kiosk'}-{link.host}", content_type=content_type,
-                                     tag=meta.get("tag") or {})
+                                     source=f"{meta.get('printer') or 'kiosk'}-{link.host}",
+                                     content_type=_content_type(meta.get("filename")), tag=meta.get("tag") or {})
             logger.warning("[중앙제어] 보낼 줄의 카드를 중앙으로 보냈습니다 — #%04d", int(job.get("print_no") or 0))
             # 사이트의 종류 이름 · 용지 크기는 남긴다 — 중앙이 죽어 이 PC 에서 되찾을 때 줄을 고를 근거 (C-6)
             return {"state": "sent", "print_no": int(job.get("print_no") or 0), "kind": job.get("kind"),
@@ -636,20 +644,19 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
             if two_sided:
                 # 앞·뒤를 두 쪽짜리 한 파일로 — 이 뒤로는 지금처럼 그림 파일 하나 (app/duplex.py)
                 tmp_path = _join_back(tmp_path, back)
+                filename = os.path.splitext(filename or "card")[0] + duplex.SUFFIX
 
-        forwarded = None if two_sided else _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag)
+        forwarded = _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag)
         if forwarded is not None:
             os.remove(tmp_path)
             return forwarded
-        if two_sided and _central_on():
-            logger.info("양면 카드는 중앙으로 넘기지 않고 이 PC 의 프린터로 찍습니다")
         try:
             target_printer, devmode_blob, how = _route_card(printer, kind, tag.get("width_mm"), tag.get("height_mm"),
                                                             image_size)
         except HTTPException as e:
             link = central.get_link()
             if (e.status_code == 400 and tag.get("job_key") and link is not None and link.enabled
-                    and getattr(link, "central_id", "") and not two_sided):
+                    and getattr(link, "central_id", "")):
                 # 중앙에 닿지 않아 이 PC 에서 뽑으려 했는데 이 PC 엔 그 용지 프린터가 없다(예: A4 프린터는 다른 PC 에) —
                 # 오류로 돌려주면 다시 누르지 않는 한 빠진다. 들고 있다가 중앙이 돌아오면 보낸다
                 answer = _hold(tmp_path, filename, printer, kind, name, ref, tag,
@@ -697,11 +704,6 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
     if two_sided:
         answer["duplex"] = True
     return answer
-
-
-def _central_on():
-    link = central.get_link()
-    return bool(link is not None and getattr(link, "enabled", False))
 
 
 def _from_pdf(pdf_path):

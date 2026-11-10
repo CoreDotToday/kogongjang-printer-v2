@@ -814,6 +814,12 @@ class LocalPrinters:
         """
         try:
             blob = self.devmode_for(printer, paper)
+            from . import printing
+
+            if _pages(path) > 1 and not printing.supports_duplex(printer, blob):
+                # 양면 카드(두 쪽짜리)를 양면을 못 하는 프린터로 — 찍으면 뒷면이 다음 카드 한 장에 찍혀 버려진다.
+                # 큐에 넣기 전이라 안 나온 것이 확실하다 — 중앙이 양면이 되는 다른 프린터로 보낼 수 있다
+                raise RuntimeError(f"{printer} 는 양면 인쇄를 할 수 없습니다 — 양면 카드(앞 · 뒤 두 쪽)는 양면 프린터로")
             job_id = self.submit(path, printer, filename=title, devmode_blob=blob, offset=offset)
         except Exception as e:
             _remove_quietly(path)
@@ -2304,6 +2310,16 @@ def _offset_of(command):
         except (TypeError, ValueError):
             return None
     return None
+
+
+def _pages(path):
+    """지시로 받은 그림의 쪽 수 (양면 카드면 2). 열어 보지 못하면 1 — 그 오류는 예전처럼 찍을 때 난다."""
+    from . import duplex
+
+    try:
+        return duplex.pages(path)
+    except Exception:
+        return 1
 
 
 class NotSpooled(RuntimeError):

@@ -113,13 +113,15 @@ class PrintImagePdfTest(unittest.TestCase):
             result = api._take_print(upload, None, None, None, None, {"job_key": "k-1"}, back)
         return result, submitted, forward, route
 
-    def test_two_page_pdf_prints_as_one_duplex_job_and_stays_on_this_pc(self):
+    def test_two_page_pdf_prints_as_one_duplex_job(self):
         link = mock.Mock(enabled=True)
         result, submitted, forward, route = self.take(Upload(pdf("red", "blue")), central_link=link)
         self.assertEqual(submitted, {"pages": 2, "printer": "CARD", "filename": "card.tif"})
         self.assertTrue(result["duplex"])
         self.assertEqual(result["file"], "card.pdf")
-        forward.assert_not_called()
+        # 중앙제어면 중앙으로 먼저 (두 쪽짜리 TIFF 그대로) — 중앙이 받지 않았을 때(None)만 이 PC 에서
+        forward.assert_called_once()
+        self.assertEqual(forward.call_args.args[1], "card.tif")
         self.assertEqual(route.call_args.args[-1], (1016, 638))   # 줄 고르기는 앞면 크기로
 
     def test_one_page_pdf_is_like_a_single_picture(self):

@@ -18,7 +18,7 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, central, compose, devmode, duplex, emergency, entrusted, giveback, kiosk, ledger, outbox
+from . import VERSION, aliases, central, compose, devmode, duplex, emergency, entrusted, giveback, kiosk, ledger, outbox, pdfpages
 from . import printing
 from . import routing
 from . import template as tpl
@@ -335,6 +335,10 @@ def print_image(
     그 프린터가 양면을 못 하면 400 + `X-Print-Reason: no-duplex` — 큐에 넣기 전이라 받지 않은 것이고, 사이트는 뒷면 없이
     다시 보내면 앞면만 찍힌다 (양면을 못 하는 프린터에 두 쪽을 보내면 뒷면이 다음 카드 한 장을 버린다).
 
+    **PDF** (2026-11-10): `file` 에 PDF 를 보내도 된다 — 쪽마다 300dpi 그림으로 그려 찍는다. 두 쪽이면 1쪽 앞 · 2쪽 뒤의
+    양면 카드로 (back 을 보낸 것과 같다 — 양면을 못 하는 프린터면 no-duplex, 중앙으로 넘기지 않음). 세 쪽 이상이나
+    PDF 와 back 을 함께 보내면 400. 한 쪽 PDF 는 그림 한 장과 같다.
+
     프린터 고르기: 요청의 printer(줄 이름·프린터 이름) > 사이트가 보낸 **용지 크기**(width_mm·height_mm)와 같은 용지로
     정해 둔 줄 (겹치면 kind 이름으로) > GUI 첫 줄 > Windows 기본 — `_route_card`.
     `job_key` 가 같은 요청은 한 번만 받는다 (두 번째는 첫 요청의 답, `duplicate: true`).
@@ -603,27 +607,37 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
         # 이 열쇠의 장은 이미 받았다(보낼 줄 · 직접 뽑은 기록) — 중앙제어가 꺼져 있어도, Once 가 잊은 뒤에도 다시 뽑지 않는다
         return _held_answer(done)
     suffix = os.path.splitext(file.filename or "")[1].lower()
-    if suffix not in (".png", ".jpg", ".jpeg"):
+    if suffix not in (".png", ".jpg", ".jpeg", ".pdf"):
         suffix = ".png"   # 사용자 파일 이름의 확장자를 그대로 쓰면 ?*<>: 로 임시 파일을 못 만들거나 NTFS 대체 스트림이 생긴다
+    # 큐 · 중앙 · 보낼 줄에 남길 이름. PDF 는 그림으로 바꿔 찍으므로 바뀐 그림의 확장자로 (중앙이 이름으로 형식을 짐작한다)
+    filename = file.filename or ""
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp_path = tmp.name
             _copy_upload_limited(file.file, tmp)
 
-        try:
-            with Image.open(tmp_path) as img:
-                image_size = img.size
-                img.verify()
-        except Exception:
-            raise HTTPException(status_code=400, detail="유효한 이미지 파일이 아닙니다.")
+        if pdfpages.is_pdf(tmp_path):
+            if back is not None:
+                raise HTTPException(status_code=400,
+                                    detail="PDF 는 back 없이 보내세요 — 양면이면 1쪽 앞면 · 2쪽 뒷면의 PDF 한 파일로")
+            tmp_path, pages, image_size = _from_pdf(tmp_path)
+            filename = os.path.splitext(filename or "card")[0] + os.path.splitext(tmp_path)[1]
+            two_sided = pages > 1
+        else:
+            try:
+                with Image.open(tmp_path) as img:
+                    image_size = img.size
+                    img.verify()
+            except Exception:
+                raise HTTPException(status_code=400, detail="유효한 이미지 파일이 아닙니다.")
 
-        two_sided = back is not None
-        if two_sided:
-            # 앞·뒤를 두 쪽짜리 한 파일로 — 이 뒤로는 지금처럼 그림 파일 하나 (app/duplex.py)
-            tmp_path = _join_back(tmp_path, back)
+            two_sided = back is not None
+            if two_sided:
+                # 앞·뒤를 두 쪽짜리 한 파일로 — 이 뒤로는 지금처럼 그림 파일 하나 (app/duplex.py)
+                tmp_path = _join_back(tmp_path, back)
 
-        forwarded = None if two_sided else _forward_to_central(tmp_path, file.filename or "", printer, kind, name, ref, tag)
+        forwarded = None if two_sided else _forward_to_central(tmp_path, filename, printer, kind, name, ref, tag)
         if forwarded is not None:
             os.remove(tmp_path)
             return forwarded
@@ -638,7 +652,7 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
                     and getattr(link, "central_id", "") and not two_sided):
                 # 중앙에 닿지 않아 이 PC 에서 뽑으려 했는데 이 PC 엔 그 용지 프린터가 없다(예: A4 프린터는 다른 PC 에) —
                 # 오류로 돌려주면 다시 누르지 않는 한 빠진다. 들고 있다가 중앙이 돌아오면 보낸다
-                answer = _hold(tmp_path, file.filename or "", printer, kind, name, ref, tag,
+                answer = _hold(tmp_path, filename, printer, kind, name, ref, tag,
                                f"이 PC 에서 뽑을 수 없음 ({e.detail})")
                 os.remove(tmp_path)
                 return answer
@@ -647,14 +661,14 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
             raise HTTPException(status_code=400,
                                 detail=f"이 프린터는 양면 인쇄를 할 수 없습니다 ({target_printer}) — 뒷면 없이 보내면 앞면만 찍습니다",
                                 headers={"X-Print-Reason": "no-duplex"})
-        job_id = jobs.submit(tmp_path, target_printer, filename=file.filename or "", devmode_blob=devmode_blob,
+        job_id = jobs.submit(tmp_path, target_printer, filename=filename, devmode_blob=devmode_blob,
                              offset=emergency.offset_for(target_printer))   # 비상용 줄이면 중앙 PC 에서 쓰던 위치 보정
         if tag.get("job_key"):
             # 이 PC 에서 뽑았다 — 다시 켜져 Once(메모리, 10분)를 잊어도 열쇠로 찾게 (사이트는 60분까지 따라간다).
             # 중앙제어가 꺼져 있을 때도 — 예전엔 켜져 있을 때만 남겨, 꺼진 채 뽑은 장을 사이트가 '못 보냄' 으로 닫았다
             try:
                 _get_outbox().note(tag["job_key"], {"state": "local", "local_job": job_id,
-                                                     "filename": file.filename or "card.png"})
+                                                     "filename": filename or "card.png"})
             except OSError:
                 pass
     except QueueFull as e:
@@ -688,6 +702,17 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
 def _central_on():
     link = central.get_link()
     return bool(link is not None and getattr(link, "enabled", False))
+
+
+def _from_pdf(pdf_path):
+    """받은 PDF 를 그림 파일로 바꾼다 (app/pdfpages.py). 돌려주는 값: (그림 파일, 쪽 수, 첫 쪽 크기). PDF 임시 파일은 지운다.
+    열 수 없거나 쪽 수가 맞지 않으면 400 — 아무것도 찍지 않는다."""
+    try:
+        out, pages, size = pdfpages.to_image(pdf_path, os.path.splitext(pdf_path)[0] + "-pages")
+    except pdfpages.NotPrintable as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    os.remove(pdf_path)
+    return out, pages, size
 
 
 def _join_back(front_path, back):

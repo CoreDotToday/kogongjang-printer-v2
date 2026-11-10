@@ -127,6 +127,10 @@ def build_exe():
         "--include-package=win32com",
         "--include-package=app",
         "--include-package=qrcode",
+        # PDF 인쇄 (app/pdfpages.py, 2026-11-10) — pdfium.dll · version.json 은 Nuitka 의 pypdfium2 설정이 함께 싣는다
+        "--include-package=pypdfium2",
+        "--include-package=pypdfium2_raw",
+        "--include-package=pypdfium2_cfg",
         # 번들 자산 (템플릿·배경·폰트)
         "--include-data-dir=assets=assets",
         "--include-package=customtkinter",

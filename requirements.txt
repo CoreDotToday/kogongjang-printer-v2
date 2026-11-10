@@ -8,6 +8,7 @@ pillow==12.1.1
 pywin32==311; sys_platform == "win32"
 customtkinter==5.2.2
 qrcode==8.2
+pypdfium2==5.14.0   # /print-image 의 PDF 를 그림으로 (app/pdfpages.py) — pdfium.dll 은 Nuitka 가 알아서 싣는다
 
 # 빌드 전용
 nuitka==4.0.2

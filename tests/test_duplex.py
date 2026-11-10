@@ -225,18 +225,42 @@ class SupportsDuplexTest(unittest.TestCase):
 
 
 class DuplexDevmodeTest(unittest.TestCase):
-    def test_turns_duplex_on_for_a_saved_simplex_setting(self):
-        self.assertEqual(devmode.duplex_of(printing._duplex_devmode("CARD", blob(0x2))), devmode.DMDUP_VERTICAL)
+    """두 쪽짜리 인쇄는 드라이버 설정을 바꾸지 않고 그대로 넘긴다 (현장 11-10: 에볼리스 아질리아 — 공통 양면 칸을 덮어쓰자 두 장으로)."""
 
-    def test_keeps_a_saved_duplex_direction(self):
-        saved = blob(0x1000, devmode.DMDUP_HORIZONTAL)
-        self.assertIs(printing._duplex_devmode("CARD", saved), saved)
+    def print_two_pages(self, devmode_blob):
+        folder = tempfile.mkdtemp()
+        front, back = os.path.join(folder, "f.png"), os.path.join(folder, "b.png")
+        for path, color in ((front, "red"), (back, "blue")):
+            with open(path, "wb") as f:
+                f.write(png(color=color))
+        tif = os.path.join(folder, "card.tif")
+        duplex.two_sided(front, back, tif)
+        hdc = mock.Mock()
+        hdc.GetDeviceCaps.side_effect = lambda i: {110: 1016, 111: 638}.get(i, 0)
+        with mock.patch.object(printing, "_create_printer_dc", return_value=hdc) as create, \
+                mock.patch.object(printing, "_start_doc", return_value=7), \
+                mock.patch.object(printing.ImageWin, "Dib"), \
+                mock.patch.object(printing.devmode, "default_devmode", return_value=blob()):
+            job = printing.print_without_margins(tif, "CARD", devmode_blob=devmode_blob)
+        return create, hdc, job
 
-    def test_starts_from_the_windows_default_when_nothing_is_saved(self):
-        with mock.patch.object(printing.devmode, "default_devmode", return_value=blob()) as default:
-            out = printing._duplex_devmode("CARD", None)
-        default.assert_called_once_with("CARD")
-        self.assertEqual(devmode.duplex_of(out), devmode.DMDUP_VERTICAL)
+    def test_saved_settings_go_through_unchanged(self):
+        saved = blob(0x2, 0)   # 공통 양면 칸을 쓰지 않는 설정 — 예전엔 여기에 '긴 변' 을 덮어썼다
+        create, hdc, job = self.print_two_pages(saved)
+        create.assert_called_once_with("CARD", saved)
+        self.assertEqual(hdc.StartPage.call_count, 2)
+        self.assertEqual(job, 7)
+
+    def test_without_saved_settings_the_windows_default_is_used_as_it_is(self):
+        create, hdc, _ = self.print_two_pages(None)
+        create.assert_called_once_with("CARD", None)
+        self.assertEqual(hdc.StartPage.call_count, 2)
+
+    def test_the_log_names_the_settings_and_the_duplex_field(self):
+        with self.assertLogs(printing.logger, "INFO") as logs:
+            self.print_two_pages(blob(0x1000, devmode.DMDUP_HORIZONTAL))
+        self.assertIn("짧은 변", logs.output[0])
+        self.assertIn("줄 · 중앙의 드라이버 설정", logs.output[0])
 
 
 if __name__ == "__main__":

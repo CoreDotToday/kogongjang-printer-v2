@@ -122,12 +122,22 @@ def supports_duplex(printer, devmode_blob=None):
         return False
 
 
-def _duplex_devmode(printer, devmode_blob):
-    """두 쪽짜리 인쇄에 쓸 설정 — 저장해 둔 설정(없으면 윈도우 기본)에 양면을 켠다. 이미 양면이면 그대로 (넘김 방향도)."""
-    base = devmode_blob or devmode.default_devmode(printer)
-    if devmode.duplex_of(base) in (devmode.DMDUP_VERTICAL, devmode.DMDUP_HORIZONTAL):
-        return base
-    return devmode.with_duplex(base, devmode.DMDUP_VERTICAL)
+def _note_duplex(printer, devmode_blob):
+    """두 쪽짜리 인쇄를 무슨 설정으로 넘기는지 남긴다 — 양면이 안 나올 때 로그만 보고 가리게 (2026-11-10).
+
+    설정은 바꾸지 않는다. 예전엔 윈도우 공통 양면 칸(dmDuplex)이 양면이 아니면 '긴 변 넘김' 으로 덮어썼는데, 에볼리스
+    아질리아는 양면을 드라이버 전용 부분에 두어 그 칸을 덮어쓰자 앞 · 뒤가 카드 두 장으로 따로 나왔다 (현장 11-10 — 같은
+    PDF 를 PDF 뷰어로 찍으면 양면으로 나왔다. 뷰어는 드라이버 설정을 그대로 넘긴다). 이제 PDF 뷰어처럼 그대로 넘긴다 —
+    양면은 줄의 [인쇄 설정](없으면 윈도우의 [인쇄 기본 설정], 중앙 지시면 대시보드의 드라이버 설정)에서 켜 둔 대로다."""
+    source = "줄 · 중앙의 드라이버 설정" if devmode_blob else "윈도우 인쇄 기본 설정"
+    try:
+        value = devmode.duplex_of(devmode_blob or devmode.default_devmode(printer))
+    except Exception as e:   # 기록일 뿐 — 인쇄를 막지 않는다
+        value = f"읽지 못함 ({e})"
+    shown = {None: "칸 안 씀(드라이버 전용 설정을 따름)", 1: "단면", devmode.DMDUP_VERTICAL: "긴 변",
+             devmode.DMDUP_HORIZONTAL: "짧은 변"}.get(value, value)
+    logger.info("양면 카드 두 쪽을 한 작업으로 넘깁니다 — %s · %s, 공통 양면 칸: %s. 두 장으로 따로 나오면 그 설정에서 "
+                "양면을 켜세요", printer, source, shown)
 
 
 def _create_printer_dc(printer, devmode_blob=None):
@@ -183,11 +193,11 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
     dx, dy = (int(offset[0]), int(offset[1])) if offset else (0, 0)
 
     image = Image.open(path)
-    # 두 쪽짜리 그림(앞·뒤 — /print-image 의 back 으로 받은 양면 카드)이면 한 작업에 두 쪽, 양면으로 (2026-11-09).
-    # 양면을 켠 설정은 이 인쇄에만 쓴다 — 윈도우 기본 설정 · 줄에 저장한 설정은 그대로
+    # 두 쪽짜리 그림(앞·뒤 — /print-image 의 back · 두 쪽 PDF 로 받은 양면 카드)이면 한 작업에 두 쪽 (2026-11-09).
+    # 양면으로 나오는지는 드라이버 설정이 정한다 — 바꾸지 않고 그대로 넘긴다 (_note_duplex, 2026-11-10)
     pages = max(1, int(getattr(image, "n_frames", 1) or 1))
     if pages > 1:
-        devmode_blob = _duplex_devmode(printer, devmode_blob)
+        _note_duplex(printer, devmode_blob)
     win_job = None
     try:
         # CreatePrinterDC 실패 시 hdc는 네이티브 핸들이 없는 상태이므로

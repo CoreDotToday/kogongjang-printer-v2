@@ -1510,12 +1510,20 @@ class CentralLink:
         self._last_ok = time.monotonic()
         while self._current(gen) and not self._unauthorized.is_set():
             time.sleep(0.2)
-            if (self.join_key and normalize_url(self.config.get(KEY_URL, "")) and not self.connected
+            if (self.local is None and normalize_url(self.config.get(KEY_URL, "")) and not self.connected
                     and time.monotonic() - self._last_ok > REDISCOVER_SECONDS):
-                # 저장된 주소에 오래 닿지 않는다 — 행사장을 옮겼을 수 있다. 같은 네트워크에서 키의 중앙을 찾는다
+                # 저장된 주소에 오래 닿지 않는다 — 중앙 PC 의 주소가 바뀌었거나(공유기 · 와이파이가 끊겼다 붙으며 새 주소) 행사장을
+                # 옮겼을 수 있다. 같은 네트워크에서 붙었던 중앙(키가 있으면 키의 중앙)을 다시 찾는다. 예전엔 연결 키가 있을 때만 —
+                # 연결 번호로 붙은 PC 는 옛 주소만 두드리다 코어닷프린트를 껐다 켜야 붙었다 (현장 2026-11-14)
                 self._say(f"저장된 중앙 주소에 {int(REDISCOVER_SECONDS)}초 넘게 닿지 않아 같은 네트워크에서 다시 찾습니다")
                 self._rediscover = True
                 break
+            if not heartbeat.is_alive() and self._current(gen) and not self._unauthorized.is_set():
+                # 신호 스레드가 끝났다 — 신호가 없으면 중앙이 살아나도 이 PC 는 '끊김' 그대로다. 다시 띄운다
+                self._say("중앙 신호가 멈춰 다시 시작합니다", logging.WARNING)
+                heartbeat = threading.Thread(target=self._heartbeat_loop, args=(gen, session), daemon=True,
+                                             name="central-heartbeat")
+                heartbeat.start()
         session.set()
         # 신호 스레드만 기다린다(길어야 한 번의 요청). 명령 스레드의 긴 폴링(최대 35초)은 기다리지 않는다 —
         # 예전엔 그걸 기다려서 끄고 다시 켜면 20초 넘게 안 켜졌다
@@ -1876,7 +1884,13 @@ class CentralLink:
         self._tls.gen = gen
         session = session or threading.Event()
         while self._current(gen) and not self._unauthorized.is_set() and not session.is_set():
-            self.heartbeat_once()
+            try:
+                self.heartbeat_once()
+            except Exception as e:
+                # 신호를 꾸리다 예외 — 스레드가 죽으면 중앙이 살아나도 다시 붙지 않는다 (껐다 켜야 했다). 끊긴 것으로 두고 계속
+                logger.exception("[중앙제어] 신호를 보내다 예외")
+                self._note(False, f"{type(e).__name__}: {e}")
+                self._stop.wait(RETRY_SECONDS)
             self._wait_beat()
 
     def _wait_beat(self):
@@ -1948,7 +1962,12 @@ class CentralLink:
                 continue
             # 이미 가져온 명령은 끄는 중이라도 처리한다 — 중앙은 가져간 장을 '넘긴 것'으로 보므로 버리면 사라진다.
             # 그 프린터의 줄에 넘기고 곧바로 다음 지시를 받으러 간다
-            self._dispatch(command)
+            try:
+                self._dispatch(command)
+            except Exception:
+                # 지시 받기 스레드가 죽으면 '연결됨' 인데 인쇄 지시를 영영 못 받는다 — 남기고 계속
+                logger.exception("[중앙제어] 지시를 줄에 넣다 예외")
+                self._stop.wait(RETRY_SECONDS)
 
     LANE_IDLE_SECONDS = 60.0
 

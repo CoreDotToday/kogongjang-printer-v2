@@ -16,7 +16,7 @@ class InfoPageTest(unittest.TestCase):
     def info(self, **over):
         base = {"printer": "EPSON L8050 Series (1 복사)", "alias": "", "index": 1,
                 "paper": {"name": "A4", "width_mm": 210, "height_mm": 297}, "custom": False,
-                "same_size": [], "port": "USB002", "host": "KIOSK1", "central": "꺼짐", "version": "2.10.5",
+                "same_size": [], "port": "USB002", "host": "KIOSK1", "version": "2.10.5",
                 "time": "2026-10-19 10:00", "unsaved": False}
         base.update(over)
         return base

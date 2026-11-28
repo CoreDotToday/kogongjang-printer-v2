@@ -17,7 +17,7 @@
 import re
 
 MAX_ALIAS_LENGTH = 60
-MAX_ROWS = 6        # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함) — 화면과 중앙의 [줄로 만들기] 가 같이 쓴다
+MAX_ROWS = 6        # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 _NAME_SEPARATORS = re.compile(r"[,，、]")
 
 
@@ -163,21 +163,6 @@ def describe_all(rows):
             seen.add(name.casefold())
             out[name] = {"printer": row["printer"], "custom_settings": bool(row["devmode"]), "paper": row["paper"]}
     return out
-
-
-def add_row(rows, printer, alias="", installed_printers=()):
-    """그 프린터의 줄을 끝에 더한 새 목록 — 중앙의 [줄로 만들기]. 이미 줄이 있거나 꽉 찼으면 None.
-
-    별칭은 중앙의 종류 이름(포토카드 …)을 붙여 본다 — 이 PC 가 혼자 뽑을 때도 그 이름으로 줄을 찾게 (같은 종류의 다른 프린터
-    줄과 같은 별칭이면 둘을 번갈아 쓴다). 실제 프린터 이름과 같아 쓸 수 없으면 별칭 없이 (그 줄은 프린터 이름으로 불린다)."""
-    printer = _text(printer)
-    if not printer or any(r.get("printer") == printer for r in rows) or len(rows) >= MAX_ROWS:
-        return None
-    pairs = [(r.get("alias") or "", r.get("printer") or "") for r in rows if r.get("printer")]
-    alias = _text(alias)[:MAX_ALIAS_LENGTH]
-    if alias and validate(pairs + [(alias, printer)], installed_printers):
-        alias = ""
-    return [*rows, _row(alias, printer)]
 
 
 def validate(pairs, installed_printers=()):

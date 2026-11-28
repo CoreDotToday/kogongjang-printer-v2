@@ -1,12 +1,6 @@
 {
   "/health": {
     "app": "coredot-printer",
-    "central": {
-      "connected": false,
-      "enabled": false,
-      "role": ""
-    },
-    "outbox": 0,
     "status": "ok",
     "version": "<판>"
   },

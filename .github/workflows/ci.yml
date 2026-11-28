@@ -24,7 +24,8 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        # -t . : tests 를 패키지로 읽어 tests/__init__.py(진짜 사용자 설정을 건드리지 않게 막는 것)가 늘 먼저 돈다
+        run: python -m unittest discover -s tests -t . -v
       - name: Import smoke (win32 모듈 포함 전체 import)
         run: python -c "import app.api, app.gui, app.printing, app.autostart; print('import ok')"
 

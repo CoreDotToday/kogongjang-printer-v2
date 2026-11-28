@@ -8,26 +8,12 @@ import sys
 import threading
 
 from . import DEFAULT_PORT, PORT_MIN, PORT_MAX
-from . import secret
 from . import safefile
 
 logger = logging.getLogger(__name__)
 
-# 감추는 값 — 윈도우 DPAPI(이 PC 범위, app/secret.py). 다른 PC 로 옮긴 config.json 에서는 빈칸으로 읽힌다
-SECRET_KEYS = ("central_join_key",)
-SECRET_MAPS = {"central_tokens": "token"}   # 중앙마다 {id: {token, host, url}} — 그 안의 token
 # 2.10.9 가 대신 자리(LOCALAPPDATA)의 설정에 적던 '어느 exe 의 설정인가' — 이제 쓰지 않고, 읽을 때 뗀다
 HOME_KEY = "_config_home"
-
-
-def _conceal(key, value, fn):
-    if key in SECRET_KEYS:
-        return fn(value)
-    if key in SECRET_MAPS and isinstance(value, dict):
-        field = SECRET_MAPS[key]
-        return {k: ({**v, field: fn(v.get(field))} if isinstance(v, dict) and field in v else v)
-                for k, v in value.items()}
-    return value
 
 
 def default_config_path():
@@ -39,8 +25,8 @@ def fixed_config_path():
     """설정을 두는 고정 자리 — %LOCALAPPDATA%\\CoreDotPrinter\\config.json (LOCALAPPDATA 가 없으면 None).
 
     2.10.10 부터 설정은 exe 가 어디 있든 여기에 둔다. 예전(≤2.10.9)엔 exe 옆 config.json 이라, 다운로드 폴더에서 켠 exe 를
-    바탕 화면으로 옮기거나 새 판을 다른 폴더에서 켜면 빈 설정으로 시작했다 — 주소 · 자동 실행 · 프린터 줄이 풀리고, 기기 ID 가
-    새로 생겨 중앙은 같은 PC 를 'PC-2' 로 받았다 (현장 2026-10-27). 사용자 폴더라 관리자 권한도, 디펜더의 '제어된 폴더
+    바탕 화면으로 옮기거나 새 판을 다른 폴더에서 켜면 빈 설정으로 시작했다 — 주소 · 자동 실행 · 프린터 줄이 풀렸다
+    (현장 2026-10-27). 사용자 폴더라 관리자 권한도, 디펜더의 '제어된 폴더
     액세스'(바탕 화면 · 문서) 보호도 걸리지 않는다 — exe 를 푼 폴더(…\\CoreDotPrinter\\<판>)와 같은 곳이다."""
     base = os.environ.get("LOCALAPPDATA")
     return os.path.join(base, "CoreDotPrinter", "config.json") if base else None
@@ -91,8 +77,8 @@ def _same(a, b):
 
 class Config:
     """설정 하나. 실제로 읽고 쓰는 파일은 `file` — 보통은 고정 자리(%LOCALAPPDATA%\\CoreDotPrinter\\config.json),
-    경로를 정해 준 시험 · 고정 자리에 쓸 수 없는 PC 는 exe 옆. `path` 는 exe 옆 config.json 자리 그대로 — 중앙 데이터 폴더 ·
-    방화벽 확인이 이 자리를 기준으로 고르고, 옛 판(≤2.10.9)의 설정 · 보낼 줄이 여기 남아 있다."""
+    경로를 정해 준 시험 · 고정 자리에 쓸 수 없는 PC 는 exe 옆. `path` 는 exe 옆 config.json 자리 그대로 — 옛 판(≤2.10.9)의
+    설정이 여기 남아 있다."""
 
     def __init__(self, path=None, fixed=None, earlier=None):
         if path is None:
@@ -112,7 +98,6 @@ class Config:
                 logger.info("예전 설정 %s 을 이어받아 %s 에 둡니다", source, self.file)
             with self._lock:
                 self._save_locked()   # 바로 이 자리에 써 둔다 — 다음에 켤 때는 여기서 읽는다
-        self._conceal_plain()
 
     @property
     def beside_exe(self):
@@ -142,25 +127,10 @@ class Config:
             logger.exception("예전 설정 자리를 찾지 못했습니다")
             return []
 
-    def _conceal_plain(self):
-        """평문 비밀(손으로 적어 넣은 연결 키 등)을 감춰 다시 저장한다 (한 번)."""
-        if not secret.available():
-            return
-        with self._lock:
-            changed = False
-            for key in (*SECRET_KEYS, *SECRET_MAPS):
-                if key in self._data:
-                    hidden = _conceal(key, self._data[key], secret.protect)
-                    if hidden != self._data[key]:
-                        self._data[key] = hidden
-                        changed = True
-            if changed:
-                self._save_locked()
-
     def _load(self, path):
         try:
             # utf-8-sig — 메모장으로 고쳐 저장하면 BOM 이 붙는다. 예전엔 json 이 그걸 '깨진 파일' 로 보고 .bad 로 옮겨
-            # 프린터 줄 · 용지 · 토큰 · 기기 ID 를 통째로 잃었다 (중앙은 새 PC '-2' 로 받아 프린터 지정이 풀림)
+            # 프린터 줄 · 용지 설정을 통째로 잃었다
             with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             if isinstance(data, dict):
@@ -171,7 +141,7 @@ class Config:
             pass
         except Exception as e:
             logger.warning("config.json 로드 실패: %s — 깨진 파일은 .bad 로 옮깁니다", e)
-            # 그대로 두면 곧 빈 설정으로 덮여 기기 ID 가 바뀐다 → 중앙이 이 PC 를 'PC-2' 로 받아 프린터 지정이 풀린다
+            # 그대로 두면 곧 빈 설정으로 덮인다 — 깨진 파일은 남겨 둔다
             try:
                 os.replace(path, path + ".bad")
             except OSError:
@@ -182,12 +152,12 @@ class Config:
         with self._lock:
             if key not in self._data:
                 return default
-            return _conceal(key, self._data[key], secret.unprotect)
+            return self._data[key]
 
     def set(self, key, value):
-        """값을 설정하고 즉시 디스크에 저장한다. 비밀(SECRET_KEYS · SECRET_MAPS)은 감춰서."""
+        """값을 설정하고 즉시 디스크에 저장한다."""
         with self._lock:
-            self._data[key] = _conceal(key, value, secret.protect)
+            self._data[key] = value
             self._save_locked()
 
     def _save_locked(self):

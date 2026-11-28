@@ -24,7 +24,7 @@ def lines(info):
     """(제목, [(항목, 값), …]) — 값이 없는 항목(별칭 없음 등)은 넣지 않는다.
 
     info: {printer, alias(별칭 칸 글자), index(0부터), paper(dict|None), custom(속성으로 정함), same_size([줄 이름]),
-           port, host, central, version, time, unsaved}
+           port, host, site, version, time, unsaved}
     """
     names = aliases.names_of(info.get("alias") or "")
     printer = info.get("printer") or ""
@@ -55,8 +55,8 @@ def lines(info):
         out.append(("포트", info["port"]))
     if info.get("host"):
         out.append(("PC", info["host"]))
-    if info.get("central"):
-        out.append(("중앙제어", info["central"]))
+    if info.get("site"):
+        out.append(("지역", info["site"]))
     return title, out
 
 

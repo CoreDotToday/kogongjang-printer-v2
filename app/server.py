@@ -84,7 +84,7 @@ def app_log_handlers(log_callback):
 
 
 def attach_app_logging(log_callback):
-    """`app.*` 로거를 GUI 로그 창·server.log 로 보낸다 — 서버를 켜기 전부터 (중앙제어는 서버 없이도 돈다).
+    """`app.*` 로거를 GUI 로그 창·server.log 로 보낸다 — 서버를 켜기 전부터.
 
     propagate는 유지 — root(stderr → error.log) 경로 보존. 여러 번 불러도 핸들러는 한 벌이다.
     """
@@ -92,9 +92,7 @@ def attach_app_logging(log_callback):
     if not handlers:
         return
     app_logger = logging.getLogger("app")
-    # 중앙 로그 탭으로 보낼 경고 우체통(central.OUTBOX)은 남긴다 — 화면 핸들러만 바꾼다
-    keep = [h for h in app_logger.handlers if getattr(h, "keep_on_reset", False)]
-    app_logger.handlers = list(handlers) + keep
+    app_logger.handlers = list(handlers)
     app_logger.setLevel(logging.INFO)
     app_logger.propagate = True
 

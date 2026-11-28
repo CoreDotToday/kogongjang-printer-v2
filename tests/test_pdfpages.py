@@ -93,7 +93,7 @@ class ToImageTest(unittest.TestCase):
 
 
 class PrintImagePdfTest(unittest.TestCase):
-    def take(self, upload, back=None, supports=True, central_link=None):
+    def take(self, upload, back=None, supports=True):
         submitted = {}
 
         def submit(path, printer, **kw):
@@ -104,33 +104,25 @@ class PrintImagePdfTest(unittest.TestCase):
 
         box = mock.Mock()
         box.get.return_value = None
-        with mock.patch.object(api, "_get_outbox", return_value=box), \
-                mock.patch.object(api.central, "get_link", return_value=central_link), \
-                mock.patch.object(api, "_forward_to_central", return_value=None) as forward, \
+        with mock.patch.object(api, "_get_printed", return_value=box), \
                 mock.patch.object(api, "_route_card", return_value=("CARD", None, "first")) as route, \
                 mock.patch.object(api.printing, "supports_duplex", return_value=supports), \
                 mock.patch.object(api.jobs, "submit", side_effect=submit):
             result = api._take_print(upload, None, None, None, None, {"job_key": "k-1"}, back)
-        return result, submitted, forward, route
+        return result, submitted, route
 
     def test_two_page_pdf_prints_as_one_duplex_job(self):
-        link = mock.Mock(enabled=True)
-        result, submitted, forward, route = self.take(Upload(pdf("red", "blue")), central_link=link)
+        result, submitted, route = self.take(Upload(pdf("red", "blue")))
         self.assertEqual(submitted, {"pages": 2, "printer": "CARD", "filename": "card.tif"})
         self.assertTrue(result["duplex"])
         self.assertEqual(result["file"], "card.pdf")
-        # 중앙제어면 중앙으로 먼저 (두 쪽짜리 TIFF 그대로) — 중앙이 받지 않았을 때(None)만 이 PC 에서
-        forward.assert_called_once()
-        self.assertEqual(forward.call_args.args[1], "card.tif")
         self.assertEqual(route.call_args.args[-1], (1016, 638))   # 줄 고르기는 앞면 크기로
 
     def test_one_page_pdf_is_like_a_single_picture(self):
-        result, submitted, forward, _ = self.take(Upload(pdf("red")))
+        result, submitted, _ = self.take(Upload(pdf("red")))
         self.assertEqual(submitted["pages"], 1)
         self.assertEqual(submitted["filename"], "card.png")
         self.assertNotIn("duplex", result)
-        forward.assert_called_once()
-        self.assertEqual(forward.call_args.args[1], "card.png")
 
     def test_two_page_pdf_on_a_one_sided_printer_is_refused_before_the_queue(self):
         with self.assertRaises(HTTPException) as caught:

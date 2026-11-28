@@ -64,8 +64,8 @@ _INSTANCE_MUTEX = None
 
 
 def _single_instance():
-    """이 PC 에서 한 번만 — 둘이 켜지면 같은 일지 · 기기 ID 로 번갈아 신호를 보내 중앙이 '다시 켜짐' 으로 읽고 다시 보낸다
-    (두 장). /health 로만 보면 서버를 꺼 둔 채나 켜는 중엔 못 가렸다. 윈도우가 아니면 늘 True."""
+    """이 PC 에서 한 번만 — 둘이 켜지면 같은 포트 · 같은 설정을 두고 다툰다.
+    /health 로만 보면 서버를 꺼 둔 채나 켜는 중엔 못 가렸다. 윈도우가 아니면 늘 True."""
     global _INSTANCE_MUTEX
     if os.name != "nt":
         return True
@@ -80,7 +80,7 @@ def _single_instance():
 
 
 def _keep_awake():
-    """행사 중 PC 가 잠들지 않게 — 잠들면 중앙과 끊겨 보낼 줄의 카드가 15분 뒤 실패한다 (화면 끄기는 막지 않는다)."""
+    """행사 중 PC 가 잠들지 않게 — 잠들면 키오스크의 인쇄 요청을 받지 못한다 (화면 끄기는 막지 않는다)."""
     if os.name != "nt":
         return
     try:
@@ -131,7 +131,7 @@ if __name__ == "__main__":
         import logging
         logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
         # error.log 에는 WARNING 이상만 — app.* 로거가 INFO 로 전파(propagate)해도 여기서 걸러진다.
-        # 로거 레벨은 전파에 적용되지 않고 핸들러 레벨만 보므로, 중앙제어 INFO 가 error.log 를 채웠다
+        # 로거 레벨은 전파에 적용되지 않고 핸들러 레벨만 보므로, INFO 가 error.log 를 채웠다
         for handler in logging.getLogger().handlers:
             handler.setLevel(logging.WARNING)
 

@@ -1,4 +1,4 @@
-"""코어닷프린트 단독(중앙제어 꺼짐) — 밖에서 보이는 동작의 정답 시험.
+"""코어닷프린트 단독 — 밖에서 보이는 동작의 정답 시험.
 
 개편 원칙: "단독은 그대로" = 사이트가 받는 응답, job_id 모양, 고른 프린터, 윈도우 문서 이름, /print-jobs · /health ·
 /printers 답이 같다. 이 시험은 지금 동작을 tests/golden_standalone.json 에 고정한다. 개편 중에 단독 동작이
@@ -21,7 +21,7 @@ from fastapi import HTTPException
 from PIL import Image
 from starlette.datastructures import UploadFile
 
-from app import api, central, outbox, printing, routing
+from app import api, printed, printing, routing
 from app.jobs import PrintJobQueue
 from app.once import Once
 
@@ -79,10 +79,9 @@ class StandaloneGoldenTest(unittest.TestCase):
             mock.patch.object(api, "jobs", queue),
             mock.patch.object(api, "_once", Once()),
             mock.patch.object(api, "_turns", routing.RoundRobin()),
-            mock.patch.object(api, "_outbox", outbox.Outbox(os.path.join(self.tmp, "outbox"), lambda m, p: None)),
+            mock.patch.object(api, "_printed", printed.Printed(os.path.join(self.tmp, "printed"))),
             mock.patch.object(api, "get_config", return_value=config),
             mock.patch.object(api, "_selected_printer", None),
-            mock.patch.object(central, "get_link", return_value=None),
             mock.patch.object(printing, "printer_exists", side_effect=lambda n: n in PRINTERS),
             mock.patch.object(printing, "get_default_printer", return_value="PHOTO-A"),
             mock.patch.object(printing, "get_available_printers",

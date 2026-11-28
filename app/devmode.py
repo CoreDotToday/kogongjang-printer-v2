@@ -63,31 +63,6 @@ def same_driver(blob, reference):
     return bool(a and b) and all(a[k] == b[k] for k in ("driver_version", "size", "driver_extra"))
 
 
-_DM_PAPERSIZE, _DM_PAPERLENGTH, _DM_PAPERWIDTH, _DM_FORMNAME = 0x2, 0x4, 0x8, 0x10000
-_FORMNAME_OFFSET, _FORMNAME_BYTES = 102, 64     # dmFormName: WCHAR[32]
-
-
-def with_paper(blob, paper_id, paper_name=""):
-    """설정 덩어리의 용지만 바꾼 사본 (중앙제어가 지정한 용지로 그 인쇄만). 순수 로직.
-
-    dmPaperSize 를 바꾸고 길이·너비는 0 으로 비워 드라이버가 그 용지의 치수를 쓰게 한다.
-    dmFormName 이 들어갈 자리가 있으면 이름도 맞춰 둔다 (일부 드라이버는 이름을 본다).
-    """
-    out = bytearray(blob)
-    if len(out) < _HEADER_MIN:
-        raise ValueError("프린터 설정 덩어리가 너무 짧습니다")
-    (fields,) = struct.unpack_from("<I", out, 72)
-    fields = (fields | _DM_PAPERSIZE) & ~(_DM_PAPERLENGTH | _DM_PAPERWIDTH)
-    struct.pack_into("<h", out, 78, int(paper_id))
-    struct.pack_into("<hh", out, 80, 0, 0)
-    if paper_name and len(out) >= _FORMNAME_OFFSET + _FORMNAME_BYTES:
-        name = paper_name.encode("utf-16-le")[:_FORMNAME_BYTES - 2]
-        out[_FORMNAME_OFFSET:_FORMNAME_OFFSET + _FORMNAME_BYTES] = name.ljust(_FORMNAME_BYTES, b"\0")
-        fields |= _DM_FORMNAME
-    struct.pack_into("<I", out, 72, fields)
-    return bytes(out)
-
-
 _DM_DUPLEX = 0x1000
 _DUPLEX_OFFSET = 94                       # dmDuplex: short — dmColor(92) 다음
 DMDUP_SIMPLEX, DMDUP_VERTICAL, DMDUP_HORIZONTAL = 1, 2, 3   # 단면 · 긴 변 넘김 · 짧은 변 넘김
@@ -217,40 +192,6 @@ def prompt(printer, hwnd=None, current=None):
     start = validated(printer, current) if current else None
     mode = DM_IN_PROMPT | DM_OUT_BUFFER | (DM_IN_BUFFER if start else 0)
     return _document_properties(printer, mode, start, hwnd)
-
-
-def close_dialogs_of(owner_hwnd):
-    """그 창이 주인인 대화상자(드라이버 설정 창)를 닫는다 — WM_CLOSE (취소와 같다). 닫으라고 한 창 수.
-
-    DocumentProperties 의 창은 GUI 스레드를 붙잡고 떠 있어 다른 스레드에서 닫는다 — 중앙의 '드라이버 창 열기' 가 아무도 안
-    누르면 영원히 열려 있지 않게 (개편 C-7)."""
-    if os.name != "nt" or not owner_hwnd:
-        return 0
-    owner = int(owner_hwnd) & 0xFFFFFFFFFFFFFFFF   # GetParent 의 기본 restype(c_int)은 음수가 될 수 있다 — 부호 없이 맞춘다
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetWindow.restype = ctypes.c_void_p
-    owners = {}
-    proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-
-    def visit(hwnd, _lparam):
-        if user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
-            owners[int(hwnd)] = int(user32.GetWindow(ctypes.c_void_p(hwnd), 4) or 0)   # GW_OWNER
-        return True
-    user32.EnumWindows(proc(visit), None)
-    # 그 창이 주인인 창과, 그 창들이 주인인 창(드라이버의 '고급' 창 등) — 아래 것부터 닫는다
-    levels, frontier = [], {owner}
-    while frontier:
-        nxt = {h for h, o in owners.items() if o in frontier and h not in frontier}
-        if not nxt:
-            break
-        levels.append(nxt)
-        frontier = nxt
-        if len(levels) > 5:
-            break
-    found = [h for level in reversed(levels) for h in level]
-    for hwnd in found:
-        user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, None, None)   # WM_CLOSE
-    return len(found)
 
 
 def create_dc(printer, blob):

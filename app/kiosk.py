@@ -24,7 +24,21 @@ BUILTIN_SAVED_ARGS = ("--disable-direct-composition",)
 # 크롬 142 부터 공개 사이트가 이 PC(localhost)의 이 프로그램을 부르면 '로컬 네트워크' 허용을 묻는다. 키오스크 창에서는 묻는 창이
 # 안 뜨거나 한 번 막히면 조용히 실패해 그 키오스크의 인쇄가 끊겼다 (현장 2026-10-26) — 이 프로그램이 여는 키오스크 크롬(전용 프로필)은
 # 그 검사를 끄고 연다. 크롬 설정 · 정책(레지스트리)은 건드리지 않는다, 그 창의 시작 옵션일 뿐 (크롬 152 에서 확인: 묻지 않고 통과)
-DISABLED_FEATURES = ("LocalNetworkAccessChecks",)
+# TranslateUI: 손님 화면에 '이 페이지를 번역할까요?' 창이 뜨지 않게 (2026-11-27, 아이마음 설치본 start-kiosk.cmd 에서 옮김)
+DISABLED_FEATURES = ("LocalNetworkAccessChecks", "TranslateUI")
+# 키오스크 크롬에 늘 붙이는 옵션 (2026-11-27) — 예전엔 키오스크마다 설치본의 실행 파일(start-kiosk.cmd)에 적었다. 이 프로그램이 크롬을
+# 열면서 현장에서 빠뜨리지 않게 기본으로 넣는다. 사용자가 시작 옵션에 같은 옵션을 다른 값으로 넣으면 그 값을 쓴다.
+KIOSK_DEFAULT_ARGS = (
+    "--autoplay-policy=no-user-gesture-required",   # 소리 있는 안내 영상 · 효과음이 손님이 누르기 전에도 나오게
+    "--disable-pinch",                               # 두 손가락으로 화면을 키우지 못하게
+    "--overscroll-history-navigation=0",             # 옆으로 쓸어 '뒤로 가기' 가 되지 않게
+    "--noerrdialogs",                                # 오류 대화상자를 띄우지 않게
+    "--disable-session-crashed-bubble",              # 비정상 종료 뒤 '복원할까요?' 말풍선 끄기
+    "--hide-crash-restore-bubble",
+    # 손님 화면에 인쇄 창이 뜨지 않게 — 인쇄는 보통 이 프로그램(/print-image)으로 오지만, 이 프로그램이 잠깐 응답하지 않으면
+    # 키오스크 사이트가 크롬 인쇄(window.print)로 대신 뽑는다. 그때 창 없이 윈도우 기본 프린터로 바로 나가게 (2026-11-29, 설치본에서 옮김)
+    "--kiosk-printing",
+)
 
 _kiosk_process = None
 
@@ -96,6 +110,12 @@ def merged_disable_features(extra):
         if feature and feature not in merged:
             merged.append(feature)
     return rest, "--disable-features=" + ",".join(merged)
+
+
+def with_default_args(extra):
+    """사용자 시작 옵션 앞에 KIOSK_DEFAULT_ARGS 를 붙인다 — 사용자가 같은 옵션(이름이 같으면)을 넣었으면 그것만 쓴다."""
+    names = {a.split("=", 1)[0].lower() for a in extra}
+    return [a for a in KIOSK_DEFAULT_ARGS if a.split("=", 1)[0].lower() not in names] + list(extra)
 
 
 def find_chrome():
@@ -200,7 +220,7 @@ def open_kiosk(url, zoom=100, extra_args=""):
     if rejected:
         logger.warning("키오스크 시작 옵션 무시: %s", " ".join(rejected))
         extra = [a for a in extra if a not in rejected]
-    extra, disabled = merged_disable_features(extra)
+    extra, disabled = merged_disable_features(with_default_args(extra))
     _terminate_handle()
     _kill_by_profile_dir()
     try:
@@ -220,6 +240,16 @@ def open_kiosk(url, zoom=100, extra_args=""):
     except Exception as e:
         logger.warning("Chrome 키오스크 실행 실패: %s", e)
         return False, str(e)
+
+
+def kiosk_running():
+    """이 프로그램이 연 키오스크 크롬(전용 프로필)이 떠 있는지. 윈도우가 아니거나 못 보면 False."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(_kiosk_chrome_pids())
+    except Exception:
+        return False
 
 
 def close_kiosk():

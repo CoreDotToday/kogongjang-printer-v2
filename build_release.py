@@ -179,8 +179,8 @@ def build_exe():
         print(f"\n실행 파일 위치: {exe_path}")
         print(f"파일 크기: {size_mb:.2f} MB")
 
-        # Release 폴더 생성 — 옛 파일은 지운다. 시험 삼아 띄운 exe 가 옆에 config.json(중앙제어 토큰 포함)·
-        # 로그를 남기므로, 그대로 두면 release 폴더째 다른 PC 로 옮길 때 이 PC 의 토큰이 따라간다
+        # Release 폴더 생성 — 옛 파일은 지운다. 시험 삼아 띄운 exe 가 옆에 config.json · 로그를 남기므로,
+        # 그대로 두면 release 폴더째 다른 PC 로 옮길 때 이 PC 의 설정이 따라간다
         release_dir = os.path.join(script_dir, "release")
         if os.path.isdir(release_dir):
             for name in os.listdir(release_dir):
@@ -213,17 +213,10 @@ def build_exe():
             f.write("1. '프린터서버.exe'를 더블클릭하여 실행 (설정·로그는 %LOCALAPPDATA%\\CoreDotPrinter 에 — exe 옆엔 남지 않습니다)\n")
             f.write("2. GUI에서 프린터 선택\n")
             f.write("3. '시작' 버튼 클릭 (기본 포트 8000)\n\n")
-            f.write("중앙제어 (여러 PC 의 프린터를 중앙 한 곳에서):\n")
-            f.write("- '중앙제어' 탭 -> '중앙제어 사용' 체크. 주소를 비우면 같은 네트워크의 중앙을 스스로 찾습니다\n")
-            f.write("- 붙기: '연결 키' 에 중앙 대시보드 설정 탭의 숫자 4자리를 넣거나, 화면에 뜬 4자리 연결 번호를\n")
-            f.write("  중앙 대시보드의 '키오스크 PC' 에서 칩니다 (한 번만)\n")
-            f.write("- 프린터 위치: 프린터가 이 PC 에 있으면 '이 PC 에', 중앙 PC 에 있으면 '중앙 PC 에'(넘기기만)\n")
-            f.write("- 이 PC 에서 중앙도 켜려면 '이 PC 를 중앙으로' (중앙은 포트 8100 — 이 프로그램의 8000 과 겹치지 않습니다).\n")
-            f.write("  중앙의 파일 · 데이터는 exe 옆 '중앙제어' 폴더 하나에 생깁니다. 인터넷이 안 되면 central.exe 를 그 폴더에 두세요\n\n")
             f.write("API 엔드포인트 (자세한 것은 /docs):\n")
             f.write("- GET  /printers        : 프린터 목록·용도별 줄\n")
-            f.write("- POST /print-image     : 이미지 인쇄 (printer=별칭, 중앙제어면 kind/name/ref 와 함께 중앙으로)\n")
-            f.write("- GET  /print-jobs/{id} : 인쇄 작업 상태 (central-<번호> 는 중앙의 작업)\n")
+            f.write("- POST /print-image     : 이미지 인쇄 (printer=별칭, 용지 크기·job_key 등)\n")
+            f.write("- GET  /print-jobs/{id} : 인쇄 작업 상태\n")
             f.write("- GET  /health          : 서버 상태 확인\n")
         print("[OK] README.txt 생성됨")
 

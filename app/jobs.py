@@ -7,6 +7,7 @@ import logging
 import os
 import queue
 import threading
+import time
 import uuid
 from collections import OrderedDict
 
@@ -36,6 +37,8 @@ class PrintJobQueue:
         self._on_start = {}          # job_id -> 찍기 직전에 부를 것 (돌려받은 장 — 디스크에 '시작함' 을 적는다)
         self._lock = threading.Lock()
         self._thread = None
+        self._printing_since = {}    # job_id -> 윈도우로 넘기기 시작한 때 (monotonic) — 막힘 확인(app/printwatch.py)
+        self._on_done = {}           # job_id -> 끝났을 때 부를 것 (status) — 인쇄 장수 세기(app/printcount.py)
 
     def start(self):
         """워커 스레드 기동 (여러 번 호출해도 안전)."""
@@ -44,13 +47,14 @@ class PrintJobQueue:
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
-    def submit(self, path, printer, filename="", devmode_blob=None, offset=None, on_start=None):
+    def submit(self, path, printer, filename="", devmode_blob=None, offset=None, on_start=None, on_done=None):
         """작업을 큐에 넣고 job_id를 반환한다. 대기 상한 초과면 QueueFull (파일은 호출자 소유).
 
         devmode_blob: 이 작업에만 적용할 프린터 드라이버 설정 (용도별 프린터). 없으면 Windows 기본 설정.
-        offset: (x, y) px — 중앙제어가 그 프린터에 지정한 위치 보정. 없으면 보정 없음.
+        offset: (x, y) px — 위치 보정. 없으면 보정 없음.
         on_start(job_id): 윈도우에 넘기기 **직전에** (그 작업의 스레드에서, 끝날 때까지 기다린다) — 큐가 메모리에만 있어, 꺼졌다
         켜진 뒤 '윈도우에 갔을 수 있나' 를 알 수 있게 (C 재검증). 예외는 삼킨다.
+        on_done(status): 끝났을 때 한 번 — DONE(윈도우에 넘김) 또는 ERROR. 종료로 취소된 장에는 부르지 않는다. 예외는 삼킨다.
         """
         job_id = uuid.uuid4().hex
         with self._lock:
@@ -66,6 +70,8 @@ class PrintJobQueue:
             }
         if on_start is not None:
             self._on_start[job_id] = on_start
+        if on_done is not None:
+            self._on_done[job_id] = on_done
         self._queue.put((job_id, path, printer, filename, devmode_blob, offset))
         return job_id
 
@@ -75,22 +81,17 @@ class PrintJobQueue:
             job = self._jobs.get(job_id)
             return dict(job) if job else None
 
-    def cancel(self, job_id, reason=CANCELLED_MESSAGE):
-        """아직 시작하지 않은 작업을 취소한다. 취소했으면 True — 이미 인쇄를 시작했으면 False.
-
-        중앙제어: 이 PC 의 큐가 앞 작업에 막혀 중앙의 지시를 제때 못 잡으면 빼고 실패로 알린다.
-        빼지 않고 실패만 알리면 중앙이 다른 프린터로 보낸 뒤 이 큐가 나중에 그 장을 찍어 두 장이 된다.
-        파일은 워커가 그 자리에 왔을 때 지운다.
-        """
+    def active(self):
+        """아직 끝나지 않은 장(기다림 · 넘기는 중) 수 — 0 이면 지금 프로그램을 다시 켜도 손님 인쇄가 끊기지 않는다."""
         with self._lock:
-            job = self._jobs.get(job_id)
-            if not job or job["status"] != QUEUED:
-                return False
-            job["status"] = ERROR
-            job["error"] = reason
-            self._cancelled.add(job_id)
-            self._trim_locked()
-            return True
+            return sum(1 for j in self._jobs.values() if j["status"] in (QUEUED, PRINTING))
+
+    def busy(self):
+        """윈도우로 넘기는 중인 장 [(프린터, 넘기기 시작한 뒤 지난 초)] — 이게 오래 걸리면 스풀러가 막힌 것이다."""
+        now = time.monotonic()
+        with self._lock:
+            return [(self._jobs[jid]["printer"], now - since) for jid, since in self._printing_since.items()
+                    if jid in self._jobs]
 
     def drain(self):
         """아직 시작하지 않은 작업을 모두 취소하고 임시 파일을 삭제 (앱 종료 시). 취소 건수 반환."""
@@ -100,6 +101,8 @@ class PrintJobQueue:
                 job_id, path, _printer, _filename, _devmode, _offset = self._queue.get_nowait()
             except queue.Empty:
                 break
+            with self._lock:
+                self._on_done.pop(job_id, None)   # 종료로 취소 — 실패로 세지 않는다
             self._set_status(job_id, ERROR, CANCELLED_MESSAGE)
             with self._lock:
                 self._on_start.pop(job_id, None)
@@ -109,15 +112,23 @@ class PrintJobQueue:
         return cancelled
 
     def _set_status(self, job_id, status, error=None, win_job=None):
+        on_done = None
         with self._lock:
             job = self._jobs.get(job_id)
+            self._printing_since.pop(job_id, None)
             if job:
                 job["status"] = status
                 job["error"] = error
                 if win_job is not None:
-                    job["win_job"] = win_job   # 윈도우 인쇄 작업 ID — 중앙제어 결과에 싣는다
+                    job["win_job"] = win_job   # 윈도우 인쇄 작업 ID — 윈도우 대기열에서 그 장을 찾는 데 쓴다
             if status in (DONE, ERROR):
                 self._trim_locked()
+                on_done = self._on_done.pop(job_id, None)
+        if on_done is not None:
+            try:
+                on_done(status)
+            except Exception:
+                logger.exception("작업 끝 알림 실패 (job %s)", job_id)
 
     def _trim_locked(self):
         finished = [jid for jid, j in self._jobs.items() if j["status"] in (DONE, ERROR)]
@@ -143,6 +154,7 @@ class PrintJobQueue:
             self._cancelled.discard(job_id)
             if not cancelled and job is not None:
                 job["status"] = PRINTING
+                self._printing_since[job_id] = time.monotonic()
             on_start = self._on_start.pop(job_id, None)
         if cancelled:
             self._remove_file(path)   # 기다리는 사이 취소됐다 — 찍지 않는다
@@ -158,10 +170,7 @@ class PrintJobQueue:
                 extra["devmode_blob"] = devmode_blob
             if offset:
                 extra["offset"] = offset
-            from . import fake_printers
-
-            spool = fake_printers.active()   # 가짜 프린터(부하 시험)면 윈도우 대신 가짜 대기열로
-            win_job = (spool.print_file if spool else self._print_func)(path, printer, filename or None, **extra)
+            win_job = self._print_func(path, printer, filename or None, **extra)
             self._set_status(job_id, DONE, win_job=win_job if isinstance(win_job, int) else None)
         except Exception as e:
             logger.warning("인쇄 실패 (job %s, printer %s): %s", job_id, printer, e)

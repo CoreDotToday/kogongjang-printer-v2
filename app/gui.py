@@ -20,13 +20,11 @@ import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, central, central_host, cleanup, devmode, diag, emergency, entrusted, fake_printers
-from . import firewall
-from . import giveback, infopage
+from . import aliases, autostart, cleanup, devmode, diag, infopage, network, place, updater
 from . import kiosk, touch
 from . import compose
 from . import template as tpl
-from .api import jobs, set_selected_printer
+from .api import jobs, print_idle, set_selected_printer, start_monitors, watch
 from .changelog import CHANGELOG, parse_change
 from .config import get_config
 from .netutil import get_local_ip
@@ -48,26 +46,6 @@ CHROME_LOCAL_NETWORK_HINT = (
     "이 프로그램이 연 키오스크 크롬은 '로컬 네트워크' 허용을 묻지 않고 이 프로그램으로 인쇄를 보냅니다 (그 키오스크 창에서만). "
     "크롬을 손으로 열어 사이트를 쓰면 처음 인쇄할 때 크롬이 물으니 [허용] 을 누르세요.")
 
-# 중앙제어 탭의 연결 번호 칸 — 번호가 없을 때
-CODE_EMPTY = "– –"
-CODE_HINT_EMPTY = "연결 키 없이 켜면 여기에 번호가 뜹니다"
-
-# 중앙제어 탭 — 늘 같은 설명은 말풍선으로 (사용자 결정 2026-10-26: 회색 글이 빽빽해 창이 작으면 꽉 찼다). 바뀌는 상태 글만 화면에 둔다
-CENTRAL_TIP = (
-    "중앙제어를 켜면 키오스크 사이트가 이 PC 로 보낸 카드가 중앙 큐로 넘어가고, 중앙이 프린터를 정합니다.\n"
-    "· 프린터가 이 PC 에 있으면 이 PC 의 프린터가 중앙 대시보드에 나타나 중앙의 지시로 뽑습니다.\n"
-    "· 프린터가 중앙 PC 에 있으면 이 PC 는 넘기기만 합니다.\n"
-    "· 프린터 줄의 별칭(첫 이름)을 중앙의 종류 이름(포토카드 / 스티커 / A4 / 명함)과 같게 두거나 [속성]에서 용지를 정해 두면 "
-    "중앙에서 그 종류로 저절로 지정됩니다.")
-CENTRAL_HERE_TIP = (
-    "켜면 이 PC 에서 중앙을 함께 켭니다 (처음이면 중앙 프로그램을 받습니다). 대시보드: http://localhost:{port} — "
-    "다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.")
-CENTRAL_KEY_TIP = "중앙 PC 대시보드의 설정 탭에 보이는 숫자 4자리 — 넣으면 연결 번호 없이 붙고, 중앙 주소도 저절로 찾습니다."
-CENTRAL_CODE_TIP = ("연결 키 없이 중앙제어를 켜면 여기에 번호가 뜹니다 — 중앙 대시보드 '🖥 키오스크 PC' 에서 이 PC 를 고르고 "
-                    "그 번호를 칩니다 (번호는 4분마다 바뀝니다).")
-FAKE_PRINTERS_TIP = ("켜면 이 PC 는 아무것도 인쇄하지 않고, 한 장에 20~25초 걸리는 것처럼 흉내 냅니다 (가끔 '용지 없음'). "
-                     "행사 중에는 끄세요 — 카드가 '완료' 인데 나오지 않습니다.")
-
 MAX_LOG_LINES = 1000          # GUI 로그 최대 줄 수 (링 버퍼)
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
@@ -78,7 +56,6 @@ DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안
 WINDOW_WIDTH = 680
 WINDOW_HEIGHT = 840           # 처음 열 때의 창 높이
 WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼과 하단 정보 줄이 보인다 (로그 창만 줄어든다)
-KEY_FAKE = "fake_printers"      # 가짜 프린터 (부하 시험) — 켜 두면 다시 켜도 가짜로
 MAX_PRINTER_ROWS = aliases.MAX_ROWS   # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
@@ -185,12 +162,10 @@ class PrinterAPILauncher:
         self.is_running = False
         self._server_generation = 0
         self.log_queue = queue.Queue()
-        # 링크 · 지시 스레드 → GUI 스레드 (C 끝 검토): 다른 스레드에서 root.after 를 부르면 GUI 스레드가 드라이버 창(모달) 안에
-        # 있는 동안 그 스레드가 막혀 신호가 멈췄다 — 줄에 넣고 GUI 스레드가 100ms 마다 꺼낸다
-        self._gui_calls = queue.Queue()
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.allow_external_var = tk.BooleanVar(value=True)
         self.allow_remote_control_var = tk.BooleanVar(value=False)
+        self.site_var = tk.StringVar()             # 지점 이름 (app/place.py)
 
         # 프린터 관련 변수
         self.available_printers = []
@@ -199,17 +174,6 @@ class PrinterAPILauncher:
         self._printers_loading = False           # 백그라운드 조회 재진입 방지
         self._printers_loaded = False   # 최초 조회 완료 여부
         self.auto_start_var = tk.BooleanVar(value=False)
-
-        # 중앙제어 — 이 PC 의 프린터를 중앙 큐에 맡긴다 (app.central). 서버와 별개로 켜고 끈다
-        self.central_enabled_var = tk.BooleanVar(value=False)
-        self.central_url_var = tk.StringVar()
-        self.central_host_var = tk.StringVar()
-        self.central_link = None
-        # 이 PC 를 중앙으로 — 중앙(central.exe)을 이 PC 에서 함께 켠다 (central_host)
-        self.central_here_var = tk.BooleanVar(value=False)
-        self.central_host = None
-        # 가짜 프린터 (부하 시험) — 켜면 아무것도 인쇄하지 않는다 (fake_printers)
-        self.fake_printers_var = tk.BooleanVar(value=False)
 
         # 키오스크 관련 변수
         self.kiosk_url_var = tk.StringVar()
@@ -256,45 +220,39 @@ class PrinterAPILauncher:
         # 터치 화면 보조 — 입력 칸을 터치하면 터치 키보드, 길게 누르면 편집 메뉴 (키보드 없는 키오스크용)
         touch.install(self.root)
 
-        # app.* 로그를 서버를 켜기 전부터 로그 창·server.log 로 — 중앙제어는 서버 없이도 돈다
+        # app.* 로그를 서버를 켜기 전부터 로그 창·server.log 로
         attach_app_logging(self.log)
 
         # 비프린터 설정(포트·외부접속·키오스크)은 프린터 조회를 기다리지 않고 즉시 복원
         self._apply_saved_settings()
 
-        # 인쇄 작업 워커 기동
+        # 인쇄 작업 워커 기동 + 인쇄 막힘 · 네트워크 종류 확인 (GET /status)
         jobs.start()
+        start_monitors()
 
-        # 중앙제어 — 설정이 켜져 있으면 바로 붙는다 (서버 시작과 무관)
-        self.central_link = central.CentralLink(
-            self.config,
-            central.LocalPrinters(jobs.submit, jobs.get_job, self.config.get, cancel=jobs.cancel),
-            on_event=self._post_central_event,
-        )
-        central.set_link(self.central_link)
-        # 이 PC 를 중앙으로 — 켜 두었으면 중앙부터 켜고(이미 돌고 있으면 이어서 지켜보고) 그 중앙에 붙는다
-        self.central_host = central_host.CentralHost(
-            os.path.dirname(os.path.abspath(self.config.path)),
-            on_state=lambda state, message: self._post_central_event("here", (state, message)))
-        if self.central_here_var.get():
-            self.central_link.local = self.central_host
-            self.central_host.start()
-        # 중앙의 [줄로 만들기] — 줄 목록은 화면이 쥐고 있어(저장할 때 통째로 쓴다) 화면이 더한다
-        self.central_link.make_row = lambda printer, alias: self._post_central_event("make_row", (printer, alias))
-        # 중앙의 '드라이버 설정 창 열기' (개편 C-7) — 링크 스레드가 부르면 GUI 스레드에서 연다
-        self.central_link.open_driver = self._remote_driver_dialog
-        self.central_link.close_driver = self._remote_close_driver
-        self._driver_dialog = None   # (hwnd, 프린터, 닫혔나 dict) — 지금 떠 있는 원격 드라이버 창
-        self.central_host_var.set(self.central_link.host)
-        if self.central_enabled_var.get():
-            self.central_link.start()
+        # 자동 업데이트 — 새 판을 받아 두었다가 인쇄가 없을 때 바꾸고 다시 켠다 (app/updater.py).
+        # 업데이트 스레드는 끄라고만 알리고(_quit_for_update), 실제로 닫는 건 GUI 스레드(update_log)가 한다
+        self._quit_for_update = False
+        self.updater = updater.Updater(self.config, lambda: print_idle(updater.IDLE_SECONDS),
+                                       lambda: setattr(self, "_quit_for_update", True))
+        self.updater.start()
+        from . import api as _api_module   # /status 에 업데이트 상태를 싣게
+        _api_module.update_status_source = self.updater
+        if self.updater.enabled():
+            self._append_log(f"자동 업데이트 켜짐 — {self.updater.repo()} 의 새 판을 3시간마다 확인합니다\n")
+        elif updater.frozen() and not self.updater.repo():
+            self._append_log("자동 업데이트 꺼짐 — 새 판을 올릴 저장소가 정해지지 않았습니다\n")
+        if updater.AFTER_UPDATE_ARG in sys.argv:
+            self._append_log(f"새 판 v{VERSION} 으로 바뀌었습니다 (설정 · 인쇄 기록은 그대로)\n")
 
         # 프린터 목록 로드 (백그라운드) 후 프린터 관련 설정 적용
         self.load_printers(then=self._apply_saved_printer)
 
+        # 연결 종류 · 인쇄 막힘 표시 갱신 (상태 줄 오른쪽)
+        self.root.after(2000, self._refresh_health)
+
         # 프린터 상태 자동 갱신 타이머
         self.root.after(STATUS_REFRESH_MS, self._auto_refresh_printers)
-        self.root.after(5000, self._refresh_outbox_count)
         # 옛 판이 풀어 둔 프로그램 폴더(판마다 120~130MB) 정리 — 켜는 데 방해되지 않게 조금 뒤, 뒤 스레드에서 (app/cleanup.py)
         self.root.after(20000, cleanup.start)
 
@@ -410,10 +368,10 @@ class PrinterAPILauncher:
         self.status_label = ctk.CTkLabel(status_frame, text="서버 중지됨", font=ctk.CTkFont(family="맑은 고딕", size=16, weight="bold"))
         self.status_label.pack(side='left', padx=10)
 
-        # 중앙제어 상태 — 어느 탭에 있든 보이게 상태 줄 오른쪽에 (연결 번호가 뜨면 여기에도 크게)
-        self.central_status_label = ctk.CTkLabel(
-            status_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"), text_color="gray")
-        self.central_status_label.pack(side='right', padx=12)
+        # 이 PC 의 상태 — 인터넷 연결 종류 · 인쇄 막힘 (GET /status 와 같은 값). 어느 탭에 있든 보이게 상태 줄 오른쪽에
+        self.health_label = ctk.CTkLabel(
+            status_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"), text_color="gray")
+        self.health_label.pack(side='right', padx=12)
 
         # 서버 정보
         info_frame = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -445,7 +403,6 @@ class PrinterAPILauncher:
         tab_basic = self.tabview.add("기본")
         self._build_server_tab(tab_basic)
         self._build_kiosk_tab(tab_basic)
-        self._build_central_tab(self.tabview.add("중앙제어"))
         self._build_template_tab(self.tabview.add("템플릿"))
 
         # 제어 버튼
@@ -568,6 +525,18 @@ class PrinterAPILauncher:
             corner_radius=6
         ).pack(side='left', padx=2)
 
+        # 지점 이름(예: 동탄 1호점) — 관리자 화면에 이 이름으로 뜨고 "동탄" 지역으로 묶인다 (키오스크 사이트가 GET /status 로 읽는다)
+        ctk.CTkLabel(port_frame, text="지점 이름:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=(20, 5))
+        self.site_entry = ctk.CTkEntry(
+            port_frame, textvariable=self.site_var, placeholder_text="예: 동탄점",
+            font=ctk.CTkFont(family="맑은 고딕", size=12), width=150)
+        self.site_entry.pack(side='left', padx=2)
+        ctk.CTkButton(
+            port_frame, text="저장", command=self._save_site,
+            font=ctk.CTkFont(family="맑은 고딕", size=12), fg_color="#4CAF50", hover_color="#66BB6A",
+            width=60, corner_radius=6
+        ).pack(side='left', padx=2)
+
         # 프린터 설정 — 제목 옆에 새로고침(전체 프린터 목록·상태), 그 아래 프린터 줄
         printer_frame = ctk.CTkFrame(parent, border_width=1, border_color="gray40")
         printer_frame.pack(fill='x', padx=10, pady=5)
@@ -595,11 +564,6 @@ class PrinterAPILauncher:
         self.printer_rows_container = ctk.CTkFrame(printer_frame, fg_color="transparent")
         self.printer_rows_container.pack(fill='x', padx=10, pady=(2, 0))
         self._add_printer_row()
-        # 중앙제어가 중앙에 붙어 있는 동안 — 사이트의 장을 어느 프린터로 보낼지는 중앙이 정한다 (개편 E, 계획 9장). 이 줄들은
-        # 중앙에 닿지 않을 때(또는 중앙제어를 끄면) 쓰인다 — 붙어 있을 때만 보인다
-        self.central_decides_label = ctk.CTkLabel(
-            printer_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            text_color="#4CAF50", wraplength=580, justify='left')
 
         ctk.CTkLabel(
             printer_frame,
@@ -653,625 +617,6 @@ class PrinterAPILauncher:
             font=ctk.CTkFont(family="맑은 고딕", size=12)
         )
         self.allow_remote_control_check.pack(side='left')
-
-    # ── 중앙제어 탭 ──────────────────────────────
-    def _build_central_tab(self, parent):
-        """중앙제어 — 이 PC 의 프린터를 중앙 큐에 맡기고, 사이트의 카드는 중앙으로 넘긴다."""
-        font = ctk.CTkFont(family="맑은 고딕", size=12)
-        frame = create_labeled_frame(parent, "중앙제어 (여러 PC 의 프린터를 중앙 한 곳에서)")
-        frame.pack(fill='x', padx=10, pady=(8, 0))
-
-        # 이 PC 를 중앙으로 — 미니 PC 는 어느 것이든 중앙도 키오스크도 될 수 있다
-        row_here = ctk.CTkFrame(frame, fg_color="transparent")
-        row_here.pack(fill='x', padx=10, pady=(6, 2))
-        here_check = ctk.CTkCheckBox(
-            row_here, text="이 PC 를 중앙으로", variable=self.central_here_var,
-            command=self._on_central_here_changed, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"))
-        here_check.pack(side='left')
-        Tooltip(here_check, lambda: CENTRAL_HERE_TIP.format(port=central_host.CENTRAL_PORT))
-        self.central_here_dot = ctk.CTkLabel(row_here, text="●", font=ctk.CTkFont(size=18), text_color="gray")
-        self.central_here_dot.pack(side='left', padx=(20, 4))
-        self.central_here_text = ctk.CTkLabel(row_here, text="꺼짐", font=font)
-        self.central_here_text.pack(side='left')
-        ctk.CTkButton(row_here, text="대시보드 열기", command=self._open_central_dashboard, font=font,
-                      fg_color="#2196F3", hover_color="#42A5F5", width=110, corner_radius=6).pack(side='right')
-        # 중앙의 지금 상태 한 줄 (켜짐 · 실패 · 다시 켜는 중) — 꺼져 있을 땐 자리를 차지하지 않는다. 늘 같은 설명은 체크 칸의 말풍선
-        self.central_here_hint = ctk.CTkLabel(
-            frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray", wraplength=580, justify='left')
-        self._central_here_row = row_here
-
-        # 방화벽 — 읽기만 한다. 윈도우가 처음 묻는 '액세스 허용' 에서 [허용] 하면 되고, [취소] 했거나 지금 네트워크(공용)를 체크하지
-        # 않았으면 무엇을 누를지 보인다. 예전 [방화벽 허용] 버튼(관리자 PowerShell)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24)
-        row_fw = ctk.CTkFrame(frame, fg_color="transparent")
-        row_fw.pack(fill='x', padx=10, pady=(0, 6))
-        ctk.CTkButton(row_fw, text="방화벽 설정 열기", command=self._open_firewall_settings, font=font,
-                      fg_color="#2196F3", hover_color="#42A5F5", width=120, corner_radius=6).pack(side='left')
-        ctk.CTkButton(row_fw, text="다시 확인", command=self._refresh_firewall_status, font=font,
-                      fg_color="#607D8B", hover_color="#78909C", width=80, corner_radius=6).pack(side='left', padx=(6, 0))
-        self.firewall_label = ctk.CTkLabel(row_fw, text="방화벽 확인 중…", font=ctk.CTkFont(family="맑은 고딕", size=11),
-                                           text_color="gray", wraplength=400, justify='left')
-        self.firewall_label.pack(side='left', padx=(8, 0))
-        self._refresh_firewall_status()
-
-        row1 = ctk.CTkFrame(frame, fg_color="transparent")
-        row1.pack(fill='x', padx=10, pady=(0, 4))
-        self.central_check = ctk.CTkCheckBox(
-            row1, text="중앙제어 사용", variable=self.central_enabled_var,
-            command=self._on_central_enabled_changed, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"))
-        self.central_check.pack(side='left')
-        Tooltip(self.central_check, lambda: CENTRAL_TIP)
-        self.central_state_dot = ctk.CTkLabel(row1, text="●", font=ctk.CTkFont(size=18), text_color="gray")
-        self.central_state_dot.pack(side='left', padx=(20, 4))
-        self.central_state_text = ctk.CTkLabel(row1, text="꺼짐", font=font)
-        self.central_state_text.pack(side='left')
-        help_label = ctk.CTkLabel(row1, text="ⓘ 설명", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray")
-        help_label.pack(side='right')
-        Tooltip(help_label, lambda: CENTRAL_TIP)
-
-        # 프린터가 어디에 있나 — 이 PC(중앙이 이 PC 의 프린터를 씀) / 중앙 PC(인쇄를 넘기기만)
-        row_role = ctk.CTkFrame(frame, fg_color="transparent")
-        row_role.pack(fill='x', padx=10, pady=(0, 4))
-        ctk.CTkLabel(row_role, text="프린터 위치:", font=font).pack(side='left', padx=(0, 4))
-        self.central_role_switch = ctk.CTkSegmentedButton(
-            row_role, values=[central.ROLE_TEXT[central.ROLE_AGENT], central.ROLE_TEXT[central.ROLE_FORWARD]],
-            command=self._on_central_role_changed, font=font)
-        self.central_role_switch.set(central.ROLE_TEXT[
-            central.ROLE_FORWARD if self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
-            else central.ROLE_AGENT])
-        self.central_role_switch.pack(side='left', padx=2)
-        role_help = ctk.CTkLabel(row_role, text="ⓘ", font=ctk.CTkFont(family="맑은 고딕", size=12), text_color="gray")
-        role_help.pack(side='left', padx=(6, 0))
-        Tooltip(role_help, self._central_role_tip)   # CTkSegmentedButton 은 bind 를 받지 않는다 — ⓘ 에만
-
-        row2 = ctk.CTkFrame(frame, fg_color="transparent")
-        row2.pack(fill='x', padx=10, pady=(0, 4))
-        ctk.CTkLabel(row2, text="중앙 주소:", font=font).pack(side='left', padx=(0, 4))
-        self.central_url_entry = ctk.CTkEntry(
-            row2, textvariable=self.central_url_var, font=font, width=260,
-            placeholder_text="비우면 같은 네트워크에서 자동으로 찾습니다")
-        self.central_url_entry.pack(side='left', padx=2)
-        ctk.CTkButton(row2, text="저장", command=self._save_central_url, font=font,
-                      fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
-        ctk.CTkLabel(row2, text="이 PC 이름:", font=font).pack(side='left', padx=(16, 4))
-        # 연결 키 — 중앙 PC 대시보드(설정 탭)에 보이는 키. 넣으면 번호를 칠 필요 없이 붙는다
-        row_key = ctk.CTkFrame(frame, fg_color="transparent")
-        row_key.pack(fill='x', padx=10, pady=(0, 4))
-        ctk.CTkLabel(row_key, text="연결 키:", font=font).pack(side='left', padx=(0, 4))
-        self.central_key_var = tk.StringVar(value=self.config.get(central.KEY_JOIN, "") or "")
-        key_entry = ctk.CTkEntry(row_key, textvariable=self.central_key_var, font=ctk.CTkFont(family="Consolas", size=16),
-                                 width=90, placeholder_text="숫자 4자리")
-        key_entry.pack(side='left', padx=2)
-        Tooltip(key_entry, lambda: CENTRAL_KEY_TIP)
-        ctk.CTkButton(row_key, text="저장", command=self._save_central_key, font=font,
-                      fg_color="#4CAF50", hover_color="#66BB6A", width=60, corner_radius=6).pack(side='left', padx=2)
-        key_hint = ctk.CTkLabel(row_key, text="중앙 대시보드 설정 탭의 4자리", font=ctk.CTkFont(family="맑은 고딕", size=11),
-                                text_color="gray")
-        key_hint.pack(side='left', padx=(8, 0))
-        Tooltip(key_hint, lambda: CENTRAL_KEY_TIP)
-        ctk.CTkLabel(row2, textvariable=self.central_host_var, font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-                     text_color="#5599FF").pack(side='left')
-
-        # 연결 번호 — 칸은 늘 연결 키 바로 아래에 있고, 키 없이 붙을 때 번호가 거기 뜬다. 운영자가 중앙 대시보드에서 이 번호를 친다.
-        # 예전엔 번호가 뜰 때 탭 맨 아래에 큰 상자를 붙여, 창이 작거나 화면 배율이 크면 잘려 안 보였다 (현장 시험 2026-10-24)
-        row_code = ctk.CTkFrame(frame, fg_color="transparent")
-        row_code.pack(fill='x', padx=10, pady=(0, 4))
-        ctk.CTkLabel(row_code, text="연결 번호:", font=font).pack(side='left', padx=(0, 4))
-        # 연결 키 칸과 같은 모양의 읽기 전용 칸 (치는 칸이 아니라 보여 주는 칸)
-        self.central_code_var = tk.StringVar(value=CODE_EMPTY)
-        self.central_code_label = ctk.CTkEntry(
-            row_code, textvariable=self.central_code_var, width=100, height=34, justify='center',
-            font=ctk.CTkFont(family="Consolas", size=20, weight="bold"), text_color="gray")
-        self.central_code_label.configure(state="readonly")
-        self.central_code_label.pack(side='left', padx=2)
-        Tooltip(self.central_code_label, lambda: CENTRAL_CODE_TIP)
-        self.central_code_hint = ctk.CTkLabel(
-            row_code, text=CODE_HINT_EMPTY, font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray",
-            wraplength=420, justify='left')
-        self.central_code_hint.pack(side='left', padx=(8, 0))
-
-        # 중앙으로 보낼 줄 — 중앙에 닿지 않아 들고 있는 카드가 있으면 보인다 (닿으면 저절로 보낸다). 없을 땐 자리를 차지하지 않는다
-        self.central_outbox_label = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-                                                 text_color="#FFA726")
-        # 중앙 장애 때 맡긴 장 (개편 C-6) — 중앙에 3분 넘게 닿지 않을 때만 보인다. 운영자가 눌러야 뽑는다
-        self.central_entrusted_frame = ctk.CTkFrame(frame, fg_color="#3a2222", corner_radius=8)
-        self.central_entrusted_label = ctk.CTkLabel(
-            self.central_entrusted_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            text_color="#FFCDD2", wraplength=430, justify='left')
-        self.central_entrusted_label.pack(side='left', padx=8, pady=6)
-        ctk.CTkButton(self.central_entrusted_frame, text="이 PC 에서 뽑기…", command=self._open_entrusted, font=font,
-                      fg_color="#E53935", hover_color="#EF5350", width=130, corner_radius=6).pack(side='right', padx=8, pady=6)
-        self._entrusted_anchor = row_code
-        # 비상용 줄 (16-12) — 넘기기만 하는 PC 가 중앙 PC 프린터 설정 사본을 들고 있다가, 중앙이 죽어 같은 프린터를 꽂으면 켠다
-        self.central_emergency_frame = ctk.CTkFrame(frame, fg_color="transparent")
-        self.central_emergency_label = ctk.CTkLabel(
-            self.central_emergency_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray",
-            wraplength=580, justify='left')
-        self.central_emergency_label.pack(fill='x', anchor='w')
-        self.central_emergency_buttons = ctk.CTkFrame(self.central_emergency_frame, fg_color="transparent")
-        self.central_emergency_buttons.pack(fill='x', anchor='w')
-        self._emergency_sig = None
-        row3 = ctk.CTkFrame(frame, fg_color="transparent")
-        row3.pack(fill='x', padx=10, pady=(0, 8))
-        self._central_forget_row = row3   # 보낼 줄 표시는 이 줄 바로 위에
-        ctk.CTkButton(row3, text="연결 해제", command=self._on_central_forget, font=font,
-                      fg_color="gray30", hover_color="gray40", width=170, corner_radius=6).pack(side='left')
-
-        # 가짜 프린터 (부하 시험) — 행사 중에는 끈다. 켜면 중앙 대시보드에도 빨간 띠가 뜬다
-        row_fake = ctk.CTkFrame(frame, fg_color="transparent")
-        row_fake.pack(fill='x', padx=10, pady=(0, 8))
-        self.fake_printers_check = ctk.CTkCheckBox(
-            row_fake, text="가짜 프린터 (부하 시험)", variable=self.fake_printers_var,
-            command=self._on_fake_printers_changed, font=font)
-        self.fake_printers_check.pack(side='left')
-        Tooltip(self.fake_printers_check, lambda: FAKE_PRINTERS_TIP)
-        fake_hint = ctk.CTkLabel(row_fake, text="행사 중에는 끄세요 — 켜면 인쇄하지 않습니다",
-                                 font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray")
-        fake_hint.pack(side='left', padx=(12, 0))
-        Tooltip(fake_hint, lambda: FAKE_PRINTERS_TIP)
-
-    def _apply_fake_printers(self, announce=True):
-        """가짜 프린터를 켜고 끈다 — 인쇄 큐 · 프린터 보고가 그 자리에서 바뀐다. 창 제목에도 표시한다."""
-        on = self.fake_printers_var.get()
-        if on:
-            fake_printers.enable(self.config.get("fake_print_seconds", "20-25"),
-                                 self.config.get("fake_fault_rate", 0.05))
-        else:
-            fake_printers.disable()
-        self.root.title(f"{APP_NAME}  v{VERSION}" + ("   ⚠ 가짜 프린터 — 인쇄하지 않음" if on else ""))
-        if hasattr(self, "fake_printers_check"):
-            self.fake_printers_check.configure(text_color="#f44336" if on else ("gray10", "gray90"))
-        if on and announce:
-            logging.getLogger("app.fake_printers").warning(
-                "가짜 프린터를 켰습니다 — 이 PC 는 아무것도 인쇄하지 않습니다 (부하 시험). 행사 중에는 끄세요")
-
-    def _on_fake_printers_changed(self):
-        on = self.fake_printers_var.get()
-        if on and not messagebox.askyesno(
-                "가짜 프린터", "가짜 프린터를 켜면 이 PC 는 아무것도 인쇄하지 않습니다 (부하 시험용).\n"
-                              "행사 중이면 손님 카드가 '완료' 인데 나오지 않습니다.\n\n켤까요?", icon="warning"):
-            self.fake_printers_var.set(False)
-            return
-        self.config.set(KEY_FAKE, on)
-        self._apply_fake_printers()
-        self._append_log("가짜 프린터를 켰습니다 — 이 PC 는 인쇄하지 않습니다\n" if on else "가짜 프린터를 껐습니다 — 진짜로 인쇄합니다\n")
-
-    def _refresh_firewall_status(self):
-        """방화벽 상태를 뒤에서 읽어 버튼 옆에 (읽기만 — 관리자 권한 · 다른 프로그램 없이, 윈도우 방화벽 COM)."""
-        folder = os.path.dirname(os.path.abspath(self.config.path))
-
-        def work():
-            state = firewall.status(folder)
-            self._post_central_event("firewall", state)
-
-        threading.Thread(target=work, daemon=True, name="firewall-status").start()
-
-    def _show_firewall_status(self, state):
-        text, color = firewall.words(state, hosting=self.central_here_var.get())
-        try:
-            self.firewall_label.configure(text=text, text_color=color)
-        except (AttributeError, tk.TclError):
-            pass
-
-    def _open_firewall_settings(self):
-        if not firewall.open_settings():
-            messagebox.showwarning("방화벽 설정", "윈도우 방화벽 설정 창을 열지 못했습니다 — 시작 메뉴에서 '방화벽' 을 찾아 "
-                                                 "'앱이 방화벽을 통과하도록 허용' 을 여세요.")
-
-    def _open_central_dashboard(self):
-        webbrowser.open(self.central_host.dashboard_url if self.central_host else
-                        f"http://localhost:{central_host.CENTRAL_PORT}")
-
-    def _handover_text(self):
-        """바꾸기 전 점검 — 이 PC 중앙의 남은 장 · 키오스크 PC 들의 보낼 줄을 한 줄로. 남은 것이 없거나 못 물으면 빈칸."""
-        check = self.central_host.handover() if self.central_host else None
-        if not check or check.get("clear"):
-            return ""
-        return str(check.get("summary") or "")
-
-    def _on_central_here_changed(self):
-        here = self.central_here_var.get()
-        if not self.central_host or not self.central_link:
-            return
-        if here:
-            self.config.set(central.KEY_HERE, True)
-            self._append_log("이 PC 를 중앙으로 — 중앙을 켭니다 (처음이면 중앙 프로그램을 받습니다)\n")
-            self.central_link.local = self.central_host
-            self.central_host.start()
-            # 이 PC 의 코어닷프린트도 그 중앙에 붙는다 — 이 PC 의 프린터 · 키오스크 사이트도 중앙이 맡게
-            self.central_enabled_var.set(True)
-            self.config.set(central.KEY_ENABLED, True)
-            self.central_link.stop(timeout=1.0)
-            self.central_link.start()
-            return
-        left = self._handover_text()
-        question = ("이 PC 의 중앙을 끕니다.\n키오스크 PC 들은 각자 인쇄로 넘어가고, 남은 장은 다시 켜면 이어집니다.")
-        if left:
-            question += (f"\n\n아직 남은 것이 있습니다 — {left}\n다른 PC 를 중앙으로 바꿀 거면 이 장들은 이 PC 에 남아 새 중앙으로 "
-                         "가지 않습니다. 다 나온 뒤 바꾸세요.")
-        if not messagebox.askyesno("이 PC 를 중앙으로 — 끄기", question + "\n\n끌까요?", icon="warning" if left else "question"):
-            self.central_here_var.set(True)
-            return
-        self.config.set(central.KEY_HERE, False)
-        self.central_link.local = None
-        self._append_log("이 PC 의 중앙을 끕니다…\n")
-        threading.Thread(target=self.central_host.stop, daemon=True, name="central-host-stop").start()
-        if self.central_enabled_var.get():
-            self.central_link.stop(timeout=1.0)
-            self.central_link.start()   # 이제 저장된 주소 · 키의 중앙으로
-
-    def _refresh_outbox_count(self):
-        """중앙으로 보낼 줄에 남은 카드 수 — 중앙에 닿지 않는 동안 쌓인다. 5초마다."""
-        if getattr(self, "_closing", False):
-            return
-        waiting = self._outbox_waiting()
-        text = (f"중앙으로 보낼 카드 {waiting}장 — 중앙에 닿으면 저절로 보냅니다 (프로그램을 꺼도 남습니다)"
-                if waiting else "")
-        try:
-            self.central_outbox_label.configure(text=text)
-            if text and not self.central_outbox_label.winfo_ismapped():
-                self.central_outbox_label.pack(fill='x', padx=10, before=self._central_forget_row)
-            elif not text:
-                self.central_outbox_label.pack_forget()
-            self._refresh_entrusted()
-            self._refresh_emergency()
-            self.root.after(5000, self._refresh_outbox_count)
-        except (RuntimeError, tk.TclError):
-            pass
-
-    def _refresh_emergency(self):
-        """비상용 줄 — 준비됨 · 켜짐 · 종류 고르기 (16-12). 넘기기만 하는 PC 에만 보인다. 확인은 따로 스레드(emergency.start)."""
-        link = self.central_link
-        held = emergency.bundle(self.config) if link and link.forward_only else None
-        if not held:
-            self.central_emergency_frame.pack_forget()
-            self._emergency_sig = None
-            return
-        active, waiting = emergency.active_rows(), emergency.pending()
-        if active:
-            text = ("비상용 줄 켜짐 — " + ", ".join(f"'{r['printer']}' → {r['kind_label']}" for r in active)
-                    + " (중앙 PC 의 설정 그대로). 이 PC 에서 뽑습니다 — 중앙에 그 종류 프린터가 돌아오면 저절로 꺼집니다")
-            color = "#FFA726"
-        elif waiting:
-            text = "중앙 PC 와 같은 프린터가 이 PC 에 있습니다 — 어느 종류인지 한 번 고르세요 (그 용지가 들어 있는 것)"
-            color = "#FFA726"
-        elif not held.get("printers"):
-            # 중앙 PC 의 코어닷프린트가 붙어 있지 않다(그 PC 이름 · 루프백으로) — 사본에 프린터가 없다 (C 재검증: '준비됨' 으로 보였다)
-            text = ("비상용 줄 사본에 중앙 PC 프린터가 없습니다 — 중앙 PC 에서 코어닷프린트를 켜고 중앙제어를 켜 두어야 "
-                    "중앙이 죽었을 때 같은 프린터를 이 PC 에 꽂아 뽑을 수 있습니다")
-            color = "gray"
-        else:
-            text = (f"비상용 줄 준비됨 — 중앙 PC 프린터 {len(held.get('printers') or [])}대의 설정 사본. 중앙이 "
-                    f"{int(emergency.EMERGENCY_AFTER // 60)}분 넘게 안 닿을 때 같은 프린터를 이 PC 에 꽂으면 그 설정으로 뽑습니다 "
-                    "(이 PC 에 그 프린터의 드라이버가 깔려 있어야 합니다)")
-            color = "gray"
-        self.central_emergency_label.configure(text=text, text_color=color)
-        sig = repr(waiting)
-        if sig != self._emergency_sig:
-            self._emergency_sig = sig
-            for child in self.central_emergency_buttons.winfo_children():
-                child.destroy()
-            for item in waiting:
-                row = ctk.CTkFrame(self.central_emergency_buttons, fg_color="transparent")
-                row.pack(fill='x', anchor='w', pady=1)
-                ctk.CTkLabel(row, text=f"새 프린터 '{item['printer']}' —", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left')
-                for kind, label in item["kinds"]:
-                    ctk.CTkButton(row, text=label, width=90, corner_radius=6, font=ctk.CTkFont(family="맑은 고딕", size=12),
-                                  command=lambda p=item["printer"], k=kind: self._choose_emergency(p, k)).pack(side='left', padx=3)
-        if not self.central_emergency_frame.winfo_ismapped():
-            self.central_emergency_frame.pack(fill='x', padx=10, pady=(0, 4), after=self._entrusted_anchor)
-
-    def _choose_emergency(self, printer, kind):
-        emergency.choose(printer, kind, self.config)
-        self._append_log(f"[중앙제어] 비상용 줄 — '{printer}' 를 {kind} 로 골랐습니다\n")
-        threading.Thread(target=lambda: emergency.check(self.central_link, self.config), daemon=True,
-                         name="central-emergency-now").start()
-
-    def _entrusted_cards(self):
-        try:
-            from . import api
-            box = api._outbox
-            return entrusted.offer(box, self.central_link) if box is not None and self.central_link else []
-        except Exception:
-            logger.exception("[중앙제어] 맡긴 장을 읽지 못했습니다")
-            return []
-
-    def _refresh_entrusted(self):
-        """중앙에 3분 넘게 닿지 않으면 '중앙에 맡긴 장 N장 — [이 PC 에서 뽑기]' (개편 C-6)."""
-        cards = self._entrusted_cards()
-        if not cards:
-            self.central_entrusted_frame.pack_forget()
-            return
-        handed = sum(1 for c in cards if c["handed"])
-        text = (f"중앙에 {int(entrusted.OUTAGE // 60)}분 넘게 닿지 않습니다 — 중앙에 맡긴 장 {len(cards)}장 "
-                f"(아직 안 나온 장 {len(cards) - handed}" + (f" · 나왔을 수 있는 장 {handed}" if handed else "") + ")")
-        if not any(c["fits"] for c in cards):
-            text += "\n이 PC 에 맞는 프린터 줄이 없습니다 — 프린터를 이 PC 에 연결하고 줄을 만들면 뽑을 수 있습니다 (프린터 위치 '이 PC 에')"
-        self.central_entrusted_label.configure(text=text)
-        if not self.central_entrusted_frame.winfo_ismapped():
-            self.central_entrusted_frame.pack(fill='x', padx=10, pady=(2, 4), after=self._entrusted_anchor)
-            self.central_status_label.configure(text=f"중앙제어: 중앙에 맡긴 장 {len(cards)}장 — 중앙제어 탭", text_color="#f44336")
-
-    def _open_entrusted(self):
-        """맡긴 장 고르기 — 안 나온 장은 골라 두고, 나왔을 수 있는 장(프린터로 넘긴 장)은 고르지 않은 채로."""
-        from . import api
-
-        box = api._outbox
-        cards = self._entrusted_cards()
-        if not cards:
-            messagebox.showinfo("중앙에 맡긴 장", "지금 이 PC 에서 뽑을 맡긴 장이 없습니다 (중앙에 닿았거나 모두 끝났습니다).")
-            return
-        win = ctk.CTkToplevel(self.root)
-        win.title("중앙에 맡긴 장 — 이 PC 에서 뽑기")
-        win.attributes("-topmost", True)
-        ctk.CTkLabel(win, text="중앙에 닿지 않습니다. 고른 장을 이 PC 에서 뽑습니다 — 중앙이 돌아오면 중앙에서 뺍니다.\n"
-                               "'나왔을 수 있음' 은 중앙 PC 프린터 앞에서 안 나온 것을 확인한 뒤에만 고르세요 (두 장이 될 수 있습니다).",
-                     font=ctk.CTkFont(family="맑은 고딕", size=12), wraplength=480, justify='left').pack(padx=14, pady=(14, 8))
-        picks = []
-        for c in cards:
-            var = tk.BooleanVar(value=c["fits"] and not c["handed"])
-            text = f"#{c['print_no']:04d}   " + ("나왔을 수 있음 (중앙이 프린터로 넘긴 장)" if c["handed"] else "아직 안 나옴")
-            if not c["fits"]:
-                text += " — 이 PC 에 맞는 줄 없음"
-            box_ = ctk.CTkCheckBox(win, text=text, variable=var, font=ctk.CTkFont(family="맑은 고딕", size=12))
-            if not c["fits"]:
-                box_.configure(state="disabled")
-            box_.pack(anchor='w', padx=20, pady=2)
-            picks.append((c["key"], var))
-
-        def go():
-            keys = [k for k, v in picks if v.get()]
-            win.destroy()
-            if not keys:
-                return
-            link = self.central_link
-
-            def run():
-                n = entrusted.print_here(box, link, keys)
-                self._post_central_event("notice", f"중앙에 맡긴 장 {n}장을 이 PC 에서 뽑았습니다 — 중앙이 돌아오면 중앙에서 뺍니다")
-            threading.Thread(target=run, daemon=True, name="central-entrusted-print").start()
-
-        row = ctk.CTkFrame(win, fg_color="transparent")
-        row.pack(fill='x', padx=14, pady=(10, 14))
-        ctk.CTkButton(row, text="고른 장 이 PC 에서 뽑기", command=go, fg_color="#E53935", hover_color="#EF5350",
-                      font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left')
-        ctk.CTkButton(row, text="닫기", command=win.destroy, fg_color="gray30", hover_color="gray40",
-                      font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='right')
-
-    def _outbox_waiting(self):
-        try:
-            from . import api
-            box = api._outbox
-            return len(box.waiting()) if box is not None else 0
-        except Exception:
-            return 0
-
-    def _confirm_key_change(self, key):
-        """바꾸기 전 점검 — 다른 중앙의 키로 바꾸는데 보낼 줄에 장이 있으면 묻는다. 그대로 가면 True."""
-        warning = central.key_change_warning(self.config.get(central.KEY_JOIN, "") or "", key,
-                                             self.central_link.central_id if self.central_link else "",
-                                             self._outbox_waiting())
-        return warning is None or messagebox.askyesno("다른 중앙으로 바꾸기", warning, icon="warning")
-
-    def _save_central_key(self):
-        text = self.central_key_var.get().strip()
-        key = central.normalize_join_key(text)
-        if text and not key:
-            messagebox.showwarning("연결 키", "연결 키는 숫자 4자리입니다.\n"
-                                           "중앙 PC 대시보드의 설정 탭에 보이는 숫자를 넣어 주세요.")
-            return
-        if key == (self.config.get(central.KEY_JOIN, "") or ""):
-            self.central_key_var.set(key)
-            return
-        if not self._confirm_key_change(key):
-            self.central_key_var.set(self.config.get(central.KEY_JOIN, "") or "")
-            return
-        self.central_key_var.set(key)
-        self.config.set(central.KEY_JOIN, key)
-        self._append_log(f"연결 키 저장: {'숫자 4자리' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
-        if self.central_link and self.central_enabled_var.get():
-            self.central_link.stop(timeout=1.0)
-            if key:
-                self.central_link.key_changed()   # 토큰이 있어도 이 키로 붙어 본다 (다른 중앙으로 옮기려고 넣은 키일 수 있다)
-            self.central_link.start()
-
-    def _show_here_hint(self, text, color="gray"):
-        """'이 PC 를 중앙으로' 아래 상태 한 줄 — 글이 없으면 자리를 차지하지 않는다."""
-        if text:
-            self.central_here_hint.configure(text=text, text_color=color)
-            if not self.central_here_hint.winfo_ismapped():
-                self.central_here_hint.pack(padx=10, pady=(0, 6), anchor='w', after=self._central_here_row)
-        else:
-            self.central_here_hint.pack_forget()
-
-    def _central_role_tip(self):
-        """프린터 위치 칸의 말풍선 — 지금 고른 쪽의 설명."""
-        forward = self.config.get(central.KEY_ROLE, central.ROLE_AGENT) == central.ROLE_FORWARD
-        return (
-            "이 PC 는 인쇄를 중앙으로 넘기기만 합니다 — 이 PC 의 프린터는 중앙에 알리지 않습니다. "
-            "중앙에 닿지 않으면 카드를 들고 있다가 닿는 대로 보냅니다 (이 PC 기본 프린터로 새지 않게, 꺼도 남습니다)"
-            if forward else
-            "이 PC 의 프린터를 중앙이 씁니다 — 중앙 대시보드에 나타나고 중앙의 지시로 뽑습니다. "
-            "중앙에 닿지 않거나 중앙에 그 종류 프린터가 없으면 이 PC 에서 뽑습니다 (중앙이 받았을 수도 있으면 30초 기다렸다가)")
-
-    def _on_central_role_changed(self, value):
-        role = central.ROLE_FORWARD if value == central.ROLE_TEXT[central.ROLE_FORWARD] else central.ROLE_AGENT
-        if role == self.config.get(central.KEY_ROLE, central.ROLE_AGENT):
-            return
-        self.config.set(central.KEY_ROLE, role)
-        self._append_log(f"중앙제어 프린터 위치: {central.ROLE_TEXT[role]}\n")
-        # 돌고 있으면 다시 붙는다 — 신호에 실을 것과 지시를 받을지가 바뀐다
-        if self.central_link and self.central_enabled_var.get():
-            self.central_link.stop(timeout=1.0)
-            self.central_link.start()
-
-    def _apply_typed_central_inputs(self):
-        """[저장] 을 안 누르고 [중앙제어 사용] 을 켰다 — 칸에 넣어 둔 키 · 주소를 쓴다. 키 모양이 틀렸으면 False.
-
-        주소 칸은 방송으로 찾은 주소를 보여 주기도 한다 — 그것은 저장하지 않는다 (다음에도 찾게). 사람이 친 것만.
-        """
-        text = self.central_key_var.get().strip()
-        key = central.normalize_join_key(text)
-        if text and not key:
-            messagebox.showwarning("연결 키", "연결 키는 숫자 4자리입니다.\n"
-                                           "중앙 PC 대시보드의 설정 탭에 보이는 숫자를 넣어 주세요.")
-            return False
-        if key != (self.config.get(central.KEY_JOIN, "") or ""):
-            if not self._confirm_key_change(key):
-                self.central_key_var.set(self.config.get(central.KEY_JOIN, "") or "")
-                return False
-            self.central_key_var.set(key)
-            self.config.set(central.KEY_JOIN, key)
-            self._append_log(f"연결 키 저장: {'숫자 4자리' if key else '(지움 — 연결 번호로 붙습니다)'}\n")
-            if key and self.central_link:
-                self.central_link.key_changed()
-        url = central.normalize_url(self.central_url_var.get())
-        saved = central.normalize_url(self.config.get(central.KEY_URL, ""))
-        if url != saved and url != getattr(self, "_central_found_url", ""):
-            self.central_url_var.set(url)
-            self.config.set(central.KEY_URL, url)
-            self._append_log(f"중앙 주소 저장: {url or '(자동 찾기)'}\n")
-        return True
-
-    def _on_central_enabled_changed(self):
-        enabled = self.central_enabled_var.get()
-        if enabled and not self._apply_typed_central_inputs():
-            self.central_enabled_var.set(False)
-            return
-        link = self.central_link
-        if not enabled and link and link.forward_only and not messagebox.askyesno(
-                "중앙제어 끄기",
-                "이 PC 는 프린터가 중앙 PC 에 있는 '넘기기만' PC 입니다.\n\n"
-                "중앙제어를 끄면 이 PC 키오스크의 카드가 중앙으로 가지 않고 이 PC 에서 뽑으려 합니다 — "
-                "이 PC 에 맞는 프린터 줄이 없으면 카드가 나오지 않습니다.\n\n정말 끌까요?"):
-            self.central_enabled_var.set(True)   # 넘기기만 PC 끄기 경고 창 — 확인해야 꺼진다 (user 281)
-            return
-        self.config.set(central.KEY_ENABLED, enabled)
-        if not link:
-            return
-        if enabled:
-            self._append_log("중앙제어를 켭니다...\n")
-            link.start()
-        elif link.can_leave():
-            # 정리하고 끄기 (개편 C-5) — 새 장은 이미 이 PC 에서(KEY_ENABLED 를 껐다). 아직 안 넘긴 이 PC 의 장을 돌려받아 뽑고,
-            # 넘긴 장의 끝을 알린 뒤 끊는다. 화면을 붙잡지 않게 따로 스레드에서
-            self._append_log("중앙제어를 끕니다 — 아직 프린터로 안 넘긴 이 PC 의 장을 돌려받아 이 PC 에서 뽑은 뒤 끊습니다...\n")
-            threading.Thread(target=self._leave_then_stop, args=(link,), daemon=True, name="central-leave").start()
-        else:
-            self._append_log("중앙제어를 끕니다 — 이 PC 에서 바로 인쇄합니다.\n")
-            link.stop(timeout=1.0)
-
-    def _leave_then_stop(self, link):
-        from .api import _get_outbox
-
-        summary = giveback.turn_off(link, _get_outbox(), progress=lambda text: self._post_central_event("leave", text))
-        if summary:
-            self._post_central_event("leave", summary.get("text") or "정리하고 끔")
-
-    def _save_central_url(self):
-        url = central.normalize_url(self.central_url_var.get())
-        self.central_url_var.set(url)
-        self.config.set(central.KEY_URL, url)
-        self._append_log(f"중앙 주소 저장: {url or '(자동 찾기)'}\n")
-        # 돌고 있으면 새 주소로 다시 붙는다
-        if self.central_link and self.central_enabled_var.get():
-            self.central_link.stop(timeout=1.0)
-            self.central_link.start()
-
-    def _on_central_forget(self):
-        if not self.central_link:
-            return
-        if not messagebox.askyesno("연결 해제", "중앙과의 연결(토큰)을 지울까요?\n"
-                                            "연결 키가 있으면 곧 다시 붙고, 없으면 새 연결 번호를 띄웁니다."):
-            return
-        self.central_link.forget_token()
-        self._append_log("중앙 연결을 지웠습니다 — 켜져 있으면 "
-                         + ("연결 키로 곧 다시 붙습니다.\n" if self.central_link.join_key else "곧 새 연결 번호가 뜹니다.\n"))
-
-    def _post_central_event(self, kind, value):
-        """링크 스레드 → GUI 스레드 (줄로 — 막히지 않는다). 창이 닫힌 뒤 늦게 끝난 스레드가 부르면 조용히 버린다."""
-        if getattr(self, "_closing", False):
-            return
-        self._gui_calls.put(lambda: self._apply_central_event(kind, value))
-
-    def _show_central_decides(self, connected):
-        """프린터 설정 칸의 '지금은 중앙이 정함' — 붙어 있을 때만."""
-        label = getattr(self, "central_decides_label", None)
-        if label is None:
-            return
-        if not connected:
-            label.pack_forget()
-            return
-        forward = bool(self.central_link and self.central_link.forward_only)
-        label.configure(text=(
-            "지금은 중앙이 정함 — 이 PC 는 사이트의 장을 중앙으로 넘기기만 합니다 (프린터는 중앙 PC 에). "
-            "아래 줄은 중앙제어를 끄거나 비상용 줄일 때만 씁니다" if forward else
-            "지금은 중앙이 정함 — 어느 프린터로 · 어떤 드라이버 설정 · 용지로 찍을지는 중앙 대시보드에서 정합니다. "
-            "아래 줄(별칭 · 속성)은 중앙에 닿지 않을 때 · 중앙제어를 끄면 씁니다"))
-        label.pack(after=self.printer_rows_container, padx=10, pady=(4, 2), anchor='w')
-
-    def _apply_central_event(self, kind, value):
-        """CentralLink 의 상태 변화를 화면에 (GUI 스레드에서)."""
-        if kind == "state":
-            colors = {"connected": "#4CAF50", "disconnected": "#f44336", "pairing": "#FFC107",
-                      "finding": "#FFC107", "joining": "#FFC107", "key": "#f44336", "blocked": "#f44336",
-                      "locked": "#f44336", "unreachable": "#f44336", "off": "gray"}
-            self.central_state_dot.configure(text_color=colors.get(value, "gray"))
-            self.central_state_text.configure(text=central.STATUS_TEXT.get(value, value))
-            self._show_central_decides(value == "connected")
-            if value == "off":
-                self.central_status_label.configure(text="", text_color="gray")
-            elif value == "pairing" and self.central_link and self.central_link.code:
-                pass   # 번호 줄이 이미 상태 줄을 차지한다
-            else:
-                self.central_status_label.configure(
-                    text=f"중앙제어: {central.STATUS_TEXT.get(value, value)}", text_color=colors.get(value, "gray"))
-        elif kind == "code":
-            if value:
-                self.central_code_var.set(f"{value[:2]} {value[2:]}")
-                self.central_code_label.configure(text_color="#FFC107")
-                self.central_code_hint.configure(
-                    text=f"중앙 대시보드의 '🖥 키오스크 PC' 에서 {self.central_link.host if self.central_link else '이 PC'} 를 "
-                         "고르고 이 번호를 치세요 (번호는 4분마다 바뀝니다)", text_color=("gray10", "gray90"))
-                self.central_status_label.configure(text=f"중앙제어 연결 번호  {value[:2]} {value[2:]}", text_color="#FFC107")
-                self.tabview.set("중앙제어")
-            else:
-                self.central_code_var.set(CODE_EMPTY)
-                self.central_code_label.configure(text_color="gray")
-                self.central_code_hint.configure(text=CODE_HINT_EMPTY, text_color="gray")
-        elif kind in ("leave", "notice"):
-            self.central_status_label.configure(text=f"중앙제어: {value}", text_color="#FFC107")
-            self._append_log(f"[중앙제어] {value}\n")
-        elif kind == "url":
-            self._central_found_url = value   # 켤 때 '사람이 친 주소' 와 가르려고
-            self.central_url_var.set(value)   # 찾은 주소를 보여만 준다 — 저장은 운영자가 (다음에도 찾게)
-        elif kind == "host":
-            self.central_host_var.set(value)  # 같은 이름의 PC 가 있어 중앙이 -2 를 붙여 준 이름
-        elif kind == "firewall":
-            self._show_firewall_status(value)
-        elif kind == "here":
-            state, message = value
-            colors = {"running": "#4CAF50", "failed": "#f44336", "restarting": "#FFC107", "off": "gray"}
-            self.central_here_dot.configure(text_color=colors.get(state, "#FFC107"))
-            text = central_host.STATE_TEXT.get(state, state)
-            if state == "downloading" and self.central_host:
-                got, total = self.central_host.progress
-                text += f" ({got // 1048576}/{total // 1048576}MB)" if total else ""
-            self.central_here_text.configure(text=text)
-            if message and state in ("failed", "restarting"):
-                self._show_here_hint(message, "#f44336" if state == "failed" else "#FFA726")
-            elif state == "running":
-                self._show_here_hint(
-                    f"중앙이 켜져 있습니다 — 대시보드 http://localhost:{central_host.CENTRAL_PORT}. "
-                    "다른 PC 의 코어닷프린트는 대시보드 설정 탭의 연결 키로 붙습니다.", "gray")
-                # 중앙이 처음 받기를 열 때 윈도우가 '액세스 허용' 을 묻는다 — 누른 뒤의 상태를 보인다
-                self.root.after(15000, self._refresh_firewall_status)
-            elif state == "off":
-                self._show_here_hint("")
-        elif kind == "rows":
-            for row in self._printer_rows:    # 중앙이 줄에 적어 준 종류를 줄 옆에 보인다
-                self._refresh_row_summary(row)
-        elif kind == "make_row":
-            self._make_row_from_central(*value)
 
     def _build_kiosk_tab(self, parent):
         # 키오스크 설정 프레임
@@ -1591,7 +936,11 @@ class PrinterAPILauncher:
         if self.server.started:
             self._append_log("\n✓ 서버가 성공적으로 시작되었습니다!\n")
             if self.kiosk_auto_open_var.get() and self.kiosk_url_var.get().strip():
-                self.root.after(500, self._open_kiosk_chrome)
+                if updater.AFTER_UPDATE_ARG in sys.argv and kiosk.kiosk_running():
+                    # 업데이트로 다시 켜졌다 — 키오스크 창은 그대로 떠 있다. 다시 열면 손님 화면이 처음으로 돌아간다
+                    self._append_log("키오스크 창이 이미 떠 있어 그대로 둡니다\n")
+                else:
+                    self.root.after(500, self._open_kiosk_chrome)
             return
         if self.server.is_alive() and attempts < SERVER_POLL_MAX:
             self.root.after(SERVER_POLL_MS, lambda: self._poll_server_started(attempts + 1, gen))
@@ -1607,9 +956,7 @@ class PrinterAPILauncher:
         messagebox.showerror(
             "서버 시작 실패",
             f"포트 {port}에서 서버를 시작하지 못했습니다.\n\n"
-            f"다른 프로그램이 해당 포트를 사용 중일 수 있습니다.\n"
-            f"같은 PC 에 중앙 프로그램(central.exe)을 따로 켜 두면 그쪽이 8000 을 씁니다 —\n"
-            f"이 프로그램의 포트를 8001 로 바꾸세요. (중앙제어는 서버를 켜지 않아도 돕니다)"
+            f"다른 프로그램이 해당 포트를 사용 중일 수 있습니다 — 포트를 바꿔 보세요."
         )
 
     def stop_server(self):
@@ -1631,21 +978,16 @@ class PrinterAPILauncher:
         self.start_server()
 
     def update_log(self):
-        """큐에서 로그를 가져와 UI 업데이트 — 다른 스레드가 맡긴 화면 일도 여기서 (GUI 스레드)"""
+        """큐에서 로그를 가져와 UI 업데이트 · 자동 업데이트가 끄라고 했으면 닫기"""
         try:
             while True:
                 self._append_log(self.log_queue.get_nowait())
         except queue.Empty:
             pass
-        try:
-            while True:
-                call = self._gui_calls.get_nowait()
-                try:
-                    call()
-                except Exception:
-                    logger.exception("화면 일 처리 중 예외")
-        except queue.Empty:
-            pass
+        if getattr(self, "_quit_for_update", False):
+            self._remember_kiosk_inputs()
+            self._finish_closing()   # 키오스크 크롬은 그대로 둔다 — 손님 화면이 끊기지 않게
+            return
         self.root.after(100, self.update_log)
 
     def update_ui_state(self, running):
@@ -1695,6 +1037,10 @@ class PrinterAPILauncher:
         if getattr(self.config, "beside_exe", False) is True:
             self._append_log("설정 자리(%LOCALAPPDATA%\\CoreDotPrinter)에 쓸 수 없어 이 프로그램 폴더에 저장합니다 — "
                              "exe 를 옮기면 설정이 따라가지 않습니다\n")
+        # 지점 이름 복원 · 기기 ID 는 처음 켤 때 만든다
+        self.site_var.set(place.site_name(self.config))
+        place.device_id(self.config)
+
         # 저장된 포트 복원 + URL 라벨 갱신
         self.port_var.set(str(self.config.port))
         self._update_url_label()
@@ -1702,13 +1048,6 @@ class PrinterAPILauncher:
         # 외부 접속 허용·원격 제어 상태 복원
         self.allow_external_var.set(self.config.get("allow_external", True))
         self.allow_remote_control_var.set(bool(self.config.get("allow_remote_control", False)))
-
-        # 중앙제어 설정 복원 (연결 자체는 CentralLink 가 만들어진 뒤 __init__ 에서)
-        self.central_enabled_var.set(bool(self.config.get(central.KEY_ENABLED, False)))
-        self.central_here_var.set(bool(self.config.get(central.KEY_HERE, False)))
-        self.fake_printers_var.set(bool(self.config.get(KEY_FAKE, False)))
-        self._apply_fake_printers(announce=False)
-        self.central_url_var.set(central.normalize_url(self.config.get(central.KEY_URL, "")))
 
         # 키오스크 설정 로드
         self._saved_urls = self.config.get("saved_urls", [])
@@ -1795,11 +1134,8 @@ class PrinterAPILauncher:
         enabled = self.auto_start_var.get()
         printer = self.selected_printer.get()
 
-        # 중앙제어를 켠 PC(프린터가 중앙 PC 에 있음)는 이 PC 에 고를 프린터가 없어도 켜져야 한다 — 예전엔 '먼저 프린터를
-        # 선택' 하라며 체크를 풀어, 그런 키오스크 PC 는 자동 실행을 켤 수 없었다 (현장 2026-10-27)
-        if enabled and not printer and not self.central_enabled_var.get():
-            messagebox.showwarning("경고", "먼저 프린터를 선택해주세요.\n\n"
-                                         "(프린터가 중앙 PC 에 있으면 중앙제어를 켠 뒤 자동 실행을 켜세요)")
+        if enabled and not printer:
+            messagebox.showwarning("경고", "먼저 프린터를 선택해주세요.")
             self.auto_start_var.set(False)
             return
 
@@ -1999,35 +1335,14 @@ class PrinterAPILauncher:
         return self._default_paper_cache[printer]
 
     def _refresh_row_summary(self, row):
-        """이 줄로 인쇄될 용지 크기 표시 (+ 중앙이 이 줄에 적어 준 종류)."""
+        """이 줄로 인쇄될 용지 크기 표시."""
         if row["devmode"]:
             text = f"✔ {self._paper_size_text(row['paper']) or '속성 지정됨'}"
             color = "#5599FF"
         else:
             text = self._paper_size_text(self._default_paper(row["combo"].get().strip()))
             color = "gray"
-        stored = self.config.get(central.KEY_ROW_SETTINGS, {}) or {}
-        saved = stored.get(row["combo"].get().strip()) if isinstance(stored, dict) else None
-        if isinstance(saved, dict):
-            # 중앙에서 정한 것 — 중앙을 다른 PC 로 바꾸면 새 중앙이 이것으로 시작한다
-            text = (text + "  ·  " if text else "") + f"중앙: {saved.get('kind_label') or saved.get('kind') or '사용 안 함'}"
         row["summary"].configure(text=text, text_color=color)
-
-    def _make_row_from_central(self, printer, alias):
-        """중앙의 [줄로 만들기] — 그 프린터의 줄을 끝에 더하고 저장한다 (이미 있으면 그대로)."""
-        if any(r["combo"].get().strip() == printer for r in self._printer_rows):
-            return
-        saved_rows = [dict(r["saved"]) for r in self._printer_rows if r["saved"]]
-        rows = aliases.add_row(saved_rows, printer, alias, self._installed_printer_names())
-        if rows is None or len(self._printer_rows) >= MAX_PRINTER_ROWS or not self._room_for_another_row():
-            self._append_log(f"중앙이 '{printer}' 의 프린터 줄을 만들라고 했지만 자리가 없습니다 (최대 {MAX_PRINTER_ROWS}줄)\n")
-            return
-        self._add_printer_row(rows[-1])
-        self._write_printer_rows()
-        self._append_log(f"중앙의 요청으로 프린터 줄을 만들었습니다: {rows[-1]['alias'] or printer} → {printer}\n")
-
-    def _installed_printer_names(self):
-        return list(self.available_printers)
 
     def _refresh_row_status(self, row, announce=False):
         """줄의 연결 표시등 갱신 (초록 연결됨 / 빨강 미연결). 프린터 목록을 조회할 때마다(30초 주기·새로고침) 불린다.
@@ -2101,88 +1416,6 @@ class PrinterAPILauncher:
             return None
         return "set", chosen, devmode.paper_info(printer, chosen)
 
-    # -- 중앙의 '드라이버 설정 창 열기' (개편 C-7) -------------------------------------------------
-    def _remote_driver_dialog(self, printer, timeout, paper=""):
-        """링크 스레드에서 — GUI 스레드에서 창을 띄우고 끝을 기다린다. 결과 글 (central.CentralLink._do_driver_dialog)."""
-        done = threading.Event()
-        out = {}
-
-        def show():
-            try:
-                out["result"] = self._show_driver_dialog(printer, timeout, paper)
-            except Exception as e:   # 링크 스레드로 넘겨 '실패' 로 답한다
-                out["error"] = e
-            finally:
-                done.set()
-        self._gui_calls.put(show)
-        if not done.wait(timeout + 60):
-            # 닫으라고 했는데도 창이 남았다 (드라이버가 WM_CLOSE 를 받지 않음 등) — '닫힘' 이라고 하면 나중에 누른 확인이 아무도 모르게
-            # 저장된다. 아직 열려 있다고 답한다 (C 끝 검토)
-            return f"open: 창이 {int(timeout)}초가 지나도 닫히지 않았습니다 — 그 PC 앞에서 닫으세요"
-        if "error" in out:
-            raise out["error"]
-        return out["result"]
-
-    def _show_driver_dialog(self, printer, timeout, paper=""):
-        """GUI 스레드 — 이 창을 잠깐 맨 위로(크롬 전체화면 뒤로 숨지 않게) 올리고 그 창을 주인으로 드라이버 창을 연다. 시간 상한이
-        지나면 닫는다. 고른 설정은 **중앙의 드라이버 설정**으로 저장한다 — 이 PC 의 프린터 줄은 건드리지 않는다 (2.10.11, 중앙 지시
-        인쇄는 이것만 쓰고 줄은 이 PC 가 혼자 뽑을 때만 쓴다). paper(중앙의 용지 칸)는 예전 중앙이 보내는 값 — 쓰지 않는다."""
-        if self._driver_dialog is not None:
-            raise ValueError("다른 드라이버 창이 이미 떠 있습니다 — 먼저 닫으세요")
-        current = central.central_driver(self.config.get, printer)
-        get_parent = ctypes.windll.user32.GetParent
-        get_parent.restype = ctypes.c_void_p   # HWND 를 부호 없이 (기본 c_int 는 0x80000000 넘으면 음수)
-        hwnd = get_parent(self.root.winfo_id())
-        state = {"closed": False}
-        self._driver_dialog = (hwnd, printer, state)
-        try:
-            was_window = self.root.state()   # normal · iconic · withdrawn — 끝나면 되돌린다 (손님 화면 위에 남지 않게)
-        except tk.TclError:
-            was_window = "normal"
-
-        def expire():
-            state["closed"] = True
-            devmode.close_dialogs_of(hwnd)
-        timer = threading.Timer(timeout, expire)
-        timer.daemon = True
-        self._append_log(f"[중앙제어] 중앙의 지시로 {printer} 드라이버 설정 창을 엽니다 — {int(timeout)}초 안에 고르세요\n")
-        try:
-            self.root.deiconify()
-            self.root.attributes("-topmost", True)
-            self.root.lift()
-            self.root.focus_force()
-            timer.start()
-            chosen = devmode.prompt(printer, hwnd, current)
-        finally:
-            timer.cancel()
-            self._driver_dialog = None
-            try:
-                self.root.attributes("-topmost", False)
-                if was_window == "iconic":
-                    self.root.iconify()
-                elif was_window == "withdrawn":
-                    self.root.withdraw()
-            except tk.TclError:
-                pass
-        if chosen is None:
-            why = "closed" if state["closed"] else "cancelled"
-            self._append_log(f"[중앙제어] {printer} 드라이버 창 — {'시간이 지나 · 중앙이 닫음' if state['closed'] else '취소'}\n")
-            return why
-        paper = devmode.paper_info(printer, chosen)
-        text = devmode.describe(paper)
-        central.keep_central_driver(self.config, printer, chosen, paper)
-        self._append_log(f"[중앙제어] {printer} 드라이버 설정을 저장했습니다 — {text}. 중앙이 이 프린터로 보내는 장은 이 설정으로 "
-                         "찍습니다 (중앙의 용지 칸보다 먼저, 이 PC 의 프린터 줄과 따로)\n")
-        return f"saved:central {text}".strip()
-
-    def _remote_close_driver(self, printer):
-        """중앙의 '닫기' — 그 프린터의 원격 드라이버 창이 떠 있으면 닫는다 (취소와 같다)."""
-        current = self._driver_dialog
-        if current is None or (printer and current[1] != printer):
-            return "none"
-        current[2]["closed"] = True
-        return "closed" if devmode.close_dialogs_of(current[0]) else "none"
-
     def _edit_row_properties(self, row):
         """이 줄의 속성 지정 — 이 줄로 들어온 인쇄에만 적용된다. 지정하면 바로 저장한다."""
         printer = row["combo"].get().strip()
@@ -2215,12 +1448,10 @@ class PrinterAPILauncher:
         saved = row.get("saved") or {}
         unsaved = (saved.get("alias", "") != alias or saved.get("printer", "") != printer
                    or bool(saved.get("devmode")) != custom)
-        link = self.central_link
-        central_text = ("켬 · " + central.STATUS_TEXT.get(link.state, link.state)) if link and link.enabled else "꺼짐"
         info = {
             "printer": printer, "alias": alias, "index": index, "paper": paper, "custom": custom,
             "same_size": infopage.same_size_rows(current, index), "port": self._printer_port(printer),
-            "host": link.host if link else central.default_host(), "central": central_text,
+            "host": place.host_name(), "site": place.site_name(self.config),
             "version": VERSION, "time": time.strftime("%Y-%m-%d %H:%M"), "unsaved": unsaved,
         }
         try:
@@ -2466,6 +1697,31 @@ class PrinterAPILauncher:
             self._append_log(f"키오스크 시작 옵션 칸을 비웠습니다: {text} — 기본 옵션이라 저장된 옵션 목록에는 남습니다\n")
         else:
             self._append_log(f"키오스크 시작 옵션 삭제됨: {text} (다음에 열 때 적용)\n")
+
+    def _save_site(self):
+        """지점 이름 저장 — 비워도 된다 (관리자 화면에는 PC 이름으로 보인다)."""
+        name = place.clean_name(self.site_var.get())
+        self.site_var.set(name)
+        self.config.set(place.KEY_SITE, name)
+        self._append_log(f"지점 이름을 저장했습니다: {name or '(비움)'}\n")
+
+    def _refresh_health(self):
+        """상태 줄 오른쪽 — 인터넷 연결 종류와 인쇄 막힘. 막힌 프린터가 있으면 빨간 글로."""
+        if getattr(self, "_closing", False):
+            return
+        report = watch.report()
+        bad = [r for r in report if not r["ok"]]
+        net = network.network.read() if network.network.cached() else None
+        parts = [net["label"]] if net else []
+        if bad:
+            first = bad[0]
+            parts.append(f"인쇄 문제: {first['printer']} — {first['problem']}" + (f" 외 {len(bad) - 1}대" if len(bad) > 1 else ""))
+            color = "#f44336"
+        else:
+            parts.append("인쇄 정상" if report else "")
+            color = "#4CAF50" if report else "gray"
+        self.health_label.configure(text=STATUS_SEP.join(p for p in parts if p), text_color=color)
+        self.root.after(5000, self._refresh_health)
 
     def _save_port(self):
         """서버 포트 저장 — 다음 서버 시작 시 적용"""
@@ -3030,109 +2286,24 @@ class PrinterAPILauncher:
             width=100, corner_radius=6
         ).pack(side='right')
 
-    def _confirm_close_with_central(self):
-        """이 PC 의 중앙이 돌고 있다 — 같이 끌지, 창만 내릴지 묻는다. 'stop' / 'minimize' / None(취소)."""
-        left = self._handover_text()
-        dialog = ctk.CTkToplevel(self.root)
-        dialog.title("닫기 — 이 PC 의 중앙")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        font = ctk.CTkFont(family="맑은 고딕", size=12)
-        text = "중앙도 꺼집니다. 키오스크 PC 들은 각자 인쇄로 넘어가고, 남은 장은 다시 켜면 이어집니다."
-        if left:
-            text += f"\n\n아직 남은 것이 있습니다 — {left}"
-        ctk.CTkLabel(dialog, text=text, font=font, wraplength=420, justify='left').pack(padx=20, pady=(18, 12))
-        choice = {"value": None}
-
-        def pick(value):
-            choice["value"] = value
-            dialog.destroy()
-
-        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
-        buttons.pack(padx=20, pady=(0, 16), fill='x')
-        ctk.CTkButton(buttons, text="끄기", command=lambda: pick("stop"), font=font, fg_color="#f44336",
-                      hover_color="#e57373", width=110).pack(side='left', padx=4)
-        ctk.CTkButton(buttons, text="창만 내리기", command=lambda: pick("minimize"), font=font, width=110).pack(side='left', padx=4)
-        ctk.CTkButton(buttons, text="취소", command=lambda: pick(None), font=font, fg_color="gray40",
-                      hover_color="gray50", width=80).pack(side='right', padx=4)
-        dialog.protocol("WM_DELETE_WINDOW", lambda: pick(None))
-        self.root.wait_window(dialog)
-        return choice["value"]
-
-    #: 닫을 때 이 PC 에서 뽑는 장(중앙이 끊긴 사이 되찾은 장)이 윈도우로 넘어가기를 기다리는 상한 — 넘으면 남은 장은 다음에 켤 때.
-    #: 예전 300초 (돌려받기와 같이) — X 를 눌러도 몇 분 남아 작업 관리자로 끄게 됐다 (2026-10-24)
-    LOCAL_WAIT_SECONDS = 30.0
-
     def on_closing(self):
         """프로그램 종료 시 처리"""
         self._remember_kiosk_inputs()   # 적어 두고 [저장] 을 안 누른 주소 · 옵션도 남긴다
-        if getattr(self, "_closing_flow", "") == "leaving":
-            # 이 PC 에서 뽑는 장을 기다리는 중에 다시 X — 기다리지 않고 닫을지
-            if messagebox.askyesno("닫기", "이 PC 에서 뽑는 장이 나오기를 기다리는 중입니다. 기다리지 않고 바로 닫을까요?\n\n"
-                                         "아직 안 나온 장은 다음에 켤 때 뽑습니다."):
-                self._finish_closing()
-            return
-        # 중앙제어가 켜져 있어도 X 는 바로 닫는다 (사용자 결정 2026-10-24: "창 닫으면 꺼지게"). 예전엔 닫기가 '정리하고 끄기' 라
-        # 아직 안 넘긴 이 PC 의 장을 돌려받아 다 뽑을 때까지(최대 6분) 창이 남아, 작업 관리자로 끄게 됐다. 이 PC 가 아직 받지 않은 장은
-        # 중앙에 그대로 — 이 PC 를 다시 켜면 이어서 뽑고, 그 전엔 대시보드에서 다른 프린터로 옮길 수 있다. 돌려받아 이 PC 에서 뽑는
-        # '정리하고 끄기' 는 [중앙제어 사용] 을 끌 때만 (`_on_central_enabled_changed` → giveback.turn_off)
-        hosting = self.central_host and self.central_host.state not in ("off", "failed")
-        if hosting:
-            # 이 PC 의 중앙이 돌고 있다 — 같이 끈다 (뒤에서 몰래 도는 프로그램이 없게). 창만 내릴 수도 있다
-            choice = self._confirm_close_with_central()
-            if choice is None:
-                return
-            if choice == "minimize":
-                self.root.iconify()
-                return
-            self._append_log("중앙을 끄는 중… (저장하고 끕니다)\n")
-            self.root.update()
-            self.central_host.stop()
         if self.is_running:
             if not messagebox.askyesno("종료", "서버가 실행 중입니다. 서버를 중지하고 종료하시겠습니까?"):
                 return
             self.stop_server()
-        from .api import _get_outbox
-
-        if giveback.pending_local(_get_outbox(), jobs.get_job):
-            # 중앙에 닿지 않는 채 닫는다 — 되찾아 이 PC 에서 뽑는 장이 큐에 있다. 다 나온 뒤 닫는다 (C 재검증: 바로 닫아, 뽑던 장이
-            # '빼 달라' 만 남긴 채 끊겼다)
-            self._closing_flow = "leaving"
-            self._append_log("이 PC 에서 뽑는 장이 다 나오면 닫습니다 (X 를 한 번 더 누르면 바로 닫음)\n")
-            self._wait_local_then_close(time.monotonic() + self.LOCAL_WAIT_SECONDS)
-            return
         self._finish_closing()
-
-    def _wait_local_then_close(self, deadline):
-        """돌려받은 장이 이 PC 의 큐에서 다 나오면 닫는다 (상한 LOCAL_WAIT_SECONDS — 넘으면 남은 장은 다음에 켤 때 뽑는다)."""
-        from .api import _get_outbox
-
-        if getattr(self, "_closing", False):
-            return
-        left = giveback.pending_local(_get_outbox(), jobs.get_job)
-        if not left or time.monotonic() >= deadline:
-            self._finish_closing()
-            return
-        self.central_status_label.configure(text=f"이 PC 에서 뽑는 장 {left}장이 다 나오면 닫힙니다 (X 를 한 번 더 누르면 바로)",
-                                            text_color="#FFC107")
-        self.root.after(500, lambda: self._wait_local_then_close(deadline))
 
     def _finish_closing(self):
         if getattr(self, "_closing", False):
             return
         if self.is_running:
             self.stop_server()
-        try:
-            from .api import _get_outbox
-
-            # 이 PC 의 큐에서 아직 시작하지 않은 돌려받은 장 · 되찾은 장 — 큐에서 빼고 되돌린다 (다음에 켤 때 뽑는다)
-            giveback.before_exit(_get_outbox(), jobs.get_job, jobs.cancel, self.central_link)
-        except Exception:
-            logger.exception("닫기 전에 돌려받은 장을 되돌리지 못했습니다")
-        if self.central_link:
-            # 링크 스레드가 "나 간다"를 보낼 시간을 조금 준다 — 중앙 대시보드에서 이 PC 가 바로 '끊김'으로
-            self.central_link.stop(timeout=3.0)
         self._closing = True
+        updater_obj = getattr(self, "updater", None)
+        if updater_obj is not None:
+            updater_obj.stop()
         cancelled = jobs.drain()   # 아직 시작 안 한 인쇄의 임시 파일 정리 (워커는 데몬이라 그냥 죽음)
         if cancelled:
             logger.warning("종료로 취소된 대기 인쇄 작업: %d건", cancelled)

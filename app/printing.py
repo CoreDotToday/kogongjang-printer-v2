@@ -40,35 +40,8 @@ def get_available_printers():
     return printers
 
 
-_drivers = {}
-
-
-def driver_name(name):
-    """그 프린터의 윈도우 드라이버 이름 (못 읽으면 빈칸) — 비상용 줄이 '같은 프린터' 를 가린다. 5분 동안 기억한다."""
-    import time as _time
-
-    hit = _drivers.get(name)
-    if hit and _time.monotonic() - hit[1] < 300:
-        return hit[0]
-    try:
-        handle = win32print.OpenPrinter(name)
-        try:
-            value = str(win32print.GetPrinter(handle, 2).get("pDriverName") or "")
-        finally:
-            win32print.ClosePrinter(handle)
-    except Exception:
-        value = ""
-    _drivers[name] = (value, _time.monotonic())
-    return value
-
-
 def printer_exists(name):
-    """해당 이름의 프린터가 설치되어 있는지 확인. 가짜 프린터(부하 시험)를 켜 두었으면 그 이름도 — 인쇄 큐는 그리로 보낸다
-    (C 재검증: 몰라서 가짜 프린터 줄로는 이 PC 에서 뽑지도 · 돌려받지도 못했다)."""
-    from . import fake_printers
-
-    if fake_printers.active() is not None and name in fake_printers.NAMES:
-        return True
+    """해당 이름의 프린터가 설치되어 있는지 확인."""
     return any(p["name"] == name for p in get_available_printers())
 
 
@@ -106,10 +79,6 @@ def supports_duplex(printer, devmode_blob=None):
     양면을 못 하는 프린터에 두 쪽을 보내면 뒷면이 **다음 카드 한 장에** 찍혀 카드가 버려진다."""
     if devmode.duplex_of(devmode_blob) in (devmode.DMDUP_VERTICAL, devmode.DMDUP_HORIZONTAL):
         return True
-    from . import fake_printers
-
-    if fake_printers.active() is not None and printer in fake_printers.NAMES:
-        return True   # 부하 시험의 가짜 프린터 — 윈도우에 물을 수 없다 (두 쪽짜리도 그대로 받아 준다)
     try:
         handle = win32print.OpenPrinter(printer)
         try:
@@ -128,8 +97,8 @@ def _note_duplex(printer, devmode_blob):
     설정은 바꾸지 않는다. 예전엔 윈도우 공통 양면 칸(dmDuplex)이 양면이 아니면 '긴 변 넘김' 으로 덮어썼는데, 에볼리스
     아질리아는 양면을 드라이버 전용 부분에 두어 그 칸을 덮어쓰자 앞 · 뒤가 카드 두 장으로 따로 나왔다 (현장 11-10 — 같은
     PDF 를 PDF 뷰어로 찍으면 양면으로 나왔다. 뷰어는 드라이버 설정을 그대로 넘긴다). 이제 PDF 뷰어처럼 그대로 넘긴다 —
-    양면은 줄의 [인쇄 설정](없으면 윈도우의 [인쇄 기본 설정], 중앙 지시면 대시보드의 드라이버 설정)에서 켜 둔 대로다."""
-    source = "줄 · 중앙의 드라이버 설정" if devmode_blob else "윈도우 인쇄 기본 설정"
+    양면은 줄의 [인쇄 설정](없으면 윈도우의 [인쇄 기본 설정])에서 켜 둔 대로다."""
+    source = "줄의 드라이버 설정" if devmode_blob else "윈도우 인쇄 기본 설정"
     try:
         value = devmode.duplex_of(devmode_blob or devmode.default_devmode(printer))
     except Exception as e:   # 기록일 뿐 — 인쇄를 막지 않는다
@@ -162,7 +131,7 @@ class _DOCINFOW(ctypes.Structure):
 
 def _start_doc(hdc, doc_name, output=None):
     """문서 시작 — 윈도우가 준 인쇄 작업 ID 를 돌려준다. pywin32 의 PyCDC.StartDoc 은 ID 를 버리고 None 을 돌려줘
-    (중앙 개편 D1-4 의 job-id 가 실제 프린터에서는 비어 있었다 — D1 끝 검토), 같은 GDI 의 StartDocW 를 직접 부른다.
+    (job-id 가 실제 프린터에서는 비어 있었다), 같은 GDI 의 StartDocW 를 직접 부른다.
     MFC 의 CDC::StartDoc 도 ::StartDoc(m_hDC, …) 그대로라 뒤의 StartPage · EndDoc 은 그대로 쓴다. output 은 시험용 (파일로)."""
     try:
         start = ctypes.windll.gdi32.StartDocW
@@ -184,8 +153,8 @@ def print_without_margins(path, printer, doc_name=None, devmode_blob=None, offse
 
     doc_name: Windows 인쇄 대기열에 표시될 문서명 (기본: 파일명). 임시 경로가 그대로 보이지 않게.
     devmode_blob: 이 인쇄에만 적용할 드라이버 설정 (용지·방향 등). 없으면 Windows 기본 설정.
-    offset: (x, y) px — 그림 전체를 그만큼 옮겨 찍는다 (중앙제어가 프린터마다 지정한 위치 보정).
-    돌려주는 값: 윈도우 인쇄 작업 ID (StartDoc 이 준 것 — 중앙제어가 문서 이름 대신 이것으로 그 장을 따라간다). 모르면 None.
+    offset: (x, y) px — 그림 전체를 그만큼 옮겨 찍는다 (위치 보정).
+    돌려주는 값: 윈도우 인쇄 작업 ID (StartDoc 이 준 것 — 윈도우 대기열에서 그 장을 따라가는 데 쓴다). 모르면 None.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(path)

@@ -34,8 +34,8 @@ from . import VERSION
 
 logger = logging.getLogger(__name__)
 
-#: 새 판 exe 를 올리는 공개 릴리스 저장소 ("소유자/이름"). 저장소를 만들면 여기에 적거나 설정 update_repo 에 넣는다.
-UPDATE_REPO = ""
+#: 새 판 exe 를 올리는 공개 릴리스 저장소 ("소유자/이름"). 설정 update_repo 가 있으면 그쪽이 먼저.
+UPDATE_REPO = "CoreDotToday/kogongjang-printer-v2"
 KEY_REPO = "update_repo"
 KEY_ENABLED = "auto_update"
 ASSET_PREFIX = "CoreDotPrinter"

@@ -12,6 +12,24 @@ from . import safefile
 
 logger = logging.getLogger(__name__)
 
+KEY_ALLOW_EXTERNAL = "allow_external"
+#: 외부 접속(같은 망의 다른 기기) 기본값 — 1.0.2 부터 끔. 예전엔 켬(0.0.0.0 + CORS *)이라 같은 망의 아무 기기나 /print-image 를
+#: 보낼 수 있었다. 키오스크 사이트는 같은 PC 의 크롬에서 localhost 로 부르니 꺼도 그대로 된다 (CORS 는 출처 검사라 이것과 따로다).
+#: 설정에 사용자가 [외부 접속 허용] 으로 적어 둔 값이 있으면 그 값을 쓴다.
+ALLOW_EXTERNAL_DEFAULT = False
+
+
+def allow_external(config):
+    """외부 접속을 받을지 — 설정에 적힌 값(사용자가 고른 것)이 있으면 그것, 없으면 ALLOW_EXTERNAL_DEFAULT."""
+    value = config.get(KEY_ALLOW_EXTERNAL, None)
+    return value if isinstance(value, bool) else ALLOW_EXTERNAL_DEFAULT
+
+
+def bind_host(config):
+    """서버가 받을 주소 — 외부 접속이면 0.0.0.0, 아니면 같은 PC 만(127.0.0.1)."""
+    return "0.0.0.0" if allow_external(config) else "127.0.0.1"
+
+
 # 2.10.9 가 대신 자리(LOCALAPPDATA)의 설정에 적던 '어느 exe 의 설정인가' — 이제 쓰지 않고, 읽을 때 뗀다
 HOME_KEY = "_config_home"
 

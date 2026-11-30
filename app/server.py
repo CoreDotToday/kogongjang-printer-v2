@@ -99,7 +99,7 @@ def attach_app_logging(log_callback):
 
 class UvicornServer:
     """백그라운드 스레드에서 실행되는 uvicorn 서버."""
-    def __init__(self, host="0.0.0.0", port=DEFAULT_PORT, log_callback=None):
+    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, log_callback=None):
         self.host = host
         self.port = port
         self.log_callback = log_callback

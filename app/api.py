@@ -578,8 +578,8 @@ def is_loopback_request(request):
 def _require_remote_control(request):
     """파괴적 엔드포인트 보호 — allow_remote_control이 꺼져 있으면 같은 PC 요청만 허용.
 
-    기본 바인드가 0.0.0.0 + CORS *라서, 이 검사가 없으면 같은 네트워크의 아무 기기나
-    브라우저가 방문한 아무 페이지가 PC를 끌 수 있다. (토큰 인증은 스코프 제외 — 설정 토글로 대신)
+    1.0.2 부터 기본 바인드는 127.0.0.1(외부 접속 끔)이지만, 외부 접속을 켠 PC(0.0.0.0 + CORS *)는 이 검사가 없으면
+    같은 네트워크의 아무 기기나 PC 를 끌 수 있다. (토큰 인증은 스코프 제외 — 설정 토글로 대신)
     """
     if get_config().get("allow_remote_control", False):
         return

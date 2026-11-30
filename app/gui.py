@@ -26,7 +26,7 @@ from . import compose
 from . import template as tpl
 from .api import jobs, print_idle, set_selected_printer, start_monitors, watch
 from .changelog import CHANGELOG, parse_change
-from .config import get_config
+from .config import allow_external, bind_host, get_config
 from .netutil import get_local_ip
 from .printing import get_available_printers, get_default_printer, is_printer_connected
 from .server import UvicornServer, attach_app_logging
@@ -163,7 +163,7 @@ class PrinterAPILauncher:
         self._server_generation = 0
         self.log_queue = queue.Queue()
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
-        self.allow_external_var = tk.BooleanVar(value=True)
+        self.allow_external_var = tk.BooleanVar(value=False)
         self.allow_remote_control_var = tk.BooleanVar(value=False)
         self.site_var = tk.StringVar()             # 지점 이름 (app/place.py)
 
@@ -924,7 +924,7 @@ class PrinterAPILauncher:
 
     def _server_url(self):
         """표시용 서버 주소 — 외부 접속 허용 시 내부 IP, 차단 시 localhost."""
-        host = get_local_ip() if self.config.get("allow_external", True) else "localhost"
+        host = get_local_ip() if allow_external(self.config) else "localhost"
         return f"http://{host}:{self.config.port}"
 
     def _update_url_label(self):
@@ -937,7 +937,7 @@ class PrinterAPILauncher:
         self._append_log(f"\n{'=' * 50}\n서버를 시작합니다...\n")
 
         port = self.config.port
-        host = "0.0.0.0" if self.config.get("allow_external", True) else "127.0.0.1"
+        host = bind_host(self.config)   # 기본은 같은 PC 만 (127.0.0.1) — 1.0.2
         self._update_url_label()
         self.server = UvicornServer(host=host, port=port, log_callback=self.log)
         self._server_generation += 1
@@ -1064,7 +1064,7 @@ class PrinterAPILauncher:
         self._update_url_label()
 
         # 외부 접속 허용·원격 제어 상태 복원
-        self.allow_external_var.set(self.config.get("allow_external", True))
+        self.allow_external_var.set(allow_external(self.config))
         self.allow_remote_control_var.set(bool(self.config.get("allow_remote_control", False)))
 
         # 키오스크 설정 로드

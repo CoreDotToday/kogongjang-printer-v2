@@ -85,6 +85,36 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.port, DEFAULT_PORT)
 
 
+class AllowExternalTest(unittest.TestCase):
+    """1.0.2 — 외부 접속 기본 끔. 사용자가 켠 값은 그대로."""
+
+    def test_default_is_off_and_binds_only_this_pc(self):
+        self.assertFalse(config_mod.ALLOW_EXTERNAL_DEFAULT)
+        self.assertFalse(config_mod.allow_external({}))
+        self.assertEqual(config_mod.bind_host({}), "127.0.0.1")
+
+    def test_a_value_the_user_set_is_kept(self):
+        self.assertTrue(config_mod.allow_external({"allow_external": True}))
+        self.assertEqual(config_mod.bind_host({"allow_external": True}), "0.0.0.0")
+        self.assertFalse(config_mod.allow_external({"allow_external": False}))
+        self.assertFalse(config_mod.allow_external({"allow_external": "yes"}))   # 이상한 값은 기본으로
+
+    def test_works_on_a_real_config(self):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"allow_external": True}, f)
+        try:
+            self.assertEqual(config_mod.bind_host(Config(path)), "0.0.0.0")
+        finally:
+            os.remove(path)
+
+    def test_the_server_defaults_to_this_pc_only(self):
+        from app.server import UvicornServer
+
+        self.assertEqual(UvicornServer().host, "127.0.0.1")
+
+
 class FixedPlaceTest(unittest.TestCase):
     """설정은 exe 가 어디 있든 고정 자리(%LOCALAPPDATA%\\CoreDotPrinter)에 — 현장 2026-10-27: 다운로드 폴더에서 켠 exe 를 바탕 화면으로
     옮기자 주소 · 자동 실행 · 프린터 줄이 풀렸다 (설정은 다운로드 폴더의 config.json 에 남아 있었다)."""

@@ -115,6 +115,77 @@ class AllowExternalTest(unittest.TestCase):
         self.assertEqual(UvicornServer().host, "127.0.0.1")
 
 
+def _ipv6_loopback():
+    import socket
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+class LoopbackBothTest(unittest.TestCase):
+    """크롬은 localhost 를 [::1] 부터 잇는다 — 127.0.0.1 만 들으면 윈도우에서 새 연결마다 늦다. ::1 도 듣는다 (1.0.2)."""
+
+    def test_hosts(self):
+        from app import server
+        self.assertEqual(server.listen_hosts("127.0.0.1"), ["127.0.0.1", "::1"])
+        self.assertEqual(server.listen_hosts("0.0.0.0"), ["0.0.0.0", "::1"])   # ::1 은 같은 PC 뿐 — 외부 접속과 따로
+        self.assertEqual(server.listen_hosts("192.168.0.5"), ["192.168.0.5"])
+
+    def test_a_missing_ipv6_loopback_is_not_fatal_but_a_busy_port_is(self):
+        import socket
+        from app import server
+        busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        try:
+            with self.assertRaises(OSError):
+                server.bind_sockets("127.0.0.1", port)       # 받기로 한 주소를 못 묶으면 켜지 않는다
+        finally:
+            busy.close()
+        real = server.bind_socket
+
+        def no_ipv6(host, port):
+            if ":" in host:
+                raise OSError("IPv6 꺼짐")
+            return real(host, port)
+        with mock.patch.object(server, "bind_socket", side_effect=no_ipv6):
+            socks = server.bind_sockets("127.0.0.1", 0)
+        try:
+            self.assertEqual([s.family for s in socks], [socket.AF_INET])
+        finally:
+            for s in socks:
+                s.close()
+
+    @unittest.skipUnless(_ipv6_loopback(), "IPv6 루프백이 없는 PC")
+    def test_the_server_answers_on_both_loopbacks(self):
+        import socket
+        import time
+        import urllib.request
+        from app import server
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        srv = server.UvicornServer(host="127.0.0.1", port=port)
+        srv.start()
+        try:
+            for _ in range(100):
+                if srv.started:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(srv.started)
+            for host in ("127.0.0.1", "[::1]"):
+                with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=3) as resp:
+                    self.assertIn(b"kogongjang-printer", resp.read())
+        finally:
+            srv.stop()
+        self.assertFalse(srv.is_alive())
+
+
 class SaveResultTest(unittest.TestCase):
     def test_last_save_ok_follows_the_disk(self):
         fd, path = tempfile.mkstemp(suffix=".json")

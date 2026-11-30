@@ -1777,7 +1777,7 @@ class PrinterAPILauncher:
             return
         report = watch.report()
         bad = [r for r in report if not r["ok"]]
-        net = network.network.read() if network.network.cached() else None
+        net = network.network.peek()   # 기억한 값만 — read() 는 기억이 지났으면 WMI 를 그 자리에서 읽어 창이 멈춘다
         parts = [net["label"]] if net else []
         if place.device_id_unsaved():
             parts.append("기기 ID 저장 실패")

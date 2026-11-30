@@ -81,6 +81,17 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual(network.Network(run=lambda: 1 / 0, windows=False, mac=False).read()["type"], "unknown")
         self.assertEqual(network.Network(run=lambda: 1 / 0, windows=True).read()["type"], "unknown")   # 읽다 실패해도
 
+    def test_peek_never_reads(self):
+        """화면은 peek 만 — 기억이 지났어도 WMI 를 그 자리에서 읽지 않는다 (창이 멈추지 않게)."""
+        now = [0.0]
+        runs = []
+        net = network.Network(run=lambda: runs.append(1) or '{"media":"802.3"}', clock=lambda: now[0], windows=True)
+        self.assertIsNone(net.peek())
+        net.read()
+        now[0] = network.CACHE_SECONDS * 10
+        self.assertEqual(net.peek()["type"], "lan")
+        self.assertEqual(len(runs), 1)
+
 
 PORTS = """
 Hardware Port: Ethernet

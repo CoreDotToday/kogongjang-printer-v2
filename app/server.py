@@ -2,6 +2,7 @@
 """백그라운드 uvicorn 서버 래퍼."""
 import logging
 import os
+import socket
 import sys
 import threading
 from logging.handlers import RotatingFileHandler
@@ -97,6 +98,50 @@ def attach_app_logging(log_callback):
     app_logger.propagate = True
 
 
+#: 이 PC 의 IPv6 루프백 — 크롬은 localhost 를 [::1] 부터 잇는다. 127.0.0.1 만 들으면 윈도우는 ::1 연결 거절을 몇 번 되풀이해
+#: (약 2초) 크롬이 0.3초 뒤 127.0.0.1 로 넘어가기까지 새 연결마다 늦는다 (파이썬 urllib 은 시간 제한까지 기다린다 — 두 번째 실행 알아보기)
+IPV6_LOOPBACK = "::1"
+
+
+def listen_hosts(host):
+    """들을 주소들 — 받기로 한 주소(127.0.0.1 · 0.0.0.0)에 IPv6 루프백(::1)을 더한다. ::1 은 같은 PC 뿐이라 외부 접속과 상관없다."""
+    hosts = [host]
+    if host in ("127.0.0.1", "0.0.0.0", "localhost"):
+        hosts.append(IPV6_LOOPBACK)
+    return hosts
+
+
+def bind_socket(host, port):
+    """host:port 에 묶은 소켓. 윈도우에서는 SO_REUSEADDR 를 켜지 않는다 — 켜면 이미 쓰는 포트에도 묶여 '포트 사용 중' 을 모른다
+    (asyncio 가 host · port 로 열 때와 같다). 못 묶으면 OSError."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind((host, port))
+        sock.set_inheritable(False)
+    except Exception:
+        sock.close()
+        raise
+    return sock
+
+
+def bind_sockets(host, port):
+    """들을 소켓들. 첫 주소(받기로 한 주소)를 못 묶으면 OSError — 서버를 켜지 않는다. ::1 은 못 묶어도(IPv6 꺼짐 · 다른 프로그램)
+    로그 한 줄만 남기고 넘어간다 (예전처럼 127.0.0.1 만)."""
+    hosts = listen_hosts(host)
+    socks = [bind_socket(hosts[0], port)]
+    for extra in hosts[1:]:
+        try:
+            socks.append(bind_socket(extra, port))
+        except OSError as e:
+            logger.info("[%s]:%d 은 듣지 않습니다 (%s) — %s 만", extra, port, e, hosts[0])
+    return socks
+
+
 class UvicornServer:
     """백그라운드 스레드에서 실행되는 uvicorn 서버."""
     def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, log_callback=None):
@@ -146,16 +191,25 @@ class UvicornServer:
         self.server = uvicorn.Server(config)
 
         self._setup_log_redirect()
-        if self.log_callback:
-            self.log_callback(f"Uvicorn running on http://{self.host}:{self.port}\n")
-        logger.info("서버 시작: http://%s:%d", self.host, self.port)
-
+        socks = []
         try:
-            self.server.run()
+            socks = bind_sockets(self.host, self.port)   # 127.0.0.1(또는 0.0.0.0) + ::1 — 크롬의 localhost 가 바로 닿게
+            where = " · ".join(f"http://[{s.getsockname()[0]}]:{self.port}" if s.family == socket.AF_INET6
+                               else f"http://{s.getsockname()[0]}:{self.port}" for s in socks)
+            if self.log_callback:
+                self.log_callback(f"Uvicorn running on {where}\n")
+            logger.info("서버 시작: %s", where)
+            self.server.run(sockets=socks)
         except Exception as e:
             logger.warning("서버 오류: %s", e)
             if self.log_callback:
                 self.log_callback(f"서버 오류: {e}\n")
+        finally:
+            for sock in socks:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def stop(self, timeout=3.0):
         """종료 요청 후 스레드 종료를 기다린다 (최대 timeout초)."""

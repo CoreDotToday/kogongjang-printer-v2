@@ -212,6 +212,12 @@ class Network:
         with self._lock:
             return self._last is not None
 
+    def peek(self):
+        """기억한 값 그대로 (오래됐어도) — 없으면 None. 화면(GUI 스레드)은 이것만 본다: read() 는 기억이 지났으면 그 자리에서
+        WMI 를 읽어 1~수 초 걸린다 (새로 읽기는 api.start_monitors 의 뒤 스레드가 CACHE_SECONDS 마다 한다)."""
+        with self._lock:
+            return dict(self._last) if self._last is not None else None
+
     def read(self):
         """지금 연결 (CACHE_SECONDS 동안은 기억한 값). 윈도우 · 맥이 아니면 unknown."""
         with self._lock:

@@ -1058,6 +1058,9 @@ class PrinterAPILauncher:
         # 지점 이름 복원 · 기기 ID 는 처음 켤 때 만든다
         self.site_var.set(place.site_name(self.config))
         place.device_id(self.config)
+        if place.device_id_unsaved():
+            self._append_log("⚠ 기기 ID 를 설정에 저장하지 못했습니다 — 다음에 켤 때 새 ID 가 생겨 관리자 화면에 다른 PC 로 "
+                             "보일 수 있습니다. 설정 폴더(%LOCALAPPDATA%\\CoreDotPrinter)에 쓸 수 있는지 확인하세요\n")
 
         # 저장된 포트 복원 + URL 라벨 갱신
         self.port_var.set(str(self.config.port))
@@ -1731,6 +1734,8 @@ class PrinterAPILauncher:
         bad = [r for r in report if not r["ok"]]
         net = network.network.read() if network.network.cached() else None
         parts = [net["label"]] if net else []
+        if place.device_id_unsaved():
+            parts.append("기기 ID 저장 실패")
         if bad:
             first = bad[0]
             parts.append(f"인쇄 문제: {first['printer']} — {first['problem']}" + (f" 외 {len(bad) - 1}대" if len(bad) > 1 else ""))

@@ -115,6 +115,21 @@ class AllowExternalTest(unittest.TestCase):
         self.assertEqual(UvicornServer().host, "127.0.0.1")
 
 
+class SaveResultTest(unittest.TestCase):
+    def test_last_save_ok_follows_the_disk(self):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(path)
+        config = Config(path)
+        config.set("a", 1)
+        self.assertTrue(config.last_save_ok)
+        with mock.patch.object(config_mod.safefile, "new_temp", side_effect=OSError("막힘")), \
+                self.assertLogs("app.config", "WARNING"):
+            config.set("b", 2)
+        self.assertFalse(config.last_save_ok)
+        os.remove(path)
+
+
 class FixedPlaceTest(unittest.TestCase):
     """설정은 exe 가 어디 있든 고정 자리(%LOCALAPPDATA%\\CoreDotPrinter)에 — 현장 2026-10-27: 다운로드 폴더에서 켠 exe 를 바탕 화면으로
     옮기자 주소 · 자동 실행 · 프린터 줄이 풀렸다 (설정은 다운로드 폴더의 config.json 에 남아 있었다)."""

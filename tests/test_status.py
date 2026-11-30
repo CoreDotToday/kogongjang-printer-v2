@@ -29,6 +29,19 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual(place.device_id(cfg), first)          # 다시 켜도 같은 ID
         self.assertEqual(cfg.values[place.KEY_DEVICE], first)
 
+    def test_a_device_id_that_could_not_be_saved_is_warned(self):
+        class Unsaved(FakeConfig):
+            last_save_ok = False
+
+        with mock.patch.object(place, "_unsaved", False):
+            self.assertFalse(place.device_id_unsaved())
+            place.device_id(FakeConfig())                       # 저장됨 — 경고 없음
+            self.assertFalse(place.device_id_unsaved())
+            with self.assertLogs("app.place", "WARNING") as logs:
+                place.device_id(Unsaved())
+            self.assertIn("다음에 켤 때 새 ID", logs.output[0])
+            self.assertTrue(place.device_id_unsaved())
+
     def test_no_name_is_an_empty_string(self):
         self.assertEqual(place.site_name(FakeConfig()), "")
         self.assertEqual(place.site_name(FakeConfig({place.KEY_SITE: 3})), "")

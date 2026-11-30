@@ -7,12 +7,17 @@
 
 키오스크 사이트는 이 값을 `GET /status` 로 읽어 자기 가동 신호에 싣는다.
 """
+import logging
 import socket
 import uuid
+
+logger = logging.getLogger(__name__)
 
 KEY_SITE = "site_name"
 KEY_DEVICE = "device_id"
 MAX_NAME = 40
+
+_unsaved = False   # 이번에 만든 기기 ID 를 설정에 남기지 못했다 — 다음에 켜면 또 새 ID (1.0.2: 로그 · 화면에 경고)
 
 
 def clean_name(text):
@@ -30,12 +35,23 @@ def device_id(config):
     value = config.get(KEY_DEVICE, "")
     if isinstance(value, str) and value:
         return value
+    global _unsaved
     value = uuid.uuid4().hex[:12]
     try:
         config.set(KEY_DEVICE, value)
+        saved = getattr(config, "last_save_ok", True) is not False
     except Exception:
-        pass
+        saved = False
+    if not saved:
+        _unsaved = True
+        logger.warning("기기 ID(%s)를 설정에 저장하지 못했습니다 — 다음에 켤 때 새 ID 가 생겨 관리자 화면에 다른 PC 로 "
+                       "보일 수 있습니다 (설정 폴더에 쓸 수 있는지 확인)", value)
     return value
+
+
+def device_id_unsaved():
+    """이번 실행에서 만든 기기 ID 를 설정에 남기지 못했는지."""
+    return _unsaved
 
 
 def host_name():

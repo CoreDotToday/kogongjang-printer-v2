@@ -109,6 +109,8 @@ class Config:
         self.file, source = self._choose()
         #: 이번에 다른 자리에서 이어받은 설정 파일 (화면 로그에 한 줄) — 없으면 None
         self.imported = None
+        #: 마지막 저장이 디스크에 닿았는지 — 기기 ID 를 못 남기면 켤 때마다 새로 생긴다 (app/place.py 가 경고)
+        self.last_save_ok = True
         self._data = self._load(source)
         if not _same(source, self.file):
             if os.path.isfile(source):
@@ -182,12 +184,15 @@ class Config:
         """임시 파일에 쓴 뒤 os.replace — 전원 차단 중에도 반쯤 쓰인 파일이 남지 않는다.
         켜 둔 사이에 이 자리에 쓸 수 없게 되면 다른 자리(고정 자리 ↔ exe 옆)로 옮겨 저장한다 — 껐다 켜도 남게."""
         if self._write(self.file):
+            self.last_save_ok = True
             return
         for other in (self._fixed, self.path):
             if other and not _same(other, self.file) and self._write(other):
                 logger.warning("설정을 %s 에 저장할 수 없어 %s 에 저장합니다", self.file, other)
                 self.file = other
+                self.last_save_ok = True
                 return
+        self.last_save_ok = False
 
     def _write(self, target):
         tmp_path = None

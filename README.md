@@ -13,6 +13,37 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
 
 > 아래 2.x 시절 설명(중앙제어 · 보낼 줄 등)은 코어닷프린터에서 가져온 기록입니다 — 1.0.0 에서 중앙제어는 뺐습니다.
 
+### 1.0.3 — USB 용지 감지 · 카메라 자동 허용 · 창 렉
+
+- **USB 용지 감지가 윈도우에서 한 줄도 안 나오던 것** (`app/usbport.py`): 1.0.2 는 상태 요청(IOCTL_USBPRINT_GET_LPT_STATUS)을
+  동기 핸들로 보내 장치가 늦게 답하면 3초 시간 제한에 걸린 조회의 답을 버리고 `logger.debug` 로만 남겼다 — 늘 조금 늦는 장치면
+  [USB 상태] 줄이 영영 없다. 이제 겹친 I/O(`FILE_FLAG_OVERLAPPED`)로 보내 2.5초가 지나면 `CancelIoEx` 로 거두고 핸들을 닫는다
+  (조회 전체 8초). 예외 · 시간 초과는 처음 한 번 WARNING, 되풀이는 debug. kernel32 인자 형을 64비트에 맞게(DWORD 32비트 ·
+  HANDLE `c_void_p`), `GetLastError` 는 `use_last_error` 사본으로, 장치 경로는 `\\?\` 로 맞춘다 (cfgmgr32 가 이미 붙여 준다).
+- **`[USB 진단]` 줄** — 서버를 켠 뒤 프린터마다 한 번 [자세히 보기] · server.log 에. 용지 감지를 쓸 수 있는지 이 줄로 본다:
+
+  ```
+  [USB 진단] EPSON L8050 Series (2 복사): 포트 USB006 · USB 장치 찾음(\\?\USB#VID_04B8&PID_1331#… · EPSON L8050 Series) · 상태 0x18 (용지 있음 · 선택됨 · 오류 아님)
+  [USB 진단] …: 포트 USB006 · USB 장치 찾음(…) · 상태 읽기 실패 — 열기 오류 5(액세스 거부)
+  [USB 진단] …: 포트 USB006 · USB 장치 못 찾음 (꽂힌 USB 인쇄 장치 가운데 이 포트가 없음)
+  [USB 진단] …: 포트 USB006 · 조회 실패 — 8초 안에 끝나지 않음
+  [USB 진단] …: 포트 USB006 · 인쇄 중이라 묻지 않음 — 대기열이 비면 다시 봅니다
+  ```
+
+  기종은 같은 핸들로 IEEE 1284 DEVICE ID(IOCTL_USBPRINT_GET_1284_ID)를 물어 `MFG` · `MDL` 로 적는다. 엡손 L8050 실측(맥 pyusb):
+  평소 `0x18`, 용지만 빼면 그대로, 용지 없이 인쇄를 보내면 약 13초 뒤 `0x30`(용지 없음 + 오류) — 장이 프린터로 넘어가 윈도우
+  대기열이 비면 '쉬는 중' 으로 보고 읽어 문제로 올린다. 못 읽어도 인쇄에는 영향이 없다.
+- **카메라 자동 허용 — 크롬 정책** (`app/chromepolicy.py`): 윈도우 크롬은 전용 프로필 Preferences(1.0.1)만으로는 여전히 물었다.
+  [고급 설정] → [카메라 자동 허용 설정 (관리자 권한)] 을 누르면 UAC 로 권한을 받아 `reg.exe` 를 숨긴 창으로 한 번 돌려
+  `HKLM\SOFTWARE\Policies\Google\Chrome\VideoCaptureAllowedUrls` 의 비어 있는 번호에 키오스크 URL 의 origin
+  (`https://imaum-kiosk.chldo.ai`)을 넣는다. 있던 값은 그대로, 이미 있으면 권한을 묻지 않는다. 끝나면 다시 읽어 확인하고 [기록] 에
+  '카메라 자동 허용을 설정했습니다 — 키오스크 크롬을 다시 열면 적용됩니다' (거절 · 실패도 한 줄). 버튼 옆은 지금 origin 이
+  정책에 있는지(설정됨 / 안 됨 — 읽기는 권한 필요 없음). 키오스크 URL 을 바꾸면 다시 누른다. Preferences 방식은 그대로 둔다.
+- **창 크기 조절 렉** (`app/gui.py`): customtkinter 스크롤 막대는 그릴 때마다 `update_idletasks` 로 창 전체를 그 자리에서 다시
+  배치 · 그렸다 — 크기가 바뀔 때마다 불리므로 그 호출만 막는다. CTk 창의 `<Configure>` 는 창 자신일 때만, 탭 카드 · 탭 바탕 ·
+  스크롤 칸 틀의 다시 그리기와 스크롤 막대 보이기는 멈춘 뒤 120ms 에 한 번. 맥(Tk 9) 끌기 150걸음의 파이썬 콜백 시간:
+  기본 탭 9.8초 → 0.6초, [고급 설정] 편 12.8초 → 1.0초, [기록] 탭 1.2초 → 0.15초.
+
 ### 1.0.2 — 이름 · 폴더가 바뀌었습니다 (코어닷프린터 → 코끼리공장 프린터)
 
 새 PC 에는 이 프로그램만 깝니다. 1.0.2 부터 이름 · 폴더 · 등록 이름이 원래 코어닷프린터와 겹치지 않습니다.
@@ -39,7 +70,7 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
 - **자동 업데이트 잇기**: 새 판은 자산 `KogongjangPrinter*.exe` 를 먼저, 없으면 `CoreDotPrinter*.exe` 를 고른다. 이미 깔린 0.0.9 ~ 1.0.1 은
   `CoreDotPrinter*.exe` 만 찾으므로 1.0.2 이후 릴리스에는 같은 exe 를 두 이름으로 붙인다(CI). 교체는 지금 실행 중인 exe 자리 · 이름
   그대로라, 옛 이름(`CoreDotPrinter-1.0.1.exe`)으로 깔린 PC 는 파일 이름이 그대로여도 안은 새 판이다.
-- **USB 용지 상태 (`app/usbport.py` · `app/printwatch.py`)**: USB 프린터에 직접 용지 상태를 묻는다(IEEE 1284 상태 바이트, 10초마다 · 인쇄 중이 아닐 때만) — 기종에 따라 안 될 수 있다, 로그 `[USB 상태]` 줄로 확인 (용지 없음+오류면 문제 `용지가 없습니다 (프린터가 USB 로 알림)`, 용지 없음만이면 그 프린터에서 '용지 있음'을 본 뒤에만 문제 · 아니면 `usb_hint`). 읽던 프린터를 한두 번 못 읽은 것은 넘기고 잇달아 3번(30초) 못 읽어야 '읽지 못함' — 같은 용지 없음이 되풀이 찍히지 않게. 윈도우 대기열을 못 읽은 때는 포트를 열지 않는다.
+- **USB 용지 상태 (`app/usbport.py` · `app/printwatch.py`)** — 1.0.3 고침은 위 [1.0.3](#103--usb-용지-감지--카메라-자동-허용--창-렉): USB 프린터에 직접 용지 상태를 묻는다(IEEE 1284 상태 바이트, 10초마다 · 인쇄 중이 아닐 때만) — 기종에 따라 안 될 수 있다, 로그 `[USB 상태]` 줄로 확인 (용지 없음+오류면 문제 `용지가 없습니다 (프린터가 USB 로 알림)`, 용지 없음만이면 그 프린터에서 '용지 있음'을 본 뒤에만 문제 · 아니면 `usb_hint`). 읽던 프린터를 한두 번 못 읽은 것은 넘기고 잇달아 3번(30초) 못 읽어야 '읽지 못함' — 같은 용지 없음이 되풀이 찍히지 않게. 윈도우 대기열을 못 읽은 때는 포트를 열지 않는다.
 - **화면 정리 (`app/gui.py` · `app/events.py`)**: 탭은 [기본] · [기록] 둘. [템플릿] 탭은 뺐다(아이마음 · 장난감 키오스크는 템플릿을 안 쓴다 — `/templates` · `/print-template` · `/preview-template` API 는 그대로). [기록] 은 쉬운 한 줄(인쇄 받음 · 보냄 · 거절 · 중복, 프린터 문제 · 다시 정상, 인터넷, 키오스크 화면, 업데이트, 설정 저장 — 최근 200줄, 빨강 문제 · 초록 정상 복귀)이고 기술 기록은 [자세히 보기] · `server.log` 에만. [기본] 아래에 최근 3줄. 포트 · 외부 접속 · 원격 제어 · 밤 업데이트 시간 · 확대율 · 시작 옵션 · 설명 글은 [고급 설정] 안(기본 접힘, 편 상태는 설정 `gui_advanced_open`).
   창 높이는 처음 열 때 화면 작업 영역(작업 표시줄 뺀 자리)에 맞춰 870 에서 줄이고(1366×768 → 688, 1920×1080 · 125% → 785), 화면에 넉넉히
   들어가지 않으면 작업 영역 맨 위에 둔다. 최소 600 — 시작 버튼 · 하단 줄 · 최근 기록 3줄은 늘 보이고 [기본] 탭의 칸은 스크롤로 닿는다.
@@ -122,7 +153,8 @@ app/
   aliases.py           프린터 줄(별칭·프린터·속성) 정리·요청 해석·검증 — 순수 로직
   devmode.py           [win32] 프린터 드라이버 인쇄 설정(DEVMODE) 꺼내기·검증·적용·용지 조회 (ctypes). 헤더 해석은 순수 로직
   touch.py             터치 화면 보조 — 입력 칸 터치 시 Windows 터치 키보드 표시(ITipInvocation), 길게 누르기(오른쪽 클릭) 편집 메뉴
-  usbport.py           USB 프린터 포트의 실제 연결 여부 (cfgmgr32 PnP 조회 — 스풀러는 뽑힌 프린터도 '정상'으로 보고함)
+  usbport.py           USB 프린터 포트의 실제 연결 여부 (cfgmgr32 PnP 조회 — 스풀러는 뽑힌 프린터도 '정상'으로 보고함) · 상태 바이트 · [USB 진단]
+  chromepolicy.py      키오스크 크롬 카메라 자동 허용 — 크롬 정책 VideoCaptureAllowedUrls (관리자 권한, 1.0.3)
   autostart.py         [win32] HKCU Run 레지스트리 등록/해제, exe 경로 변경 시 자동 갱신
   kiosk.py             Chrome 키오스크 실행/종료 (전용 프로필 디렉토리, 남은 프로세스는 WMI 로 찾아 정리 — PowerShell 을 띄우지 않음)
   template.py          템플릿 JSON 로드·검증·저장·자산 탐색 (PIL 비의존 — WSL 테스트 가능)
@@ -369,7 +401,7 @@ CORS 안쪽). 예전엔 Starlette 가 가장 바깥에서 만든 500 에 CORS �
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"kogongjang-printer","version":"1.0.2"}` — `app` 은 1.0.1 까지 `"coredot-printer"` | |
+| GET | `/health` | `{"status":"ok","app":"kogongjang-printer","version":"1.0.3"}` — `app` 은 1.0.1 까지 `"coredot-printer"` | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true` — 처음 답 그대로에 지금 진행 상태 `progress` 를 더한다. 다시 켠 뒤에도 하루 동안 `{status:"queued",job_id:"pending-<열쇠>",duplicate:true,progress:"unknown"}` 처럼 분명히 1.0.2); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다. `back`(선택) = 뒷면 그림 — 앞 · 뒤를 한 작업 두 쪽으로 양면 (`duplex:true`). 중앙제어면 두 쪽짜리 TIFF 그대로 중앙으로 넘기고(2.10.13), 지시를 받은 PC 는 그 프린터가 양면을 못 하면 찍지 않고 실패로 돌려준다. `file` 은 PDF 도 된다 (2026-11-10) — 쪽마다 300dpi 그림으로, 두 쪽이면 1쪽 앞 · 2쪽 뒤의 양면 카드 (`back` 과 같다) | 400 프린터 없음/이미지 아님 · 양면 못 함(`X-Print-Reason: no-duplex`) · PDF 세 쪽 이상 · PDF 와 `back` 을 함께 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->
@@ -483,7 +515,9 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_aliases.py` | 프린터 줄 정리(형식 오류 무시, 첫 줄 유지)·요청 해석(별칭은 그 줄, 프린터 이름은 별칭 없는 줄 우선, 대소문자 무시)·검증(별칭 선택, 같은 프린터의 줄 이름 중복 · 실제 이름과 충돌, 다른 프린터끼리는 같은 별칭 — 2.10.11) |
 | `test_devmode.py` | 설정 덩어리 헤더 해석·일관성·드라이버 일치 검사·base64. Windows에서는 Microsoft Print to PDF로 꺼내기→방향 변경→적용 왕복 |
 | `test_touch.py` | 마우스 메시지가 터치에서 왔는지 판정(터치·펜·마우스 구분), 비Windows에서 무동작 |
-| `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류), USB 상태 바이트(가짜 CreateFile · DeviceIoControl — 열기 실패 · IOCTL 실패 → None, 핸들 닫기, 응답 없는 장치) |
+| `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류), USB 상태 바이트(가짜 kernel32 겹친 I/O — 열기 실패 · IOCTL 실패 → None + 오류 번호, 핸들 닫기, 답 없는 요청 취소, 1284 기종, 64비트 구조체 크기), 예외 · 시간 초과는 한 번만 WARNING |
+| `test_chromepolicy.py` | 카메라 정책 — origin 뽑기, 비어 있는 값 번호 고르기, 이미 있음 · 거절 · 실패, 가짜 winreg 로 읽기 |
+| `test_gui_resize.py` | 창 크기 조절 — 다시 그리기를 멈춘 뒤 한 번만, 창 자신의 Configure 만, 스크롤 막대 update_idletasks 막기 |
 | `test_netutil.py` | 내부 IP 폴백 |
 | `test_entry.py` | argv0 정규화, error.log 회전, 중복 실행 감지 (새 이름 · 옛 이름 둘 다) |
 | `test_migrate.py` | 1.0.2 옮겨 오기 — 옛 폴더 `CoreDotPrinter` 의 설정 · 인쇄 기록을 처음 한 번 복사, 옛 폴더는 그대로 |

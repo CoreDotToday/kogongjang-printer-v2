@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""API 의 지킴 (1.0.2) — /shutdown · /close-kiosk 를 같은 PC 의 웹 페이지가 부르지 못하게.
+"""API 의 지킴 (1.0.2) — /shutdown · /close-kiosk 를 같은 PC 의 웹 페이지가 부르지 못하게, 처리 중 예외(500)에도 CORS 헤더.
 TestClient(httpx) 없이 ASGI 로 바로 부른다 (CI 는 requirements.txt 만 깐다)."""
 import asyncio
 import json
@@ -97,6 +97,23 @@ class ShutdownGuardTest(unittest.TestCase):
         self.assertEqual(status, 200)
         status, _, _ = call("OPTIONS", "/shutdown", [("Origin", SITE), ("Access-Control-Request-Method", "POST")])
         self.assertEqual(status, 200)
+
+
+class ErrorCorsTest(unittest.TestCase):
+    """처리 중 예외(500)에도 CORS 헤더 — 사이트가 '연결 못 함' 이 아니라 실제 오류를 본다."""
+
+    def test_an_unexpected_error_is_a_500_the_site_can_read(self):
+        with mock.patch.object(api.watch, "report", side_effect=RuntimeError("대기열을 읽지 못함")), \
+                self.assertLogs("app.api", "ERROR"):
+            status, headers, body = call("GET", "/status", [("Origin", SITE)])
+        self.assertEqual(status, 500)
+        self.assertEqual(headers.get("access-control-allow-origin"), "*")
+        self.assertIn("대기열을 읽지 못함", json.loads(body)["detail"])
+
+    def test_http_errors_are_unchanged(self):
+        status, headers, _ = call("POST", "/shutdown", [("Origin", SITE)], client=("10.0.0.9", 1))
+        self.assertEqual(status, 403)
+        self.assertEqual(headers.get("access-control-allow-origin"), "*")
 
 
 if __name__ == "__main__":

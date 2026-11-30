@@ -167,6 +167,38 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
 api = FastAPI(title="코끼리공장 프린터 API")
 
 
+class CatchErrors:
+    """처리 중 예외를 CORS 안쪽에서 500 JSON 으로 바꾼다 (1.0.2).
+
+    Starlette 는 처리하지 못한 예외를 가장 바깥(ServerErrorMiddleware)에서 500 으로 바꾸는데, 그 답은 CORS 를 거치지 않아
+    Access-Control-Allow-Origin 이 없다 — 다른 출처인 키오스크 사이트에는 '연결 못 함'(TypeError: Failed to fetch)으로만 보였다.
+    이 미들웨어는 CORS 안쪽에 두어(먼저 add_middleware) 500 에도 CORS 헤더가 붙는다. 답을 보내기 시작한 뒤의 예외는 그대로 올린다."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = False
+
+        async def watch_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, watch_send)
+        except Exception as e:
+            if started:
+                raise
+            logger.exception("요청 처리 중 오류 — %s %s", scope.get("method"), scope.get("path"))
+            response = JSONResponse(status_code=500,
+                                    content={"detail": f"프린터 앱 안에서 오류가 났습니다 ({type(e).__name__}: {e})"})
+            await response(scope, receive, send)
+
+
 #: 같은 PC 의 웹 페이지가 부르면 안 되는 주소 — PC 끄기 · 키오스크 닫기 (원격 제어가 꺼져 있을 때)
 GUARDED_PATHS = ("/shutdown", "/close-kiosk")
 #: 원격 제어가 꺼져 있을 때 Origin 이 있는 요청은 이 헤더가 있어야 받는다. 이 두 주소의 CORS 사전 요청은 거절하므로(GuardPreflight)
@@ -189,7 +221,8 @@ class GuardPreflight:
         return await self.app(scope, receive, send)
 
 
-# 미들웨어는 나중에 넣은 것이 바깥 — GuardPreflight → CORS → 라우터
+# 미들웨어는 나중에 넣은 것이 바깥 — GuardPreflight → CORS → CatchErrors → 라우터 (가장 바깥은 Starlette 의 ServerErrorMiddleware)
+api.add_middleware(CatchErrors)
 api.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

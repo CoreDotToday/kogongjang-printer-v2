@@ -362,6 +362,8 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 ## 4. API
 
 기본 주소 `http://localhost:8000`. Swagger UI는 `/docs`. CORS는 `*` (키오스크 웹앱 접근용).
+처리 중 예기치 못한 예외도 500 `{"detail":"프린터 앱 안에서 오류가 났습니다 (…)"}` 에 CORS 헤더를 붙여 돌려준다 (1.0.2, `api.CatchErrors` —
+CORS 안쪽). 예전엔 Starlette 가 가장 바깥에서 만든 500 에 CORS 헤더가 없어 사이트에는 '연결 못 함' 으로만 보였다.
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
@@ -467,7 +469,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 |---|---|
 | `test_config.py` | 기본값·영속화·손상 파일·포트 검증·원자 저장 · 외부 접속 기본 끔(1.0.2) |
 | `test_updater.py` · `test_swap_script.py` | 새 판 확인 · 받기 · 지문 · 켤 때 교체 판단 · 밤 시간대(자정 넘김 · 빈 값 끔 · 조건 · 기록) · `/status` update 칸 · 1시간 확인 · [지금 바꾸기] · 교체 스크립트 |
-| `test_api_guard.py` | `/shutdown` · `/close-kiosk` — 웹 페이지(`Origin`) 거절 · 사전 요청 거절 · 프로그램은 그대로 (ASGI 로 바로 부름) |
+| `test_api_guard.py` | `/shutdown` · `/close-kiosk` — 웹 페이지(`Origin`) 거절 · 사전 요청 거절 · 프로그램은 그대로 · 처리 중 예외 500 에도 CORS 헤더 (ASGI 로 바로 부름) |
 | `test_print_answers.py` | 받지 않은 장(400)도 실패로 세기 · `last_reject` · by-key 지금 상태 · 다시 켠 뒤 `duplicate` |
 | `test_gui_update.py` | 화면의 [업데이트 확인] · [지금 바꾸기] (창은 띄우지 않음) |
 | `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain·작업별 드라이버 설정 전달 |

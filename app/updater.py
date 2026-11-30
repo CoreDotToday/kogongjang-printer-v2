@@ -124,11 +124,31 @@ def download(asset, dest, opener=urllib.request.urlopen):
     return dest
 
 
+WAIT_LIMIT = 60   # 교체 스크립트가 옛 프로그램이 끝나길 기다리는 최대 횟수(약 1초씩) — 넘으면 강제로 끈다
+
+
 def swap_script(exe, downloaded, pids, log_path):
-    """교체 스크립트(.cmd) 내용. pids 가 모두 끝나길 기다린 뒤 바꾸고 다시 켠다. 실패하면 .bak 을 되돌리고 옛 판을 켠다."""
+    """교체 스크립트(.cmd) 내용. pids 가 모두 끝나길 기다린 뒤 바꾸고 다시 켠다. 실패하면 .bak 을 되돌리고 옛 판을 켠다.
+
+    2026-11-30 현장(0.0.9 → 1.0.0)에서 `tasklist | find` 가 끝나지 않아 교체가 멈췄다(빈 'find' 창만 떠 있음).
+    그래서 ① 파이프 대신 파일로 받아 findstr 로 보고, ② 기다림에 상한(WAIT_LIMIT)을 두어 넘으면 강제로 끄고 넘어가며,
+    ③ 1초 쉬기는 콘솔 입력이 필요 없는 ping 으로 한다(timeout 은 콘솔이 없으면 바로 실패한다). 스크립트는 숨긴 콘솔에서 돈다
+    (apply_if_idle — 예전 DETACHED_PROCESS 는 tasklist · find 마다 새 콘솔 창을 띄웠다)."""
     bak = exe + ".bak"
     waits = "\r\n".join(
-        f':wait{i}\r\ntasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait{i})'
+        f':wait{i}\r\n'
+        f'tasklist /FI "PID eq {pid}" /NH /FO CSV > "%PIDS%" 2>nul\r\n'
+        f'findstr /C:"\\"{pid}\\"" "%PIDS%" >nul 2>&1 || goto waited{i}\r\n'
+        f'set /a W+=1\r\n'
+        f'if %W% GEQ {WAIT_LIMIT} (\r\n'
+        f'  echo [%date% %time%] {pid} 이 끝나지 않아 강제로 끕니다 >> "%LOG%"\r\n'
+        f'  taskkill /F /PID {pid} >nul 2>&1\r\n'
+        f'  ping -n 3 127.0.0.1 >nul\r\n'
+        f'  goto waited{i}\r\n'
+        f')\r\n'
+        f'ping -n 2 127.0.0.1 >nul\r\n'
+        f'goto wait{i}\r\n'
+        f':waited{i}'
         for i, pid in enumerate(pids))
     return "\r\n".join([
         "@echo off",
@@ -137,8 +157,11 @@ def swap_script(exe, downloaded, pids, log_path):
         f'set "NEW={downloaded}"',
         f'set "BAK={bak}"',
         f'set "LOG={log_path}"',
+        f'set "PIDS={log_path}.pids"',
+        "set /a W=0",
         "echo [%date% %time%] 업데이트 시작 >> \"%LOG%\"",
         waits,
+        "echo [%date% %time%] 옛 프로그램이 끝났습니다 >> \"%LOG%\"",
         "set /a TRIES=0",
         ":swap",
         'if exist "%BAK%" del /f /q "%BAK%" >nul 2>&1',
@@ -150,7 +173,7 @@ def swap_script(exe, downloaded, pids, log_path):
         ":retry",
         "set /a TRIES+=1",
         "if %TRIES% GEQ 30 goto fail",
-        "timeout /t 1 /nobreak >nul",
+        "ping -n 2 127.0.0.1 >nul",
         "goto swap",
         ":restore",
         'move /y "%BAK%" "%EXE%" >nul 2>&1',
@@ -158,6 +181,7 @@ def swap_script(exe, downloaded, pids, log_path):
         "echo [%date% %time%] 교체 실패 — 옛 판을 다시 켭니다 >> \"%LOG%\"",
         'start "" "%EXE%"',
         ":end",
+        'del /f /q "%PIDS%" >nul 2>&1',
         '(goto) 2>nul & del "%~f0"',
         "",
     ])
@@ -227,7 +251,9 @@ class Updater:
         script = os.path.join(tempfile.gettempdir(), f"CoreDotPrinter-update-{os.getpid()}.cmd")
         with open(script, "w", encoding="utf-8", newline="") as f:
             f.write(swap_script(self.exe, self.ready["path"], pids, log_path))
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        # 숨긴 콘솔 하나에서 돈다 — DETACHED_PROCESS 를 같이 주면 CREATE_NO_WINDOW 가 무시되어 콘솔이 없고,
+        # 스크립트가 부르는 tasklist · findstr · ping 이 저마다 새 창을 띄운다(2026-11-30 현장).
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(["cmd.exe", "/c", script], creationflags=flags, close_fds=True)
         logger.warning("[업데이트] %s 로 바꾸려고 프로그램을 다시 켭니다", self.ready["tag"])
         self.quit_app()

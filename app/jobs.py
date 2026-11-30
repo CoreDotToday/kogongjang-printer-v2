@@ -86,6 +86,16 @@ class PrintJobQueue:
         with self._lock:
             return sum(1 for j in self._jobs.values() if j["status"] in (QUEUED, PRINTING))
 
+    def wait_idle(self, timeout, poll=0.1):
+        """끝나지 않은 장이 없을 때까지 기다린다 (최대 timeout 초). 비었으면 True.
+        업데이트로 끌 때 — 서버를 멈춘 뒤, 그 사이 받은 장이 윈도우로 넘어가기 전에 drain 으로 버려지지 않게."""
+        deadline = time.monotonic() + timeout
+        while self.active():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
+        return True
+
     def busy(self):
         """윈도우로 넘기는 중인 장 [(프린터, 넘기기 시작한 뒤 지난 초)] — 이게 오래 걸리면 스풀러가 막힌 것이다."""
         now = time.monotonic()

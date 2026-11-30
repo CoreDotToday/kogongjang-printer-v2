@@ -200,6 +200,14 @@ class LegacyProfileTest(unittest.TestCase):
             self.assertFalse(kiosk.kiosk_running())
             self.assertTrue(kiosk.kiosk_running(kiosk.LEGACY_PROFILE_DIR_NAME))
 
+    def test_running_is_unknown_when_wmi_fails(self):
+        """WMI 를 못 읽으면 None — 화면 지켜보기가 '키오스크 화면이 닫혔습니다' 로 잘못 적지 않게 (거짓처럼 쓰여 다른 곳은 그대로)."""
+        with mock.patch.object(kiosk, "_kiosk_chrome_pids", side_effect=OSError("RPC 서버를 사용할 수 없습니다")), \
+                mock.patch.object(kiosk.os, "name", "nt"):
+            self.assertIsNone(kiosk.kiosk_running())
+        with mock.patch.object(kiosk.os, "name", "posix"):
+            self.assertIs(kiosk.kiosk_running(), False)
+
 
 @unittest.skipUnless(os.name == "nt", "Windows 전용 — WMI")
 class KillByProfileDirTest(unittest.TestCase):

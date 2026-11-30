@@ -119,6 +119,21 @@ class PrintJobQueueTest(unittest.TestCase):
             self.assertFalse(os.path.exists(path))
         self.assertEqual(q.drain(), 0)   # 비어 있으면 0
 
+    def test_wait_idle_waits_for_the_worker_and_gives_up_at_the_limit(self):
+        """업데이트로 끌 때 — 서버를 멈춘 뒤 받아 둔 장이 윈도우로 넘어갈 때까지 기다린다 (drain 이 버리지 않게)."""
+        import threading
+        gate = threading.Event()
+        printed = []
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: gate.wait(5) and printed.append(printer))
+        self.assertTrue(q.wait_idle(0))                      # 비어 있으면 바로
+        q.submit(make_temp_file(), "P1")
+        q.start()
+        self.assertFalse(q.wait_idle(0.2, poll=0.02))        # 넘기는 중 — 상한까지
+        gate.set()
+        self.assertTrue(q.wait_idle(5, poll=0.02))
+        self.assertEqual(printed, ["P1"])
+        self.assertEqual(q.drain(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

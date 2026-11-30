@@ -294,6 +294,16 @@ class BootSwapTest(unittest.TestCase):
         self.assertIsNone(got)
         popen.assert_not_called()
 
+    def test_no_swap_when_the_try_count_cannot_be_written(self):
+        """켤 때 바꾸려 한 횟수를 못 남기면 바꾸지 않는다 — 교체가 계속 실패하는 PC 에서 켤 때마다 끝없이 되풀이하지 않게."""
+        self.stage("v9.0.0")
+        with mock.patch.object(updater, "write_pending", return_value=False), \
+                self.assertLogs("app.updater", "WARNING") as logs:
+            got, popen = self.boot()
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.assertIn("횟수를 남기지 못해", logs.output[-1])
+
     def test_off_means_nothing(self):
         self.stage("v9.0.0")
         got, popen = self.boot(enabled=False)

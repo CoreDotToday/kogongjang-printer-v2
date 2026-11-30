@@ -250,6 +250,7 @@ def read_pending(exe):
 
 
 def write_pending(exe, asset, boot_tries=0):
+    """받아 둔 판의 기록을 남긴다. 남겼으면 True."""
     data = {"tag": asset["tag"], "sha256": asset["sha256"].lower(), "size": int(asset.get("size") or 0),
             "name": asset.get("name") or "", "boot_tries": int(boot_tries)}
     path = pending_path(exe)
@@ -257,8 +258,10 @@ def write_pending(exe, asset, boot_tries=0):
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(path + ".tmp", path)
+        return True
     except OSError as e:
         logger.warning("[업데이트] 받아 둔 판의 기록을 남기지 못했습니다 — 켤 때 바꾸지 못합니다: %s", e)
+        return False
 
 
 def discard_pending(exe):
@@ -331,7 +334,10 @@ def apply_on_boot(config, exe=None, argv=None, enabled=None):
         logger.warning("[업데이트] 켤 때 %s 로 %d번 바꾸지 못해 더 하지 않습니다 — 화면의 [지금 바꾸기] 로 다시 해 보세요",
                        ready["tag"], tries)
         return None
-    write_pending(exe, ready, tries + 1)
+    if not write_pending(exe, ready, tries + 1):
+        # 횟수를 못 남기면 바꾸다 실패할 때 켤 때마다 끝없이 되풀이한다 (교체 실패 → 옛 판 켬 → 또 교체) — 이번엔 하지 않는다
+        logger.warning("[업데이트] 켤 때 바꾸려 한 횟수를 남기지 못해 %s 로 바꾸지 않습니다", ready["tag"])
+        return None
     launch_swap(exe, ready["path"])
     logger.warning("[업데이트] 켤 때 받아 둔 %s 로 바꿉니다", ready["tag"])
     return ready["tag"]

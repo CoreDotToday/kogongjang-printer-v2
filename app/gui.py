@@ -51,6 +51,7 @@ KIOSK_WATCH_GRACE_SEC = 15.0  # 연 뒤 이만큼은 보지 않는다 — 크롬
 FEED_COLORS = {events.INFO: theme.INK, events.OK: theme.OK, events.WARN: theme.WARN, events.BAD: theme.BAD}
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
+UPDATE_QUIT_WAIT_SEC = 20     # 업데이트로 끌 때 서버를 멈춘 뒤 받아 둔 장이 윈도우로 넘어가기를 기다리는 상한 (교체 스크립트는 60초까지 기다린다)
 SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
 
 MAX_KIOSK_ARG_ROWS = 5        # 키오스크 시작 옵션 입력 칸 최대 수
@@ -1924,7 +1925,8 @@ class PrinterAPILauncher:
             def worker():
                 try:
                     running = kiosk.kiosk_running()
-                    if self._kiosk_opened_at == opened:   # 보는 사이 새로 열었으면 이번 결과는 버린다
+                    # 못 봤으면(None — WMI 실패) 적지 않는다. 보는 사이 새로 열었으면 이번 결과는 버린다
+                    if running is not None and self._kiosk_opened_at == opened:
                         events.kiosk_state(running)
                 except Exception as e:
                     logger.debug("키오스크 화면 확인 실패: %s", e)
@@ -2045,6 +2047,9 @@ class PrinterAPILauncher:
         updater_obj = getattr(self, "updater", None)
         if updater_obj is not None:
             updater_obj.stop()
+        if getattr(self, "_quit_for_update", False) and not jobs.wait_idle(UPDATE_QUIT_WAIT_SEC):
+            # [지금 바꾸기] 는 대기열이 빈 것을 보고 시작하지만, 서버를 멈추기 전 그 사이에 받은 장이 있을 수 있다 — 윈도우로 넘길 때까지 기다린다
+            logger.warning("업데이트로 끄기 전 인쇄가 %d초 안에 끝나지 않았습니다", UPDATE_QUIT_WAIT_SEC)
         cancelled = jobs.drain()   # 아직 시작 안 한 인쇄의 임시 파일 정리 (워커는 데몬이라 그냥 죽음)
         if cancelled:
             logger.warning("종료로 취소된 대기 인쇄 작업: %d건", cancelled)

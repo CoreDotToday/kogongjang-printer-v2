@@ -301,14 +301,16 @@ def open_kiosk(url, zoom=100, extra_args=""):
 
 
 def kiosk_running(marker=None):
-    """이 프로그램이 연 키오스크 크롬(전용 프로필)이 떠 있는지. 윈도우가 아니거나 못 보면 False.
-    marker: 다른 프로필 이름으로 볼 때 (LEGACY_PROFILE_DIR_NAME — 1.0.1 까지의 창)."""
+    """이 프로그램이 연 키오스크 크롬(전용 프로필)이 떠 있는지. 윈도우가 아니면 False, WMI 를 못 읽으면 None (모름 — 거짓처럼 쓰인다).
+    marker: 다른 프로필 이름으로 볼 때 (LEGACY_PROFILE_DIR_NAME — 1.0.1 까지의 창).
+    None 을 따로 두는 까닭: 화면 지켜보기(gui._watch_kiosk)가 WMI 한 번 실패를 '닫혔습니다' 로 적지 않게."""
     if os.name != "nt":
         return False
     try:
         return bool(_kiosk_chrome_pids(marker))
-    except Exception:
-        return False
+    except Exception as e:
+        logger.debug("키오스크 크롬을 찾지 못했습니다: %s", e)
+        return None
 
 
 def close_legacy_kiosk():

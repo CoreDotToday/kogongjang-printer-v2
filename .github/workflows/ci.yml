@@ -32,9 +32,13 @@ jobs:
       - name: Import smoke (win32 모듈 포함 전체 import)
         run: python -c "import app.api, app.gui, app.printing, app.autostart; print('import ok')"
 
+  # main 에 올릴 때도 빌드한다 — 컴파일 캐시를 main 몫으로 데워 두려고(2026-11-30).
+  # GitHub Actions 캐시는 태그끼리 나눠 쓰지 못하고 main(기본 가지) 것만 모두가 꺼내 쓴다. 예전엔 태그에서만 빌드해서
+  # 캐시가 v1.0.0 · v1.0.1 … 태그마다 따로 남고 다음 태그가 못 써, 늘 C 파일 760여 개를 처음부터 컴파일했다(약 31분).
+  # 이제 main 빌드가 남긴 캐시를 태그 빌드가 꺼내 쓰므로 바뀐 코드만 다시 컴파일한다. main 빌드는 릴리스를 만들지 않는다.
   build:
     needs: test
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     permissions:
       contents: write     # 릴리스 만들기 · 자산 붙이기
@@ -48,6 +52,8 @@ jobs:
       # Nuitka 컴파일 캐시(clcache 오브젝트·다운로드물) 보존 — 러너는 매번 새 머신이라
       # 이게 없으면 C 파일 600여 개를 매번 처음부터 컴파일한다 (약 41분).
       # key에 sha를 넣어 빌드마다 새 캐시를 저장하고, restore-keys로 가장 가까운 이전 캐시를 받는다.
+      # 태그 빌드는 같은 커밋의 main 빌드 캐시(같은 key)를 그대로 받으므로 거의 컴파일하지 않는다 — 릴리스는 main 에 올린 뒤
+      # 그 빌드가 끝나고 태그를 올리면 가장 빠르다.
       - name: Nuitka cache
         uses: actions/cache@v6
         with:

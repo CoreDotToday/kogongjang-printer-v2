@@ -375,8 +375,8 @@ CORS 안쪽). 예전엔 Starlette 가 가장 바깥에서 만든 500 에 CORS �
 | GET | `/status` | 관리자 화면(지역별)이 읽는 이 PC 의 상태 — `site{name,device_id,host}` · `network` · `printers[{printer,state,detail,queued,stalled_seconds,stuck,ok,problem,usb_status,usb_hint}]` (`usb_status` = USB 상태 바이트 원래 값 · 못 읽으면 null, 1.0.2) · `prints[{date,sent,failed}]`(90일, `failed` 에 받지 않은(400) 장도 센다 — 1.0.2) · **`last_reject`** `{at:ISO,reason}` 또는 `null` (마지막으로 받지 않은 장, 다시 켜면 null) · **`update`** `{version:"1.0.2", latest:"v1.0.3"\|null (마지막으로 본 공개 최신 판 — 지금과 같을 수도), ready:"v1.0.3"\|null (받아 두고 확인을 마친 판), downloading:bool, status:"한 줄", checked_at:ISO\|null (마지막으로 확인에 성공한 때)}` · `ok` · `checked_at`(유닉스 초). 막힘 글(`problem`)은 고정 — 얼마나는 `stalled_seconds` | |
 | GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}`. `central-<번호>` 는 중앙 작업(`print_no`, `central_status` 추가) | 404 · 502 (중앙에 닿지 않음) |
 | GET | `/templates` | `{"templates":[{id,name,size,dpi,orientation,params:[{param,type,required}]}],"count"}` | |
-| POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·URL·data URI ≤20MB) | 400/404/413/503 |
-| GET | `/preview-template` | 쿼리 `template`, `dpi`(72~300, 기본 150), 파라미터 → PNG | 400/404 |
+| POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·data URI ≤20MB — http(s) URL 은 설정 `template_remote_images: true` 일 때만, 1.0.2) | 400/404/413/503 |
+| GET | `/preview-template` | 쿼리 `template`, `dpi`(72~300, 기본 150), 파라미터(이미지는 data URI · 켰을 때만 URL) → PNG | 400/404 |
 | POST | `/close-kiosk` | `{status:"closed"\|"no_process"\|"error"}` | 403 (원격 제어 꺼짐 + 비루프백, 또는 원격 제어 꺼짐 + 웹 페이지 — `Origin` 이 있는데 `X-Kogongjang: 1` 이 없음, 1.0.2) |
 | POST | `/shutdown` | 5초 뒤 Windows 종료 | 403 (동일) |
 
@@ -399,6 +399,7 @@ CORS 안쪽). 예전엔 Starlette 가 가장 바깥에서 만든 500 에 CORS �
 | `update_window` | str | `"22:00-05:00"` | 받아 둔 새 판을 밤에 저절로 바꾸는 시간대 (PC 시계, 자정 넘김 가능, 인쇄 대기열이 비고 마지막 인쇄 뒤 10분일 때). `""` 이면 끔. [고급 설정] 에서 고친다 |
 | `update_repo` | str | `CoreDotToday/kogongjang-printer-v2` | 새 판을 볼 공개 릴리스 저장소 |
 | `allow_remote_control` | bool | false | 다른 기기의 `/shutdown`·`/close-kiosk` 허용. 요청마다 읽음 |
+| `template_remote_images` | bool | false | 템플릿 이미지 파라미터의 http(s) URL 을 이 PC 가 받아 오기 (1.0.2 부터 기본 끔 — SSRF). 요청마다 읽음 |
 | `kiosk_url`, `saved_urls` | str, list | - | 키오스크 URL과 저장 목록 |
 | `kiosk_auto_open` | bool | false | 서버 시작 시 Chrome 자동 열기 |
 | `kiosk_zoom` | int | 100 | 50~300, `--force-device-scale-factor` |
@@ -451,7 +452,9 @@ CORS 안쪽). 예전엔 Starlette 가 가장 바깥에서 만든 500 에 CORS �
   CORS 보다 바깥(`api.GuardPreflight`)에서 403 이라 브라우저 페이지는 그 헤더를 붙일 수 없다. curl · 스크립트처럼 `Origin` 없이 보내는
   같은 PC 의 프로그램은 그대로 된다. 키오스크 사이트(아이마음 · 장난감)는 이 두 주소를 부르지 않는다. 원격 제어를 켜면 예전처럼 다 받는다
 - **CORS `*`.** 키오스크 웹앱이 어떤 오리진에서든 호출할 수 있어야 함
-- **원격 이미지 URL의 사설 IP 차단 없음.** 행사장 LAN의 이미지 서버가 정상 사용처. 크기 상한(20MB)만 둠
+- **템플릿 이미지의 http(s) URL 은 기본 거절 (1.0.2).** 이 PC 가 대신 받아 오므로 아무 요청이 같은 망 · 이 PC 안의 주소(공유기 관리 화면 ·
+  127.0.0.1 의 다른 서비스)를 두드리게 할 수 있었다(SSRF). 파일 업로드 · data URI 만 받는다. 설정 `template_remote_images: true` 로 켜면
+  예전처럼 받아 온다 — 그때는 사설 IP 를 막지 않는다(행사장 LAN 의 이미지 서버가 정상 사용처). 크기 상한(20MB)
 - 상한: 업로드 50MB, 대기열 20건, 미리보기 300dpi
 - 실행 파일에 `pywin32` 등 Windows 전용 모듈이 묶이므로 WSL에서는 `app.api`·`app.gui`를 import할 수 없음
 
@@ -473,7 +476,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_print_answers.py` | 받지 않은 장(400)도 실패로 세기 · `last_reject` · by-key 지금 상태 · 다시 켠 뒤 `duplicate` |
 | `test_gui_update.py` | 화면의 [업데이트 확인] · [지금 바꾸기] (창은 띄우지 않음) |
 | `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain·작업별 드라이버 설정 전달 |
-| `test_template.py` | 스키마 검증·기본값·data/ 우선·경로 조작 방지·저장 라운드트립 |
+| `test_template.py` | 스키마 검증·기본값·data/ 우선·경로 조작 방지·저장 라운드트립 · 이미지 URL 기본 거절(설정으로 켬) |
 | `test_kiosk.py` | subprocess mock — 재실행 시 이전 핸들 종료, 죽은 핸들에도 프로필 정리 (WMI 결과는 가짜, Windows 에선 진짜 WMI 조회도 — 다른 프로그램은 띄우지 않음) |
 | `test_aliases.py` | 프린터 줄 정리(형식 오류 무시, 첫 줄 유지)·요청 해석(별칭은 그 줄, 프린터 이름은 별칭 없는 줄 우선, 대소문자 무시)·검증(별칭 선택, 같은 프린터의 줄 이름 중복 · 실제 이름과 충돌, 다른 프린터끼리는 같은 별칭 — 2.10.11) |
 | `test_devmode.py` | 설정 덩어리 헤더 해석·일관성·드라이버 일치 검사·base64. Windows에서는 Microsoft Print to PDF로 꺼내기→방향 변경→적용 왕복 |

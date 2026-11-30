@@ -16,6 +16,9 @@ from .template import (
 logger = logging.getLogger(__name__)
 
 IMAGE_FETCH_TIMEOUT = 5.0
+#: 템플릿 이미지 파라미터로 http(s) 주소를 받아 이 PC 가 대신 받아 올지 — 기본 끔 (1.0.2). 켜면 예전처럼 (행사장 LAN 이미지 서버 등).
+#: 끄면 아무 요청이 이 PC 를 시켜 같은 망 · 이 PC 안의 주소(공유기 관리 화면 · 127.0.0.1 의 다른 서비스)를 대신 두드리게 할 수 없다 (SSRF)
+KEY_REMOTE_IMAGES = "template_remote_images"
 MAX_IMAGE_BYTES = 20 * 1024 * 1024   # 이미지 파라미터(업로드·URL·data URI) 최대 크기
 _URL_RE = re.compile(r"^https?://", re.I)
 _DATA_URI_RE = re.compile(r"^data:image/[^;]+;base64,", re.I)
@@ -29,11 +32,21 @@ def _read_limited(resp, limit):
     return data
 
 
+def remote_images_allowed():
+    """설정 template_remote_images 가 true 일 때만 http(s) 이미지 주소를 받아 온다."""
+    from .config import get_config   # 조판 시험이 설정 파일 없이도 돌게 — 부를 때 읽는다
+
+    try:
+        return get_config().get(KEY_REMOTE_IMAGES, False) is True
+    except Exception:
+        return False
+
+
 def _load_image_param(value, param):
-    """bytes(업로드) | http(s) URL | data:image;base64 URI → RGBA 이미지.
+    """bytes(업로드) | data:image;base64 URI | (설정 template_remote_images 가 켜졌을 때만) http(s) URL → RGBA 이미지.
 
     휴대폰 사진은 회전 정보가 EXIF에만 있으므로 exif_transpose로 실제 방향을 맞춘다.
-    (주의: 사설 IP 차단은 하지 않는다 — 행사장 LAN의 이미지 서버가 정상 사용처이기 때문)
+    http(s) 주소는 기본으로 거절한다 (1.0.2 — 이 PC 가 대신 받아 오는 SSRF). 켜면 사설 IP 도 막지 않는다 — 행사장 LAN 의 이미지 서버.
     """
     if isinstance(value, bytes):
         data = value
@@ -43,6 +56,10 @@ def _load_image_param(value, param):
         except Exception:
             raise TemplateParamError(f"base64 디코드 실패: {param}")
     elif isinstance(value, str) and _URL_RE.match(value):
+        if not remote_images_allowed():
+            raise TemplateParamError(
+                f"이미지 주소(http · https)는 받지 않습니다 ({param}) — 파일로 올리거나 data:image URI 로 보내세요 "
+                f"(이 PC 가 바깥 주소를 대신 받아 오게 하려면 설정 {KEY_REMOTE_IMAGES}: true)")
         try:
             with urllib.request.urlopen(value, timeout=IMAGE_FETCH_TIMEOUT) as resp:
                 data = _read_limited(resp, MAX_IMAGE_BYTES)
@@ -51,7 +68,7 @@ def _load_image_param(value, param):
         except Exception as e:
             raise TemplateParamError(f"이미지 URL 다운로드 실패 ({param}): {e}")
     else:
-        raise TemplateParamError(f"이미지 파라미터는 파일 업로드, http(s) URL 또는 data URI여야 합니다: {param}")
+        raise TemplateParamError(f"이미지 파라미터는 파일 업로드 또는 data URI여야 합니다: {param}")
     if len(data) > MAX_IMAGE_BYTES:
         raise TemplateParamError(f"이미지가 너무 큽니다 ({param}, 최대 {MAX_IMAGE_BYTES // (1024 * 1024)}MB)")
     try:

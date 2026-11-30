@@ -815,7 +815,7 @@ def _load_template_or_http_error(name):
 @api.post("/print-template")
 async def print_template(request: Request):
     """템플릿 조판 인쇄. multipart/form-data:
-    template(필수)·printer(선택, 프린터 이름 또는 용도별 별칭)·요소 파라미터(텍스트/QR=문자열, 이미지=파일 또는 URL/base64)"""
+    template(필수)·printer(선택, 프린터 이름 또는 용도별 별칭)·요소 파라미터(텍스트/QR=문자열, 이미지=파일 또는 data URI — http(s) URL 은 설정 template_remote_images 를 켰을 때만)"""
     form = await request.form()
 
     template_name = form.get("template")
@@ -862,7 +862,7 @@ async def print_template(request: Request):
 @api.get("/preview-template")
 async def preview_template(request: Request):
     """조판 미리보기 PNG. 쿼리: template(필수), dpi(선택, 기본 150),
-    텍스트/QR 파라미터는 문자열, 이미지 파라미터는 URL 또는 data URI"""
+    텍스트/QR 파라미터는 문자열, 이미지 파라미터는 data URI (URL 은 설정 template_remote_images 를 켰을 때만)"""
     query = dict(request.query_params)
 
     template_name = (query.pop("template", "") or "").strip()

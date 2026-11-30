@@ -227,5 +227,61 @@ class AssetAndSaveTest(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
 
+class ImageParamSourceTest(unittest.TestCase):
+    """템플릿 이미지 파라미터 — 기본으로 http(s) 주소는 거절 (이 PC 가 대신 받아 오는 SSRF, 1.0.2). 업로드 · data URI 는 그대로."""
+
+    @staticmethod
+    def png_bytes():
+        import io
+
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 3), "red").save(buf, "PNG")
+        return buf.getvalue()
+
+    def cfg(self, **values):
+        config = mock.Mock()
+        config.get.side_effect = lambda k, d=None: values.get(k, d)
+        return mock.patch("app.config.get_config", return_value=config)
+
+    def test_a_remote_url_is_refused_by_default_without_fetching(self):
+        from app import compose
+
+        for url in ("http://192.168.0.1/admin.png", "https://example.com/a.png", "http://127.0.0.1:8000/status"):
+            with self.cfg(), mock.patch.object(compose.urllib.request, "urlopen") as urlopen:
+                with self.assertRaises(tpl.TemplateParamError) as caught:
+                    compose._load_image_param(url, "photo")
+            urlopen.assert_not_called()
+            self.assertIn(compose.KEY_REMOTE_IMAGES, str(caught.exception))
+
+    def test_upload_and_data_uri_still_work(self):
+        import base64
+
+        from app import compose
+        data = self.png_bytes()
+        with self.cfg():
+            self.assertEqual(compose._load_image_param(data, "photo").size, (4, 3))
+            uri = "data:image/png;base64," + base64.b64encode(data).decode()
+            self.assertEqual(compose._load_image_param(uri, "photo").size, (4, 3))
+
+    def test_the_setting_turns_remote_urls_back_on(self):
+        import io
+
+        from app import compose
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.close()
+        with self.cfg(template_remote_images=True), \
+                mock.patch.object(compose.urllib.request, "urlopen", return_value=Resp(self.png_bytes())) as urlopen:
+            self.assertEqual(compose._load_image_param("http://lan-server/a.png", "photo").size, (4, 3))
+        urlopen.assert_called_once()
+        with self.cfg(template_remote_images="yes"):                              # true 만 켠 것으로 본다
+            self.assertFalse(compose.remote_images_allowed())
+
+
 if __name__ == "__main__":
     unittest.main()

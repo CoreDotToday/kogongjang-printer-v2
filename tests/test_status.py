@@ -90,7 +90,10 @@ class NetworkTest(unittest.TestCase):
         net.read()
         now[0] = network.CACHE_SECONDS * 10
         self.assertEqual(net.peek()["type"], "lan")
+        self.assertEqual(net.read(stale_ok=True)["type"], "lan")   # /status — 지난 값이라도 바로
         self.assertEqual(len(runs), 1)
+        self.assertEqual(network.Network(run=lambda: '{"media":"802.3"}', windows=True).read(stale_ok=True)["type"],
+                         "lan")                                     # 기억이 없으면 읽는다
 
 
 PORTS = """

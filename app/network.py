@@ -218,10 +218,12 @@ class Network:
         with self._lock:
             return dict(self._last) if self._last is not None else None
 
-    def read(self):
-        """지금 연결 (CACHE_SECONDS 동안은 기억한 값). 윈도우 · 맥이 아니면 unknown."""
+    def read(self, stale_ok=False):
+        """지금 연결 (CACHE_SECONDS 동안은 기억한 값). 윈도우 · 맥이 아니면 unknown.
+        stale_ok: 기억한 값이 있으면 지났어도 그대로 (GET /status — 새로 읽기는 뒤 스레드가 CACHE_SECONDS 마다 한다.
+        예전엔 기억이 막 지난 순간의 /status 가 그 자리에서 WMI 를 읽어 1~수 초 걸려, 3초 안에 답을 바라는 키오스크가 놓쳤다)."""
         with self._lock:
-            if self._last is not None and self._clock() - self._at < CACHE_SECONDS:
+            if self._last is not None and (stale_ok or self._clock() - self._at < CACHE_SECONDS):
                 return dict(self._last)
         if self._mac and not self._windows:
             try:

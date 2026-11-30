@@ -322,7 +322,7 @@ def _next_start(window, now):
 
 
 def when_short(window, now):
-    """화면 업데이트 줄에 붙일 짧은 말 — '오늘 밤 22시 이후 바뀜'."""
+    """화면 정보 카드 둘째 줄의 짧은 말 — '오늘 밤 22시 이후 바뀜' (앞에 '새 판은')."""
     if not window:
         return "켤 때 바뀜"
     if in_window(window, now):
@@ -724,14 +724,14 @@ class Updater:
                 logger.exception("[업데이트] 밤에 바꾸지 못했습니다")
 
 
-def summary(snap, enabled=True, when=""):
-    """화면에 보일 한 줄 — 지금 판 · 새 판 · 받는 중. snap 은 Updater.snapshot(), when 은 Updater.when_short()."""
+def summary(snap, enabled=True):
+    """화면에 보일 한 줄 — 지금 판 · 새 판 · 받는 중. snap 은 Updater.snapshot()."""
     base = f"v{snap.get('version') or VERSION}"
     latest, ready = snap.get("latest"), snap.get("ready")
     if snap.get("downloading"):
         return f"{base} · 새 판 {latest or ''} 받는 중".replace("  ", " ")
     if ready:
-        return f"{base} · 새 판 {ready} 받아 둠" + (f" — {when}" if when else "")
+        return f"{base} · 새 판 {ready} 받아 둠"
     if not enabled:
         return f"{base} · 자동 업데이트 꺼짐"
     if snap.get("checked_at"):

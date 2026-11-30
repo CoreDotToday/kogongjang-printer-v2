@@ -131,5 +131,31 @@ class RecentLinesTest(unittest.TestCase):
                                  ("증서 1장을 받았습니다 (EPSON)", gui.theme.INK)])
 
 
+class WindowHeightTest(unittest.TestCase):
+    """처음 창 높이 — 화면 작업 영역에 맞춰 줄인다 (1.0.2: 870 · 최소 720 이면 1366×768 · 125% 에서 아래가 잘렸다)."""
+
+    def test_fits_the_work_area(self):
+        self.assertEqual(gui.WINDOW_MIN_HEIGHT, 600)
+        self.assertEqual(gui.start_height(728), 688)                      # 1366×768, 작업 표시줄 40
+        self.assertEqual(gui.start_height(1032, 1.25), 785)               # 1920×1080 · 125%
+        self.assertEqual(gui.start_height(1400), gui.WINDOW_HEIGHT)       # 넉넉하면 그대로 870
+        self.assertEqual(gui.start_height(400), gui.WINDOW_MIN_HEIGHT)    # 너무 낮아도 최소 높이는 지킨다
+
+    def test_the_work_area_falls_back_to_the_screen_height(self):
+        root = mock.Mock()
+        root.winfo_screenheight.return_value = 768
+        with mock.patch.object(gui.os, "name", "posix"):
+            self.assertEqual(gui.work_area(root), (0, 768 - gui.FALLBACK_TASKBAR))
+
+    def test_a_low_screen_puts_the_window_at_the_top(self):
+        w = SimpleNamespace(root=mock.Mock())
+        w.root._get_window_scaling.return_value = 1.0
+        w.root.winfo_screenwidth.return_value = 1366
+        with mock.patch.object(gui, "work_area", return_value=(0, 728)):
+            self.assertEqual(gui.PrinterAPILauncher._start_geometry(w), f"{gui.WINDOW_WIDTH}x688+323+0")
+        with mock.patch.object(gui, "work_area", return_value=(0, 1400)):
+            self.assertEqual(gui.PrinterAPILauncher._start_geometry(w), f"{gui.WINDOW_WIDTH}x{gui.WINDOW_HEIGHT}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ def window(state):
     u.enabled.return_value = True
     u.apply_now.return_value = None
     w = SimpleNamespace(updater=u, version_inline=mock.Mock(), update_apply_button=mock.Mock(),
-                        update_check_button=mock.Mock(), _update_apply_shown=False, root=mock.Mock(),
+                        update_check_button=mock.Mock(), update_note=mock.Mock(), _update_apply_shown=False, root=mock.Mock(),
                         _append_log=mock.Mock(), _refresh_update_ui=mock.Mock())
     return w
 
@@ -60,9 +60,13 @@ class ApplyButtonTest(unittest.TestCase):
         w.update_apply_button.pack.assert_called_once()
         w.update_apply_button.configure.assert_called_with(text="지금 v9.0.0 로 바꾸기")
         self.assertIn("새 판 v9.0.0 받아 둠", w.version_inline.configure.call_args[1]["text"])
+        w.updater.when_short.return_value = "오늘 밤 22시 이후 바뀜"
+        gui.PrinterAPILauncher._refresh_update_ui(w)
+        self.assertEqual(w.update_note.configure.call_args[1]["text"], "새 판은 오늘 밤 22시 이후 바뀜")   # 언제 바뀌는지
         state.update(ready=None)
         gui.PrinterAPILauncher._refresh_update_ui(w)
         w.update_apply_button.pack_forget.assert_called_once()
+        self.assertEqual(w.update_note.configure.call_args[1]["text"], "")
 
     def test_check_button_asks_the_updater(self):
         w = window(snap())

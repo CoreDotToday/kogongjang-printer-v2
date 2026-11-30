@@ -56,13 +56,40 @@ SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
 MAX_KIOSK_ARG_ROWS = 5        # 키오스크 시작 옵션 입력 칸 최대 수
 DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안의 열기 요청은 무시 (다시 눌러 닫기)
 WINDOW_WIDTH = 720            # 1.0.2: 680 → 720 — 카드 둘레 여백 (아이마음 디자인)
-WINDOW_HEIGHT = 870           # 처음 열 때의 창 높이 (1.0.2: 840 → 870 — 머리줄 · 정보 카드)
-WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼 · 하단 정보 줄 · 최근 기록이 보인다 ([기본] 탭 안이 넘치면 스크롤)
+WINDOW_HEIGHT = 870           # 처음 열 때의 창 높이 — 화면이 넉넉할 때 (1.0.2: 840 → 870 — 머리줄 · 정보 카드)
+#: 이 높이에서도 시작 버튼 · 하단 정보 줄 · 최근 기록 3줄이 보이고 [기본] 탭의 칸은 스크롤로 닿는다 (1.0.2: 720 → 600 —
+#: 1366×768 · 125% 배율 화면에서 창 아래가 잘렸다). 처음 높이는 화면 작업 영역에 맞춰 줄인다 (start_height)
+WINDOW_MIN_HEIGHT = 600
+TITLE_BAR = 32                # 창 제목 줄 · 테두리 (geometry 높이에 들지 않는다, 배율 1 기준)
+SCREEN_MARGIN = 8             # 작업 영역 아래에 남길 틈
+FALLBACK_TASKBAR = 48         # 작업 영역을 못 읽으면 화면 높이에서 이만큼을 작업 표시줄로 뺀다
 MAX_PRINTER_ROWS = aliases.MAX_ROWS   # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
 KIOSK_ARGS_MENU_LABEL = "저장된 옵션"
 KIOSK_ARGS_MENU_EMPTY = "(저장된 옵션 없음)"
+
+
+def work_area(root):
+    """(위, 높이) 물리 픽셀 — 화면에서 작업 표시줄을 뺀 자리 (주 모니터). 윈도우가 아니거나 못 읽으면 (0, 화면 높이 − 작업 표시줄)."""
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):   # SPI_GETWORKAREA
+                if rect.bottom > rect.top:
+                    return rect.top, rect.bottom - rect.top
+        except Exception as e:
+            logger.debug("작업 영역을 읽지 못했습니다: %s", e)
+    return 0, root.winfo_screenheight() - FALLBACK_TASKBAR
+
+
+def start_height(work_px, scaling=1.0):
+    """처음 창 높이 (geometry 단위) — 작업 영역(물리 픽셀)에 제목 줄까지 들어가게, WINDOW_MIN_HEIGHT ~ WINDOW_HEIGHT.
+    1366×768(작업 영역 약 728) → 688, 1920×1080 · 125%(약 1032 / 1.25) → 785, 넉넉하면 870."""
+    usable = work_px / max(float(scaling or 1.0), 0.5) - TITLE_BAR - SCREEN_MARGIN
+    return int(max(WINDOW_MIN_HEIGHT, min(WINDOW_HEIGHT, usable)))
 
 
 class Tooltip:
@@ -134,7 +161,7 @@ class PrinterAPILauncher:
         diag.fix_tcl_paths()   # 짧은 이름이 겹치는 PC 에서 Tcl 이 init.tcl 을 못 찾지 않게 — Tk 를 만들기 바로 전에
         self.root = ctk.CTk()
         self.root.title(f"{APP_NAME} ({APP_NAME_EN})  v{VERSION}")
-        self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
+        self.root.geometry(self._start_geometry())
         self.root.resizable(False, True)   # 세로만 조절 가능 — 1366×768 등 낮은 화면에서 하단이 잘리지 않게
         self.root.minsize(WINDOW_WIDTH, WINDOW_MIN_HEIGHT)
 
@@ -247,6 +274,26 @@ class PrinterAPILauncher:
         # 창이 만들어졌으니 onefile 스플래시를 내리고 기동 단계를 기록
         diag.dismiss_onefile_splash()
         diag.mark("gui created", f"log_dir={diag.log_dir()}")
+
+    def _start_geometry(self):
+        """처음 창 크기 · 자리 — 높이는 작업 영역에 맞춰(start_height), 화면에 넉넉히 들어가지 않으면 작업 영역 맨 위에 둔다
+        (창 관리자가 아래로 비껴 놓으면 아래쪽 버튼이 잘린다). 자리(+x+y)는 물리 픽셀, 크기는 배율 전 단위다 (customtkinter)."""
+        try:
+            scaling = float(self.root._get_window_scaling())
+        except Exception:
+            scaling = 1.0
+        try:
+            top, work = work_area(self.root)
+        except Exception:
+            return f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}"
+        height = start_height(work, scaling)
+        if (height + TITLE_BAR + SCREEN_MARGIN) * scaling + 120 < work:
+            return f"{WINDOW_WIDTH}x{height}"   # 넉넉하다 — 자리는 창 관리자에게
+        try:
+            x = max(0, int((self.root.winfo_screenwidth() - WINDOW_WIDTH * scaling) / 2))
+        except Exception:
+            x = 0
+        return f"{WINDOW_WIDTH}x{height}+{x}+{max(0, int(top))}"
 
     def log(self, message):
         """로그 메시지를 큐에 추가"""
@@ -411,6 +458,9 @@ class PrinterAPILauncher:
             health_row, text="", font=f(12, "bold"), text_color=theme.MUTE, fg_color=theme.NONE_BG,
             corner_radius=12, height=24, anchor='w', justify='left', wraplength=600)
         self.health_label.pack(side='left')
+        # 받아 둔 새 판이 언제 바뀌는지 — '새 판은 오늘 밤 22시 이후 바뀜' (위 줄에 붙이면 [지금 바꾸기] 버튼이 밀려 잘린다)
+        self.update_note = ctk.CTkLabel(health_row, text="", font=f(12, "bold"), text_color=theme.WARN)
+        self.update_note.pack(side='right')
 
         # 하단 정보 (상태 문구·고객지원·버전)와 제어 버튼은 탭보다 먼저 아래쪽에 자리를 받는다 — 창이 작아도 가려지지 않게.
         # pack 은 배치 순서대로 공간을 나눠 준다 (탭은 남은 자리를 받고, [기본] 탭 안은 넘치면 스크롤된다)
@@ -1666,7 +1716,8 @@ class PrinterAPILauncher:
             return None
         try:
             height = int(self.root.geometry().split("+")[0].split("x")[1])
-            return (self.root.winfo_screenheight() - 80) * height / self.root.winfo_height()
+            _top, work = work_area(self.root)
+            return work * height / self.root.winfo_height() - TITLE_BAR - SCREEN_MARGIN
         except (ValueError, IndexError, ZeroDivisionError, tk.TclError):
             return None
 
@@ -1857,10 +1908,10 @@ class PrinterAPILauncher:
         u = getattr(self, "updater", None)
         if u is not None:
             snap = u.snapshot()
-            when = u.when_short() if snap["ready"] else ""
-            self.version_inline.configure(text=f"  ·  {updater.summary(snap, u.enabled(), when)}",
+            self.version_inline.configure(text=f"  ·  {updater.summary(snap, u.enabled())}",
                                           text_color=theme.WARN if snap["ready"] else theme.PURPLE)
             want = bool(snap["ready"]) and not snap["downloading"]
+            self.update_note.configure(text=f"새 판은 {u.when_short()}" if want else "")
             if want:
                 self.update_apply_button.configure(text=f"지금 {snap['ready']} 로 바꾸기")
             if want != self._update_apply_shown:

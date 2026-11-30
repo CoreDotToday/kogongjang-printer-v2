@@ -204,6 +204,150 @@ class PrintWatchTest(unittest.TestCase):
         self.assertTrue(all(r["ok"] for r in watch.report()))
 
 
+USB_READY = {"state": "ready", "detail": "", "port": "USB001"}
+
+
+class UsbStatusTest(unittest.TestCase):
+    """USB 상태 바이트 판정 (1.0.2) — 윈도우는 정상인데 프린터가 USB 로 용지 없음을 알리는 경우."""
+
+    def setUp(self):
+        self.now = [1000.0]
+        self.usb = {"USB001": 0x18}
+        self.jobs = []
+        self.state = dict(USB_READY)
+        self.asked = []
+
+        def usb_status(ports):
+            self.asked.append(list(ports))
+            return {p: self.usb[p] for p in ports if p in self.usb}
+        self.watch = printwatch.PrintWatch(lambda: ["EPSON L8050 Series"], lambda: [],
+                                           read_state=lambda n, presence: self.state,
+                                           read_jobs=lambda n: list(self.jobs), presence=lambda: {},
+                                           usb_status=usb_status, clock=lambda: self.now[0], stuck_seconds=120)
+
+    def first(self):
+        return self.watch.check_once()[0]
+
+    def test_judgement_rules(self):
+        j = printwatch.usb_judgement
+        self.assertEqual(j(None, False), ("", ""))
+        self.assertEqual(j(0x18, False), ("", ""))                                  # 용지 있음
+        self.assertEqual(j(0x30, False), (printwatch.USB_PAPER_TEXT, ""))           # 용지 없음 + 오류 → 문제
+        self.assertEqual(j(0x20, False), (printwatch.USB_PAPER_TEXT, ""))
+        self.assertEqual(j(0x38, False), ("", printwatch.USB_HINT_TEXT))            # 용지 없음만 → 힌트
+        self.assertEqual(j(0x38, True), (printwatch.USB_PAPER_TEXT, ""))            # 꺼진 것을 본 뒤 켜짐 → 문제
+        self.assertEqual(printwatch.USB_PAPER_TEXT, "용지가 없습니다 (프린터가 USB 로 알림)")
+
+    def test_paper_empty_with_error_is_a_problem(self):
+        self.usb["USB001"] = 0x30
+        r = self.first()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["problem"], printwatch.USB_PAPER_TEXT)
+        self.assertEqual(r["usb_status"], 0x30)
+        self.assertEqual(r["usb_hint"], "")
+        self.assertEqual(r["state"], "ready")                # 윈도우는 여전히 정상
+
+    def test_paper_empty_alone_from_the_start_is_only_a_hint(self):
+        """늘 0x20 을 켜 두는 기종일 수 있다 — 꺼진 것을 본 적이 없으면 문제로 올리지 않는다."""
+        self.usb["USB001"] = 0x38
+        r = self.first()
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["problem"], "")
+        self.assertEqual(r["usb_hint"], printwatch.USB_HINT_TEXT)
+        self.assertEqual(r["usb_status"], 0x38)
+
+    def test_paper_empty_after_paper_was_seen_is_a_problem_and_clears(self):
+        self.assertTrue(self.first()["ok"])                   # 0x18 — 용지 있음을 봤다
+        self.usb["USB001"] = 0x38                             # 용지를 뺐다 (오류 비트는 그대로)
+        with self.assertLogs("app.printwatch", "WARNING") as logs:
+            r = self.first()
+        self.assertEqual(r["problem"], printwatch.USB_PAPER_TEXT)
+        self.assertIn("[인쇄 확인] EPSON L8050 Series — 용지가 없습니다 (프린터가 USB 로 알림)", logs.output[0])
+        self.usb["USB001"] = 0x18                             # 다시 넣었다
+        with self.assertLogs("app.printwatch", "WARNING") as logs:
+            self.assertTrue(self.first()["ok"])
+        self.assertIn("다시 정상", logs.output[0])
+
+    def test_existing_checks_come_first(self):
+        self.usb["USB001"] = 0x30
+        self.state = {"state": "offline", "detail": "프린터가 오프라인입니다 (전원·케이블 확인)", "port": "USB001"}
+        self.assertEqual(self.first()["problem"], "프린터가 오프라인입니다 (전원·케이블 확인)")
+        r = self.watch.assess("P", USB_READY, [job(1, status=0x40)], 0, 0x30)   # 대기열 장의 오류 표시가 먼저
+        self.assertEqual(r["problem"], "용지가 없습니다")
+        self.watch.assess("Q", USB_READY, [job(2)], 0, 0x30)
+        self.now[0] += 200
+        r = self.watch.assess("Q", USB_READY, [job(2)], 0, 0x30)                # 막힘이 먼저
+        self.assertEqual(r["problem"], printwatch.STUCK_TEXT)
+        self.assertEqual(r["usb_status"], 0x30)                                  # 바이트는 그래도 보인다
+
+    def test_printer_busy_is_not_asked_and_keeps_the_last_byte(self):
+        """대기열에 장이 있으면 스풀러가 포트를 쓴다 — 열지 않고 지난 값을 그대로 둔다."""
+        self.first()
+        self.assertEqual(self.asked, [["USB001"]])
+        self.jobs = [job(1)]
+        self.usb["USB001"] = 0x30
+        r = self.first()
+        self.assertEqual(self.asked, [["USB001"]])          # 더 묻지 않았다
+        self.assertEqual(r["usb_status"], 0x18)
+        self.assertTrue(r["ok"])
+
+    def test_a_port_shared_with_a_busy_printer_is_not_opened(self):
+        asked = []
+        watch = printwatch.PrintWatch(lambda: ["L8050", "L8050 (사본)"], lambda: [("L8050", 3.0)],
+                                      read_state=lambda n, p: USB_READY, read_jobs=lambda n: [], presence=lambda: {},
+                                      usb_status=lambda ports: asked.append(ports) or {})
+        watch.check_once()
+        self.assertEqual(asked, [])
+
+    def test_non_usb_or_unreadable(self):
+        self.state = {"state": "ready", "detail": "", "port": "IP_192.168.0.10"}
+        r = self.first()
+        self.assertIsNone(r["usb_status"])
+        self.assertTrue(r["ok"])
+        self.state = dict(USB_READY)
+        self.usb["USB001"] = None                             # 열리지 않음 · IOCTL 실패
+        with self.assertLogs("app.printwatch", "INFO") as logs:
+            r = self.first()
+        self.assertIsNone(r["usb_status"])
+        self.assertTrue(r["ok"])
+        self.assertIn("[USB 상태] EPSON L8050 Series (USB001): 읽지 못함", logs.output[0])
+
+    def test_a_reader_error_does_not_break_the_check(self):
+        def broken(ports):
+            raise OSError("kernel32")
+        watch = printwatch.PrintWatch(lambda: ["P"], lambda: [], read_state=lambda n, p: USB_READY,
+                                      read_jobs=lambda n: [], presence=lambda: {}, usb_status=broken)
+        r = watch.check_once()[0]
+        self.assertTrue(r["ok"])
+        self.assertIsNone(r["usb_status"])
+
+    def test_one_log_line_per_change(self):
+        with self.assertLogs("app.printwatch", "INFO") as logs:
+            self.first()                  # 처음 — 0x18
+            self.first()                  # 같음 — 남기지 않는다
+            self.usb["USB001"] = 0x38
+            self.first()
+        usb_lines = [line for line in logs.output if "[USB 상태]" in line]
+        self.assertEqual(len(usb_lines), 2)
+        self.assertTrue(usb_lines[0].endswith("[USB 상태] EPSON L8050 Series (USB001): 0x18 (용지 있음 · 선택됨 · 오류 아님)"))
+        self.assertTrue(usb_lines[1].endswith(
+            "[USB 상태] EPSON L8050 Series (USB001): 0x18 → 0x38 (용지 없음 · 선택됨 · 오류 아님)"))
+
+    def test_status_endpoint_has_usb_fields(self):
+        self.usb["USB001"] = 0x30
+        self.first()
+        cfg = FakeConfig({place.KEY_SITE: "동탄점", place.KEY_DEVICE: "abc123abc123"})
+        with mock.patch.object(api, "get_config", return_value=cfg), \
+                mock.patch.object(api, "watch", self.watch), \
+                mock.patch.object(api.network.network, "read", return_value={"type": "lan", "label": "유선 LAN"}):
+            got = api.status()
+        p = got["printers"][0]
+        self.assertEqual(p["usb_status"], 0x30)
+        self.assertEqual(p["usb_hint"], "")
+        self.assertEqual(p["problem"], printwatch.USB_PAPER_TEXT)
+        self.assertFalse(got["ok"])
+
+
 class StatusEndpointTest(unittest.TestCase):
     def test_status_has_site_network_and_printers(self):
         cfg = FakeConfig({place.KEY_SITE: "동탄점", place.KEY_DEVICE: "abc123abc123"})

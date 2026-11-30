@@ -39,6 +39,7 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
 - **자동 업데이트 잇기**: 새 판은 자산 `KogongjangPrinter*.exe` 를 먼저, 없으면 `CoreDotPrinter*.exe` 를 고른다. 이미 깔린 0.0.9 ~ 1.0.1 은
   `CoreDotPrinter*.exe` 만 찾으므로 1.0.2 이후 릴리스에는 같은 exe 를 두 이름으로 붙인다(CI). 교체는 지금 실행 중인 exe 자리 · 이름
   그대로라, 옛 이름(`CoreDotPrinter-1.0.1.exe`)으로 깔린 PC 는 파일 이름이 그대로여도 안은 새 판이다.
+- **USB 용지 상태 (`app/usbport.py` · `app/printwatch.py`)**: USB 프린터에 직접 용지 상태를 묻는다(IEEE 1284 상태 바이트, 10초마다 · 인쇄 중이 아닐 때만) — 기종에 따라 안 될 수 있다, 로그 `[USB 상태]` 줄로 확인 (용지 없음+오류면 문제 `용지가 없습니다 (프린터가 USB 로 알림)`, 용지 없음만이면 그 프린터에서 '용지 있음'을 본 뒤에만 문제 · 아니면 `usb_hint`).
 
 ---
 
@@ -359,7 +360,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true` — 처음 답 그대로에 지금 진행 상태 `progress` 를 더한다. 다시 켠 뒤에도 하루 동안 `{status:"queued",job_id:"pending-<열쇠>",duplicate:true,progress:"unknown"}` 처럼 분명히 1.0.2); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다. `back`(선택) = 뒷면 그림 — 앞 · 뒤를 한 작업 두 쪽으로 양면 (`duplex:true`). 중앙제어면 두 쪽짜리 TIFF 그대로 중앙으로 넘기고(2.10.13), 지시를 받은 PC 는 그 프린터가 양면을 못 하면 찍지 않고 실패로 돌려준다. `file` 은 PDF 도 된다 (2026-11-10) — 쪽마다 300dpi 그림으로, 두 쪽이면 1쪽 앞 · 2쪽 뒤의 양면 카드 (`back` 과 같다) | 400 프린터 없음/이미지 아님 · 양면 못 함(`X-Print-Reason: no-duplex`) · PDF 세 쪽 이상 · PDF 와 `back` 을 함께 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->
 | GET | `/print-jobs/by-key/{job_key}` | `{job_id,status[,error]}` — 사이트의 열쇠로 장을 찾는다 (보내는 중에 화면이 닫혀 작업 번호를 못 받은 장). 1.0.2 부터 `status` 는 처음 답(queued)이 아니라 **지금 진행 상태** (`queued`/`printing`/`done`/`error`, 실패면 `error` 글). 첫 요청이 아직 처리 중이면 202 `{job_id:null,status:"processing"}`. 프로그램을 다시 켜기 전에 받은 장은 `{job_id:"pending-<열쇠>",status:"unknown",error}` (나왔는지 모름) | 404 받은 적 없음 |
-| GET | `/status` | 관리자 화면(지역별)이 읽는 이 PC 의 상태 — `site{name,device_id,host}` · `network` · `printers[{printer,state,detail,queued,stalled_seconds,stuck,ok,problem}]` · `prints[{date,sent,failed}]`(90일, `failed` 에 받지 않은(400) 장도 센다 — 1.0.2) · **`last_reject`** `{at:ISO,reason}` 또는 `null` (마지막으로 받지 않은 장, 다시 켜면 null) · **`update`** `{version:"1.0.2", latest:"v1.0.3"\|null (마지막으로 본 공개 최신 판 — 지금과 같을 수도), ready:"v1.0.3"\|null (받아 두고 확인을 마친 판), downloading:bool, status:"한 줄", checked_at:ISO\|null (마지막으로 확인에 성공한 때)}` · `ok` · `checked_at`(유닉스 초). 막힘 글(`problem`)은 고정 — 얼마나는 `stalled_seconds` | |
+| GET | `/status` | 관리자 화면(지역별)이 읽는 이 PC 의 상태 — `site{name,device_id,host}` · `network` · `printers[{printer,state,detail,queued,stalled_seconds,stuck,ok,problem,usb_status,usb_hint}]` (`usb_status` = USB 상태 바이트 원래 값 · 못 읽으면 null, 1.0.2) · `prints[{date,sent,failed}]`(90일, `failed` 에 받지 않은(400) 장도 센다 — 1.0.2) · **`last_reject`** `{at:ISO,reason}` 또는 `null` (마지막으로 받지 않은 장, 다시 켜면 null) · **`update`** `{version:"1.0.2", latest:"v1.0.3"\|null (마지막으로 본 공개 최신 판 — 지금과 같을 수도), ready:"v1.0.3"\|null (받아 두고 확인을 마친 판), downloading:bool, status:"한 줄", checked_at:ISO\|null (마지막으로 확인에 성공한 때)}` · `ok` · `checked_at`(유닉스 초). 막힘 글(`problem`)은 고정 — 얼마나는 `stalled_seconds` | |
 | GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}`. `central-<번호>` 는 중앙 작업(`print_no`, `central_status` 추가) | 404 · 502 (중앙에 닿지 않음) |
 | GET | `/templates` | `{"templates":[{id,name,size,dpi,orientation,params:[{param,type,required}]}],"count"}` | |
 | POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·URL·data URI ≤20MB) | 400/404/413/503 |
@@ -459,7 +460,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_aliases.py` | 프린터 줄 정리(형식 오류 무시, 첫 줄 유지)·요청 해석(별칭은 그 줄, 프린터 이름은 별칭 없는 줄 우선, 대소문자 무시)·검증(별칭 선택, 같은 프린터의 줄 이름 중복 · 실제 이름과 충돌, 다른 프린터끼리는 같은 별칭 — 2.10.11) |
 | `test_devmode.py` | 설정 덩어리 헤더 해석·일관성·드라이버 일치 검사·base64. Windows에서는 Microsoft Print to PDF로 꺼내기→방향 변경→적용 왕복 |
 | `test_touch.py` | 마우스 메시지가 터치에서 왔는지 판정(터치·펜·마우스 구분), 비Windows에서 무동작 |
-| `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류) |
+| `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류), USB 상태 바이트(가짜 CreateFile · DeviceIoControl — 열기 실패 · IOCTL 실패 → None, 핸들 닫기, 응답 없는 장치) |
 | `test_netutil.py` | 내부 IP 폴백 |
 | `test_entry.py` | argv0 정규화, error.log 회전, 중복 실행 감지 (새 이름 · 옛 이름 둘 다) |
 | `test_migrate.py` | 1.0.2 옮겨 오기 — 옛 폴더 `CoreDotPrinter` 의 설정 · 인쇄 기록을 처음 한 번 복사, 옛 폴더는 그대로 |

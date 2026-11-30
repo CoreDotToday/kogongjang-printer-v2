@@ -139,6 +139,17 @@ class TemplateFilesTest(unittest.TestCase):
         names = [t["name"] for t in tpl.list_templates()]
         self.assertEqual(names, ["테스트"])   # minimal_template의 name 필드
 
+    def test_works_without_the_data_folder(self):
+        """1.0.2 — 켤 때 exe 옆 data/ 를 풀지 않는다. data/ 가 없어도 exe 안의 기본 자원으로 API 가 그대로 된다."""
+        shutil.rmtree(self.data)
+        self._write(self.bundled, "감사장", minimal_template(dpi=150))
+        self.assertEqual(tpl.load_template("감사장")["dpi"], 150)
+        self.assertEqual([t["id"] for t in tpl.list_templates()], ["감사장"])
+        self.assertFalse(os.path.exists(self.data))
+        import inspect
+        from app import gui
+        self.assertNotIn("ensure_default_data", inspect.getsource(gui.PrinterAPILauncher.__init__))
+
     def test_ensure_default_data_copies_once(self):
         self._write(self.bundled, "감사장", minimal_template())
         tpl.ensure_default_data()

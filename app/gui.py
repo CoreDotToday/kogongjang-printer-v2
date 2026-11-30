@@ -17,7 +17,6 @@ import customtkinter as ctk
 from . import APP_COPYRIGHT, APP_DIR_NAME, APP_NAME, APP_NAME_EN, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import aliases, autostart, cleanup, devmode, diag, events, infopage, network, place, updater
 from . import kiosk, theme, touch
-from . import template as tpl
 from .api import jobs, print_idle, set_selected_printer, start_monitors, watch
 from .changelog import CHANGELOG, parse_change
 from .config import allow_external, bind_host, get_config
@@ -186,8 +185,8 @@ class PrinterAPILauncher:
         self._kiosk_watching = False
         self._fit_pending = False          # 창이 그려진 뒤 높이를 다시 맞출 예약 여부
 
-        # 템플릿·배경·폰트 기본 자원 준비 (data/ 폴더) — 화면의 [템플릿] 탭은 뺐지만(1.0.2) /templates · /print-template API 는 남는다
-        tpl.ensure_default_data()
+        # 템플릿·배경·폰트 기본 자원을 exe 옆 data/ 에 풀지 않는다 (1.0.2) — [템플릿] 탭을 뺐고, /templates · /print-template API 는
+        # data/ 가 없으면 exe 안의 기본 자원을 쓴다 (template.resolve_asset). 예전엔 켤 때마다 바탕 화면 · 다운로드의 exe 옆에 10MB 를 풀었다
 
         # UI 초기화
         make_dropdowns_toggle()

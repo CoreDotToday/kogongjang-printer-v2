@@ -20,7 +20,7 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import APP_ID, VERSION, aliases, compose, devmode, duplex, events, kiosk, network, pdfpages, place, printcount, printed, printwatch
+from . import APP_ID, VERSION, aliases, compose, devmode, duplex, events, kiosk, livequeue, network, pdfpages, place, printcount, printed, printwatch
 from . import printing
 from . import routing
 from . import template as tpl
@@ -86,6 +86,16 @@ def get_selected_printer():
     return _selected_printer
 
 
+def _taken(rows, own):
+    """다른 줄이 쓰는 대기열 — 줄의 USB 프린터가 뽑혀 같은 기종을 찾을 때 남의 프린터를 가로채지 않게 (1.0.3)."""
+    return {r["printer"] for r in rows if r.get("printer") and r["printer"] != own}
+
+
+def _live(printer, rows):
+    """줄에 적힌 대기열 → 지금 쓸 대기열 (app/livequeue.py). 꽂혀 있거나 USB 가 아니면 그대로."""
+    return livequeue.live_queue(printer, _taken(rows, printer)) if printer else printer
+
+
 def _resolve_target_printer(requested):
     """인쇄 대상 프린터 결정. (프린터 이름, 드라이버 설정 bytes 또는 None, 오류 메시지) 반환.
 
@@ -101,11 +111,12 @@ def _resolve_target_printer(requested):
         row = aliases.first_row_for(target, rows)
     if not target:
         return None, None, "사용 가능한 프린터가 없습니다."
-    if not printing.printer_exists(target):
+    live = _live(target, rows)   # 줄의 USB 프린터가 뽑혀 있으면 같은 기종으로 꽂힌 대기열 (1.0.3) — 줄의 속성은 그대로
+    if not printing.printer_exists(live):
         if alias:
             return None, None, f"프린터를 찾을 수 없습니다: {target} (별칭 '{alias}')"
         return None, None, f"프린터를 찾을 수 없습니다: {target}"
-    return target, devmode.decode(row["devmode"]) if row else None, None
+    return live, devmode.decode(row["devmode"]) if row else None, None
 
 
 jobs = PrintJobQueue(print_func=printing.print_without_margins)
@@ -129,17 +140,18 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
         group = aliases.find_rows(requested, rows)
         if len(group) > 1:
             # 같은 별칭의 줄이 여럿 (프린터만 다름 — 'photo' 두 대) — 이 PC 에 있는 것끼리 번갈아
-            here = [r for r in group if printing.printer_exists(r["printer"])]
+            here = [r for r in group if printing.printer_exists(_live(r["printer"], rows))]
             if here:
                 row = _turns.pick(here)
                 target = row["printer"]
-        if target and printing.printer_exists(target):
+        live = _live(target, rows)   # 줄의 USB 프린터가 뽑혀 있으면 같은 기종으로 꽂힌 대기열 (1.0.3)
+        if live and printing.printer_exists(live):
             row = row or aliases.first_row_for(target, rows)
             if row and routing.row_paper(row) and routing._pair(width_mm, height_mm) \
                     and not routing._fits(row, width_mm, height_mm):
                 logger.warning("사이트가 고른 줄 '%s' 의 용지와 보낸 용지 %s×%smm 가 다릅니다 — 고른 줄대로 보냅니다",
                                aliases.row_name(row), width_mm, height_mm)
-            return target, devmode.decode(row["devmode"]) if row else None, "printer"
+            return live, devmode.decode(row["devmode"]) if row else None, "printer"
         requested_error = (f"프린터를 찾을 수 없습니다: {target} (별칭 '{alias}')" if alias
                            else f"프린터를 찾을 수 없습니다: {requested}")
     choice = routing.choose_rows(rows, kind, width_mm, height_mm, image_size)
@@ -147,10 +159,11 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
         row = _turns.pick(choice.rows)
         if choice.warning:
             logger.warning(choice.warning)
-        if not printing.printer_exists(row["printer"]):
+        live = _live(row["printer"], rows)
+        if not printing.printer_exists(live):
             raise HTTPException(status_code=400,
                                 detail=f"프린터를 찾을 수 없습니다: {row['printer']} (줄 '{aliases.row_name(row)}')")
-        return row["printer"], devmode.decode(row["devmode"]) if row["devmode"] else None, choice.how
+        return live, devmode.decode(row["devmode"]) if row["devmode"] else None, choice.how
     sized = routing._pair(width_mm, height_mm) is not None
     if not sized or not routing.has_any_paper(rows):
         if requested_error:
@@ -255,21 +268,25 @@ def _describe_aliases():
 def _describe_default_printer():
     """요청에 printer가 없을 때 실제로 쓰이는 프린터 (GUI 첫 줄 > Windows 시스템 기본). 없으면 None.
 
-    {name, alias, connected, custom_settings, paper} — 프린터가 한 대뿐인 키오스크도 이것만 보면
+    {name, alias, connected, custom_settings, paper, using} — 프린터가 한 대뿐인 키오스크도 이것만 보면
     인쇄 전에 연결 여부를 확인하고 용지 비율에 맞춰 이미지를 만들 수 있다.
-    paper·custom_settings의 뜻은 aliases 항목과 같다.
+    paper·custom_settings의 뜻은 aliases 항목과 같다. using 은 실제로 보낼 대기열 (1.0.3 — 줄의 USB 프린터가 뽑혀
+    같은 기종으로 꽂힌 다른 대기열로 보낼 때 name 과 다르다). connected 도 using 으로 판단한다.
     """
     name = get_selected_printer() or printing.get_default_printer()
     if not name:
         return None
-    row = aliases.first_row_for(name, aliases.load_rows(get_config().get))   # _resolve_target_printer와 같은 기준
+    rows = aliases.load_rows(get_config().get)
+    row = aliases.first_row_for(name, rows)   # _resolve_target_printer와 같은 기준
+    live = _live(name, rows)
     custom = bool(row and row["devmode"])
     return {
         "name": name,
         "alias": aliases.primary_alias(row) if row else "",
-        "connected": printing.is_printer_connected(name),
+        "connected": printing.is_printer_connected(live),
         "custom_settings": custom,
-        "paper": (row["paper"] if custom else None) or devmode.paper_info(name),
+        "paper": (row["paper"] if custom else None) or devmode.paper_info(live),
+        "using": live,
     }
 
 

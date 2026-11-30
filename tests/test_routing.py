@@ -135,6 +135,46 @@ class RouteCardTest(unittest.TestCase):
             self.assertEqual(self.route(rows, printer="A4", kind="card", w="102", h="152")[0], "HP")
 
 
+class LiveQueueRouteTest(unittest.TestCase):
+    """1.0.3 — 줄의 USB 프린터가 뽑혀 있으면 같은 기종으로 꽂힌 대기열로 (app/livequeue.py). 줄의 속성(devmode)은 그대로."""
+
+    def setUp(self):
+        from app import api
+
+        self.api = api
+        self.rows = [row("포토카드", "EPSON", (101.6, 152.4)), row("A4", "HP", (210, 297))]
+        self.calls = []
+
+        def live_queue(name, taken=(), *rest):
+            self.calls.append((name, set(taken)))
+            return {"EPSON": "EPSON (2 복사)"}.get(name, name)
+        cfg = mock.Mock()
+        cfg.get = lambda key, default=None: {"printer_rows": self.rows, "printer": "EPSON"}.get(key, default)
+        installed = ("EPSON (2 복사)", "HP")   # 줄의 'EPSON' 은 뽑혀 있다 — 여기선 없다고 친다
+        for patch in (mock.patch.object(api, "get_config", return_value=cfg),
+                      mock.patch.object(api.livequeue, "live_queue", side_effect=live_queue),
+                      mock.patch.object(api.printing, "printer_exists", side_effect=lambda n: n in installed),
+                      mock.patch.object(api.printing, "get_default_printer", return_value="EPSON"),
+                      mock.patch.object(api, "get_selected_printer", return_value="EPSON"),
+                      mock.patch.object(api.devmode, "decode", side_effect=lambda blob: blob)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_every_route_sends_to_the_stand_in_with_the_rows_settings(self):
+        api = self.api
+        self.assertEqual(api._route_card(None, "card", "102", "152", None), ("EPSON (2 복사)", "blob", "paper"))
+        self.assertEqual(api._route_card("포토카드", None, None, None, None), ("EPSON (2 복사)", "blob", "printer"))
+        self.assertEqual(api._route_card(None, None, None, None, None), ("EPSON (2 복사)", "blob", "default"))
+        self.assertEqual(api._resolve_target_printer(None), ("EPSON (2 복사)", "blob", None))
+        self.assertEqual(api._route_card(None, "plan", "210", "297", None)[0], "HP")
+        self.assertIn(("EPSON", {"HP"}), self.calls)        # 다른 줄의 프린터는 가로채지 않게 넘긴다
+
+    def test_the_default_printer_shows_what_it_uses(self):
+        with mock.patch.object(self.api.printing, "is_printer_connected", side_effect=lambda n: n == "EPSON (2 복사)"):
+            got = self.api._describe_default_printer()
+        self.assertEqual((got["name"], got["using"], got["connected"]), ("EPSON", "EPSON (2 복사)", True))
+
+
 class OnceTest(unittest.TestCase):
     def test_the_same_key_is_done_once(self):
         once, calls = Once(), []

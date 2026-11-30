@@ -60,7 +60,8 @@
         "height_mm": 152.4,
         "name": "4x6",
         "width_mm": 101.6
-      }
+      },
+      "using": "PHOTO-A"
     },
     "printers": [
       {

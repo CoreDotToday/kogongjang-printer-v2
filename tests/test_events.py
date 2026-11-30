@@ -63,6 +63,9 @@ class PlainWordsTest(unittest.TestCase):
                          "프린터를 찾을 수 없습니다 (전원 · 선을 확인하세요)")
         self.assertEqual(events.plain_problem("용지 걸림"), "용지 걸림")   # 이미 쉬운 글은 그대로
         self.assertEqual(events.printer_problem("EPSON", "용지가 없습니다"), ("용지가 없습니다 (EPSON)", events.BAD))
+        text, level = events.printer_swapped("EPSON L8050 Series", "EPSON L8050 Series (2 복사)")
+        self.assertIn("같은 기종의 다른 프린터로 보냅니다 (EPSON L8050 Series → EPSON L8050 Series (2 복사))", text)
+        self.assertEqual(level, events.WARN)
 
     def test_network_changes(self):
         wifi = {"type": "wifi", "label": "Wi-Fi", "ssid": "imaum-5G"}

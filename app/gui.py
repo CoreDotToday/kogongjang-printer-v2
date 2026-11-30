@@ -16,7 +16,7 @@ import customtkinter as ctk
 
 from . import APP_COPYRIGHT, APP_DIR_NAME, APP_NAME, APP_NAME_EN, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import aliases, autostart, cleanup, devmode, diag, events, infopage, network, place, updater
-from . import chromepolicy, kiosk, theme, touch
+from . import chromepolicy, kiosk, livequeue, theme, touch
 from .api import jobs, print_idle, print_quiet_for, set_selected_printer, start_monitors, watch
 from .changelog import CHANGELOG, parse_change
 from .config import allow_external, bind_host, get_config
@@ -266,6 +266,7 @@ class PrinterAPILauncher:
         self.available_printers = []
         self.selected_printer = tk.StringVar()   # 기본 프린터 (첫 줄의 프린터)
         self._printer_connected = {}             # 프린터 이름 → 연결 여부
+        self._printer_swaps = {}                 # 뽑힌 줄 프린터 → (대신 쓰는 대기열, 포트) — app/livequeue.py (1.0.3)
         self._printers_loading = False           # 백그라운드 조회 재진입 방지
         self._printers_loaded = False   # 최초 조회 완료 여부
         self.auto_start_var = tk.BooleanVar(value=False)
@@ -400,14 +401,36 @@ class PrinterAPILauncher:
                 connected = {p["name"]: is_printer_connected(p["name"], usb_presence) for p in printers}
             except Exception as e:
                 logger.warning("프린터 조회 실패: %s", e)
-                printers, default, connected = [], None, {}
-            self.root.after(0, lambda: self._apply_printer_data(printers, default, connected, then))
+                printers, default, connected, usb_presence = [], None, {}, {}
+            swaps = self._find_swaps(usb_presence)
+            self.root.after(0, lambda: self._apply_printer_data(printers, default, connected, then, swaps))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_printer_data(self, printers, default_printer, connected, then=None):
+    def _find_swaps(self, presence):
+        """저장된 줄 가운데 USB 프린터가 뽑혀 같은 기종의 다른 대기열로 보내는 것 {줄 프린터: (대기열, 포트)} (1.0.3).
+        인쇄 · 상태 확인과 같은 규칙(app/livequeue.py) — 줄에 '→ USB006 로 대신' 을 보이는 데만 쓴다. 뒤 스레드에서 부른다."""
+        if os.name != "nt" or not presence:
+            return {}
+        try:
+            names = list(dict.fromkeys(r["printer"] for r in aliases.load_rows(self.config.get) if r.get("printer")))
+            if not names:
+                return {}
+            queues = livequeue.list_queues()
+            swaps = {}
+            for name in names:
+                live = livequeue.live_queue(name, set(names) - {name}, presence, queues)
+                if live and live != name:
+                    swaps[name] = (live, livequeue.port_of(live, queues))
+            return swaps
+        except Exception as e:
+            logger.debug("대신 쓸 대기열 조회 실패: %s", e)
+            return {}
+
+    def _apply_printer_data(self, printers, default_printer, connected, then=None, swaps=None):
         """백그라운드 조회 결과를 GUI에 반영 (GUI 스레드에서 실행)."""
         self._printers_loading = False
+        self._printer_swaps = swaps or {}
         changed = (not self._printers_loaded
                    or [p["name"] for p in printers] != self.available_printers)
         self._printers_loaded = True
@@ -1570,7 +1593,18 @@ class PrinterAPILauncher:
         else:
             text = self._paper_size_text(self._default_paper(row["combo"].get().strip()))
             color = theme.MUTE
+        swap = self._swap_text(row)
+        if swap:
+            text, color = f"{text} · {swap}" if text else swap, theme.WARN
         row["summary"].configure(text=text, text_color=color)
+
+    def _swap_text(self, row):
+        """'→ USB006 로 대신' — 이 줄의 USB 프린터가 뽑혀 같은 기종의 다른 대기열로 보낼 때 (1.0.3). 아니면 빈 글자."""
+        swap = getattr(self, "_printer_swaps", {}).get(row["combo"].get().strip())
+        if not swap:
+            return ""
+        live, port = swap
+        return f"→ {port or live} 로 대신"
 
     def _refresh_row_status(self, row, announce=False):
         """줄의 연결 표시등 갱신 (초록 연결됨 / 빨강 미연결). 프린터 목록을 조회할 때마다(30초 주기·새로고침) 불린다.
@@ -1591,6 +1625,10 @@ class PrinterAPILauncher:
         printer = row["combo"].get().strip()
         if not printer:
             return "프린터를 선택하세요"
+        swap = getattr(self, "_printer_swaps", {}).get(printer)
+        if swap:
+            return (f"{printer}: {CONNECTION_TEXT[row['status']] or '확인 중'} — 같은 기종으로 꽂힌 "
+                    f"{swap[0]}{f' ({swap[1]})' if swap[1] else ''} 로 대신 인쇄합니다")
         return f"{printer}: {CONNECTION_TEXT[row['status']] or '확인 중'}"
 
     def _on_add_printer_row(self):

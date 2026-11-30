@@ -14,13 +14,17 @@
    기종마다 이 바이트를 제대로 주는지 몰라 보수적으로 판정한다 — usb_judgement.
 
 를 CHECK_SECONDS 마다 보고, 막히기 시작할 때 · 풀릴 때 로그에 한 줄씩 남긴다. 결과는 `GET /status` 의 printers 칸.
+
+줄의 USB 프린터가 뽑혀 같은 기종으로 꽂힌 다른 대기열로 보낼 때(app/livequeue.py, 1.0.3)는 그 대기열(live)의 상태 · 장 ·
+USB 포트를 본다. 결과의 printer 는 줄 이름 그대로, using 칸에 live. 알림 글도 줄 이름으로 (괄호에 live).
 """
 import logging
+import os
 import re
 import threading
 import time
 
-from . import events, usbport
+from . import events, livequeue, usbport
 
 logger = logging.getLogger(__name__)
 
@@ -165,10 +169,11 @@ class PrintWatch:
 
     def __init__(self, printers, local_busy, read_state=printer_state, read_jobs=windows_jobs,
                  presence=usbport.usb_port_presence, usb_status=usbport.usb_port_status,
-                 clock=time.monotonic, stuck_seconds=STUCK_SECONDS, usb_diagnose="auto"):
+                 clock=time.monotonic, stuck_seconds=STUCK_SECONDS, usb_diagnose="auto", resolve=None):
         """printers() → 지켜볼 프린터 이름들. local_busy() → [(프린터, 지금 상태로 지낸 초)] — 이 프로그램 큐에서 넘기는 중인 장.
         usb_diagnose: [USB 진단] 에 쓸 조회 (usbport.usb_port_diagnose 모양). "auto" 면 진짜 usb_status 일 때만 진짜 진단,
-        시험처럼 usb_status 를 바꿔 넣으면 진단하지 않는다 (None)."""
+        시험처럼 usb_status 를 바꿔 넣으면 진단하지 않는다 (None).
+        resolve(name, taken, presence, queues) → 지금 쓸 대기열 (1.0.3). None 이면 livequeue.live_queue (시험은 가짜로)."""
         self._printers = printers
         self._local_busy = local_busy
         self._read_state = read_state
@@ -187,6 +192,7 @@ class PrintWatch:
         if usb_diagnose == "auto":
             usb_diagnose = usbport.usb_port_diagnose if usb_status is usbport.usb_port_status else None
         self._usb_diagnose = usb_diagnose
+        self._resolve = resolve or livequeue.live_queue
         self._diagnosed = set()   # [USB 진단] 을 남긴 프린터 (이 프로세스에서 한 번)
         self._diag_noted = {}     # 프린터 → 아직 묻지 못한 까닭으로 남긴 글 (같은 글은 다시 남기지 않는다)
         self._thread = None
@@ -250,17 +256,24 @@ class PrintWatch:
             presence = self._presence()
         except Exception:
             presence = None
+        queues = self._queues(presence)
         rows = []
         for name in names:
+            # 줄의 USB 프린터가 뽑혀 있으면 같은 기종으로 꽂힌 대기열 (1.0.3) — 아래는 모두 그 이름(live)으로 본다
             try:
-                state = self._read_state(name, presence)
+                live = self._resolve(name, set(names) - {name}, presence, queues) or name
+            except Exception:
+                live = name
+            try:
+                state = self._read_state(live, presence)
             except Exception as e:
                 state = {"state": "unknown", "detail": str(e)}
-            jobs = self._read_jobs(name)
+            jobs = self._read_jobs(live)
+            work = busy.get(live) or busy.get(name)
             # 대기열을 못 읽었으면(None) 쉬는지 모른다 — 포트를 열지 않는다
-            idle = jobs is not None and not jobs and not busy.get(name) \
+            idle = jobs is not None and not jobs and not work \
                 and state.get("state") not in ("disconnected", "missing")
-            rows.append((name, state, jobs, idle))
+            rows.append((live, state, jobs, idle))
         # 한 프린터를 두 이름(드라이버)으로 쓰는 PC — 한쪽이 인쇄 중이면 같은 포트를 열지 않는다
         in_use = {p for name, state, jobs, idle in rows if not idle for p in _ports(state.get("port"))}
         asked = {p for name, state, jobs, idle in rows if idle for p in _ports(state.get("port"))} - in_use
@@ -274,15 +287,28 @@ class PrintWatch:
         else:
             usb = self._read_usb(asked)
         report = []
-        for name, state, jobs, idle in rows:
-            usb_byte = self._update_usb(name, state, usb if idle else {}, asked if idle else ())
+        for (live, state, jobs, idle), name in zip(rows, names):
+            usb_byte = self._update_usb(live, state, usb if idle else {}, asked if idle else ())
             with self._lock:
-                result = self.assess(name, state, jobs, busy.get(name, 0.0), usb_byte)
+                result = self.assess(live, state, jobs, busy.get(live) or busy.get(name, 0.0), usb_byte)
+            result["printer"] = name                 # 줄 이름 그대로 — 관리자 화면 · [기록] 은 이 이름으로 안다
+            if live != name:
+                result["using"] = live
             report.append(result)
             self._log_change(result)
         with self._lock:
             self._report = report
         return report
+
+    def _queues(self, presence):
+        """윈도우 대기열 목록 — 이번 확인에서 줄마다 대기열을 해석할 때 한 번만 읽어 같이 쓴다. 진짜 해석일 때만 (윈도우)."""
+        if self._resolve is not livequeue.live_queue or os.name != "nt" or not presence:
+            return None
+        try:
+            return livequeue.list_queues()
+        except Exception as e:
+            logger.debug("윈도우 대기열 목록을 읽지 못했습니다: %s", e)
+            return None
 
     def _read_usb(self, ports):
         """쉬고 있는 프린터의 포트만 묻는다 — 인쇄 중(대기열에 장이 있거나 넘기는 중)이면 스풀러가 포트를 쓰니 열지 않는다.
@@ -386,13 +412,15 @@ class PrintWatch:
 
     def _log_change(self, result):
         name, problem = result["printer"], result["problem"]
+        # 다른 대기열로 대신 보내는 중이면 괄호에 함께 — 'EPSON L8050 Series → EPSON L8050 Series (2 복사)'
+        shown = f"{name} → {result['using']}" if result.get("using") else name
         before = self._alerted.get(name, "")
         if problem and problem != before:
-            logger.warning("[인쇄 확인] %s — %s (대기 %d장)", name, problem, result["queued"])
-            events.note(events.printer_problem(name, problem))   # 화면 [기록] — 쉬운 말로
+            logger.warning("[인쇄 확인] %s — %s (대기 %d장)", shown, problem, result["queued"])
+            events.note(events.printer_problem(shown, problem))   # 화면 [기록] — 쉬운 말로
         elif not problem and before:
-            logger.warning("[인쇄 확인] %s — 다시 정상입니다", name)
-            events.note(events.printer_ok(name))
+            logger.warning("[인쇄 확인] %s — 다시 정상입니다", shown)
+            events.note(events.printer_ok(shown))
         self._alerted[name] = problem
 
     def report(self):

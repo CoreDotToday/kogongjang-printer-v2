@@ -202,6 +202,11 @@ def printer_ok(printer):
     return f"다시 정상입니다{_on(printer)}", OK
 
 
+def printer_swapped(printer, live):
+    """줄의 USB 프린터가 뽑혀 있어 같은 기종으로 꽂힌 다른 대기열로 보낼 때 (app/livequeue.py, 1.0.3). 바뀔 때만 남긴다."""
+    return f"줄의 프린터가 꽂혀 있지 않아 같은 기종의 다른 프린터로 보냅니다 ({printer} → {live})", WARN
+
+
 # ---- 인터넷 (app/network.py 의 {type, label, ssid}) ---------------------------------------------
 def network_changed(before, after):
     """연결이 바뀌었을 때 한 줄. 바뀌지 않았거나 '알 수 없음' 이면 None."""

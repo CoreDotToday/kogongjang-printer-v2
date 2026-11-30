@@ -217,6 +217,37 @@ class PrintWatchTest(unittest.TestCase):
         self.assertIn("다시 정상", logs.output[1])
         self.assertTrue(all(r["ok"] for r in watch.report()))
 
+    def test_an_unplugged_row_is_watched_through_its_stand_in(self):
+        """1.0.3 — 줄의 프린터 A 가 뽑혀 B 로 대신 보내면 B 의 상태 · 장 · USB 포트를 본다. 결과는 줄 이름 A, using=B."""
+        seen, resolved, asked = [], [], []
+
+        def resolve(name, taken, presence, queues):
+            resolved.append((name, set(taken)))
+            return {"A": "B"}.get(name, name)
+
+        def read_state(name, presence):
+            seen.append(("state", name))
+            return {"state": "ready", "detail": "", "port": {"B": "USB006"}.get(name, "USB001")}
+
+        def read_jobs(name):
+            seen.append(("jobs", name))
+            return [job(1)] if name == "B" else []
+
+        watch = printwatch.PrintWatch(lambda: ["A", "C"], lambda: [("B", 130.0)], read_state=read_state,
+                                      read_jobs=read_jobs, presence=lambda: {"USB006": True},
+                                      usb_status=lambda ports: asked.append(list(ports)) or {},
+                                      clock=lambda: self.now[0], stuck_seconds=120, resolve=resolve)
+        with self.assertLogs("app.printwatch", "WARNING") as logs, mock.patch.object(printwatch.events, "note") as note:
+            a, c = watch.check_once()
+        self.assertEqual(resolved, [("A", {"C"}), ("C", {"A"})])
+        self.assertEqual(seen, [("state", "B"), ("jobs", "B"), ("state", "C"), ("jobs", "C")])
+        self.assertEqual((a["printer"], a["using"]), ("A", "B"))
+        self.assertNotIn("using", c)
+        self.assertTrue(a["stuck"])                         # B 로 넘기는 중인 장(busy) 도 B 이름으로 센다
+        self.assertEqual(asked, [["USB001"]])              # 인쇄 중인 B 의 포트(USB006)는 열지 않는다
+        self.assertIn("[인쇄 확인] A → B — ", logs.output[0])
+        note.assert_called_once_with(printwatch.events.printer_problem("A → B", printwatch.STUCK_TEXT))
+
 
 USB_READY = {"state": "ready", "detail": "", "port": "USB001"}
 

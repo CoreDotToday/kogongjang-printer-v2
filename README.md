@@ -138,12 +138,32 @@ requirements.txt       고정 버전 의존성 (런타임 + 빌드)
 2. 이전 `error.log`를 `error.log.1`로 보존하고 stderr를 새 `error.log`로 (콘솔이 있으면 양쪽에, 라인 버퍼링)
 3. `config.port`로 `GET /health` 프로브 → 응답에 `"coredot-printer"`가 있으면 "이미 실행 중" 경고 후 종료
    (남의 서비스가 포트를 쓰는 경우엔 GUI를 띄워 포트를 바꿀 수 있게 함)
+3-1. **켤 때 교체** (1.0.2, `updater.apply_on_boot`) — 지난번에 받아 둔 확인된 새 판이 있으면 GUI · 키오스크 크롬을 열기 전에
+   교체 스크립트를 띄우고 끝낸다 (새 판이 `--after-update` 로 켜진다). 받아 둔 게 없으면 기다리지 않고 다음 단계로
 4. GUI: `data/`에 번들 기본 자산 1회 복사 → 설정 복원 → 인쇄 워커 기동 → 프린터 목록 백그라운드 조회
 5. `auto_start`가 켜져 있으면 레지스트리 경로를 현재 exe로 갱신하고 0.5초 뒤 서버 자동 시작
 
 ### 서버 시작/중지 (`gui` ↔ `server.UvicornServer`)
 
-- 바인드 호스트: `allow_external`이 참이면 `0.0.0.0`, 아니면 `127.0.0.1` (재시작 시 적용)
+- 바인드 호스트: `allow_external`이 참이면 `0.0.0.0`, 아니면 `127.0.0.1` (재시작 시 적용). **1.0.2 부터 기본은 끔(127.0.0.1)** —
+  같은 PC 의 키오스크 크롬(https 사이트 → `http://localhost:8000`)은 그대로 된다. 다른 출처 허용(CORS `*`)은 이것과 따로라 그대로 둔다.
+  설정에 사용자가 [외부 접속 허용] 으로 켜 둔 값이 있으면 그 값을 쓴다 (`config.allow_external`)
+
+### 자동 업데이트 (`app/updater.py`, 1.0.2)
+
+낮에 손님이 있을 때 저절로 바뀌지 않는다. 새 판 확인 · 받기는 뒤에서 하고, 바꾸는 때는 아래 둘뿐이다.
+
+- **확인 · 받기**: 켜고 2분 뒤 한 번, 그 뒤로 **1시간마다** 공개 릴리스(`CoreDotToday/kogongjang-printer-v2`, 설정 `update_repo`)의
+  latest 를 본다. 더 높은 판이면 exe 옆 `.download` 로 받고 크기 · SHA256(GitHub digest)을 확인해 `.download.json`(태그 · 지문)에 적어 둔다 (`ready`).
+  앱 화면 버전 옆의 **[업데이트 확인]** 은 한 시간을 기다리지 않고 바로 확인 · 받는다 (바꾸지는 않는다).
+- **① PC(프로그램)를 켤 때**: 받아 둔 판이 있으면 크롬을 열기 전에 바꾼다 — 지문을 다시 보고, 판 번호가 지금보다 높을 때만.
+  `--after-update` 로 켜진 직후에는 바꾸지 않는다. 같은 판으로 2번 바꾸려 했는데도 옛 판이면 더 하지 않는다 (화면 버튼으로는 된다).
+  그래서 낮에 받아 둔 새 판은 다음 날 아침 PC 를 켤 때 들어간다.
+- **② 앱 화면의 [지금 v1.0.x 로 바꾸기]**: 받아 둔 판이 있을 때만 보인다. 확인 창 뒤 바꾼다. 인쇄 대기열이 비어 있지 않으면 거절한다.
+- 바꾸기는 1.0.1 의 교체 스크립트 그대로 (숨긴 콘솔 · 파일로 확인 · 60번 상한 뒤 강제 종료 · 못 바꾸면 .bak 되돌림).
+  설정 · 기기 ID · 인쇄 기록 · 장수는 exe 와 따로 있어 그대로다.
+- 관리자 화면(CMS)에서는 판만 본다 — `GET /status` 의 `update` 칸. CMS 에서 바꾸는 API 는 없다 (1.0.2 에서 뺐다).
+- 소스(.py) 실행 · 설정 `auto_update: false` 면 꺼짐.
 - 시작 판정은 200ms 간격으로 `uvicorn.Server.started`를 폴링 (최대 5초). 스레드가 죽으면(포트 충돌) 실패 팝업
 - 세대 토큰(`_server_generation`)으로 중지 후 남은 폴링 체인을 무효화
 - `stop()`은 `should_exit` 후 스레드 `join(3초)` — 포트 해제를 보장해 즉시 재시작 가능
@@ -307,9 +327,10 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 |---|---|---|---|
 | GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.11","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
-| POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true`); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다. `back`(선택) = 뒷면 그림 — 앞 · 뒤를 한 작업 두 쪽으로 양면 (`duplex:true`). 중앙제어면 두 쪽짜리 TIFF 그대로 중앙으로 넘기고(2.10.13), 지시를 받은 PC 는 그 프린터가 양면을 못 하면 찍지 않고 실패로 돌려준다. `file` 은 PDF 도 된다 (2026-11-10) — 쪽마다 300dpi 그림으로, 두 쪽이면 1쪽 앞 · 2쪽 뒤의 양면 카드 (`back` 과 같다) | 400 프린터 없음/이미지 아님 · 양면 못 함(`X-Print-Reason: no-duplex`) · PDF 세 쪽 이상 · PDF 와 `back` 을 함께 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
+| POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true` — 처음 답 그대로에 지금 진행 상태 `progress` 를 더한다. 다시 켠 뒤에도 하루 동안 `{status:"queued",job_id:"pending-<열쇠>",duplicate:true,progress:"unknown"}` 처럼 분명히 1.0.2); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다. `back`(선택) = 뒷면 그림 — 앞 · 뒤를 한 작업 두 쪽으로 양면 (`duplex:true`). 중앙제어면 두 쪽짜리 TIFF 그대로 중앙으로 넘기고(2.10.13), 지시를 받은 PC 는 그 프린터가 양면을 못 하면 찍지 않고 실패로 돌려준다. `file` 은 PDF 도 된다 (2026-11-10) — 쪽마다 300dpi 그림으로, 두 쪽이면 1쪽 앞 · 2쪽 뒤의 양면 카드 (`back` 과 같다) | 400 프린터 없음/이미지 아님 · 양면 못 함(`X-Print-Reason: no-duplex`) · PDF 세 쪽 이상 · PDF 와 `back` 을 함께 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->
-| GET | `/print-jobs/by-key/{job_key}` | `{job_id,status}` — 사이트의 열쇠로 장을 찾는다 (보내는 중에 화면이 닫혀 작업 번호를 못 받은 장). 이 PC 의 기억 → 보낼 줄 기록 → 중앙에 묻기 순. 첫 요청이 아직 처리 중이면 202 `{job_id:null,status:"processing"}`, 초기화 전에 중앙이 받은 장은 `status:"unknown"` | 404 받은 적 없음 · 503 중앙제어가 켜져 있는데 중앙에 묻지 못함 (잠시 뒤 다시) |
+| GET | `/print-jobs/by-key/{job_key}` | `{job_id,status[,error]}` — 사이트의 열쇠로 장을 찾는다 (보내는 중에 화면이 닫혀 작업 번호를 못 받은 장). 1.0.2 부터 `status` 는 처음 답(queued)이 아니라 **지금 진행 상태** (`queued`/`printing`/`done`/`error`, 실패면 `error` 글). 첫 요청이 아직 처리 중이면 202 `{job_id:null,status:"processing"}`. 프로그램을 다시 켜기 전에 받은 장은 `{job_id:"pending-<열쇠>",status:"unknown",error}` (나왔는지 모름) | 404 받은 적 없음 |
+| GET | `/status` | 관리자 화면(지역별)이 읽는 이 PC 의 상태 — `site{name,device_id,host}` · `network` · `printers[{printer,state,detail,queued,stalled_seconds,stuck,ok,problem}]` · `prints[{date,sent,failed}]`(90일, `failed` 에 받지 않은(400) 장도 센다 — 1.0.2) · **`last_reject`** `{at:ISO,reason}` 또는 `null` (마지막으로 받지 않은 장, 다시 켜면 null) · **`update`** `{version:"1.0.2", latest:"v1.0.3"\|null (마지막으로 본 공개 최신 판 — 지금과 같을 수도), ready:"v1.0.3"\|null (받아 두고 확인을 마친 판), downloading:bool, status:"한 줄", checked_at:ISO\|null (마지막으로 확인에 성공한 때)}` · `ok` · `checked_at`(유닉스 초). 막힘 글(`problem`)은 고정 — 얼마나는 `stalled_seconds` | |
 | GET | `/print-jobs/{job_id}` | `{id,status:queued\|printing\|done\|error,file,printer,error}`. `central-<번호>` 는 중앙 작업(`print_no`, `central_status` 추가) | 404 · 502 (중앙에 닿지 않음) |
 | GET | `/templates` | `{"templates":[{id,name,size,dpi,orientation,params:[{param,type,required}]}],"count"}` | |
 | POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·URL·data URI ≤20MB) | 400/404/413/503 |
@@ -331,7 +352,9 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | `printer` | str | - | 기본 프린터 — GUI 프린터 설정의 첫 줄 (API 기본값) |
 | `printer_rows` | list | [] | 프린터 줄 `[{alias, printer, devmode(base64), paper}]`. 첫 항목이 기본 프린터(`printer`와 같아야 하며, 어긋나면 `printer`를 따르고 그 줄의 속성은 버림). 요청마다 읽음. `devmode`는 이 PC의 드라이버에 묶여 있어 다른 PC로 옮기면 무시됨 (줄당 수십 KB) |
 | `auto_start` | bool | false | Windows 로그인 시 자동 실행 + 서버 자동 시작 |
-| `allow_external` | bool | true | 0.0.0.0 바인드 (끄면 127.0.0.1) |
+| `allow_external` | bool | false (1.0.2 — 전엔 true) | 켜면 0.0.0.0 바인드 (같은 네트워크의 다른 기기도), 끄면 127.0.0.1 (같은 PC 만). 적어 둔 값이 있으면 그 값 |
+| `auto_update` | bool | true | 새 판을 1시간마다 받아 두고 켤 때 바꾼다 (exe 실행일 때만) |
+| `update_repo` | str | `CoreDotToday/kogongjang-printer-v2` | 새 판을 볼 공개 릴리스 저장소 |
 | `allow_remote_control` | bool | false | 다른 기기의 `/shutdown`·`/close-kiosk` 허용. 요청마다 읽음 |
 | `kiosk_url`, `saved_urls` | str, list | - | 키오스크 URL과 저장 목록 |
 | `kiosk_auto_open` | bool | false | 서버 시작 시 Chrome 자동 열기 |
@@ -397,7 +420,10 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 
 | 파일 | 대상 |
 |---|---|
-| `test_config.py` | 기본값·영속화·손상 파일·포트 검증·원자 저장 |
+| `test_config.py` | 기본값·영속화·손상 파일·포트 검증·원자 저장 · 외부 접속 기본 끔(1.0.2) |
+| `test_updater.py` · `test_swap_script.py` | 새 판 확인 · 받기 · 지문 · 켤 때 교체 판단 · `/status` update 칸 · 1시간 확인 · [지금 바꾸기] · 교체 스크립트 |
+| `test_print_answers.py` | 받지 않은 장(400)도 실패로 세기 · `last_reject` · by-key 지금 상태 · 다시 켠 뒤 `duplicate` |
+| `test_gui_update.py` | 화면의 [업데이트 확인] · [지금 바꾸기] (창은 띄우지 않음) |
 | `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain·작업별 드라이버 설정 전달 |
 | `test_template.py` | 스키마 검증·기본값·data/ 우선·경로 조작 방지·저장 라운드트립 |
 | `test_kiosk.py` | subprocess mock — 재실행 시 이전 핸들 종료, 죽은 핸들에도 프로필 정리 (WMI 결과는 가짜, Windows 에선 진짜 WMI 조회도 — 다른 프로그램은 띄우지 않음) |

@@ -16,6 +16,7 @@ protection.macs)으로 지켜, 밖에서 고친 값을 버리거나 무시할 �
 winreg · ctypes 는 함수 안에서 부른다 — 맥 시험에서 가짜 winreg 를 넘겨 쓴다.
 """
 import ctypes
+import ipaddress
 import logging
 import os
 from urllib.parse import urlsplit
@@ -29,21 +30,35 @@ _SEE_MASK_NOCLOSEPROCESS = 0x00000040
 _SEE_MASK_NOASYNC = 0x00000100
 _SW_HIDE = 0
 _ERROR_CANCELLED = 1223          # UAC 창에서 [아니요]
+_COINIT_APARTMENTTHREADED = 0x2
+_COINIT_DISABLE_OLE1DDE = 0x4
 _WAIT_OBJECT_0 = 0
 
 # 결과 (apply 의 첫 값)
 SET, ALREADY, REFUSED, FAILED, UNSUPPORTED = "set", "already", "refused", "failed", "unsupported"
 
 
+def _plain_host(host):
+    """호스트 이름에 글자 · 숫자 · '-' · '.' · '_' 만 있는가 (IPv6 는 주소 모양). urlsplit 은 '"' · 빈칸 같은 글자도 호스트로 돌려준다 —
+    그대로 reg.exe 인자(/d "…")에 들어가면 따옴표가 풀려 다른 인자가 끼어든다 (관리자 권한으로 도는 명령)."""
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+            return True
+        except ValueError:
+            return False
+    return all(c.isalnum() or c in "-._" for c in host)
+
+
 def site_origin(url):
     """키오스크 주소 → 정책에 넣을 origin ('https://imaum-kiosk.chldo.ai'). 기본 포트는 빼고, 다른 포트는 붙인다.
-    http(s) 가 아니거나 호스트가 없으면 None."""
+    http(s) 가 아니거나 호스트가 없거나 호스트에 이상한 글자가 있으면 None."""
     try:
         u = urlsplit(str(url or "").strip())
         port = u.port
     except ValueError:
         return None
-    if u.scheme not in ("http", "https") or not u.hostname:
+    if u.scheme not in ("http", "https") or not u.hostname or not _plain_host(u.hostname):
         return None
     host = u.hostname
     if ":" in host:
@@ -167,6 +182,19 @@ def run_elevated(exe, arguments, timeout_ms=REG_EXE_TIMEOUT_MS):
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
 
+    # ShellExecuteEx 는 셸 확장을 COM 으로 부를 수 있어 COM 을 먼저 켜 두라고 한다 (MS 문서) — 이 함수는 GUI 의 뒤 스레드에서 돈다
+    ole32 = ctypes.WinDLL("ole32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    com = ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED | _COINIT_DISABLE_OLE1DDE) >= 0   # S_OK · S_FALSE
+    try:
+        return _shell_execute_and_wait(shell32, kernel32, exe, arguments, timeout_ms)
+    finally:
+        if com:
+            ole32.CoUninitialize()
+
+
+def _shell_execute_and_wait(shell32, kernel32, exe, arguments, timeout_ms):
     info = _ShellExecuteInfo()
     info.cbSize = ctypes.sizeof(info)
     info.fMask = _SEE_MASK_NOCLOSEPROCESS | _SEE_MASK_NOASYNC
@@ -204,7 +232,8 @@ def apply(url, reg=None, runner=None):
         return UNSUPPORTED, "윈도우에서만 할 수 있습니다"
     values = read_values(reg)
     if values is None:
-        values = {}   # 못 읽었다 — 쓰기는 해 보고, 끝나고 다시 읽어 확인한다
+        # 못 읽으면 쓰지 않는다 — 빈 것으로 치고 쓰면 '1' 번에 있던 다른 사이트의 값을 덮어쓴다 (있던 값은 그대로가 약속)
+        return FAILED, "지금 정책을 읽지 못해 있던 값을 지킬 수 없어 쓰지 않았습니다"
     origin, slot = plan(url, values)
     if slot is None:
         return ALREADY, origin

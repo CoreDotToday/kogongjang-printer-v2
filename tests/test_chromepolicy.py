@@ -50,6 +50,15 @@ class OriginTest(unittest.TestCase):
         for bad in ("", None, "file:///C:/a.html", "imaum-kiosk.chldo.ai", "https://", "http://a:99999"):
             self.assertIsNone(o(bad), bad)
 
+    def test_odd_host_never_reaches_reg_exe(self):
+        """urlsplit 은 '"' · 빈칸도 호스트로 준다 — 그대로면 관리자 권한 reg.exe 의 /d "…" 따옴표가 풀린다. 그런 주소는 쓰지 않는다."""
+        o = chromepolicy.site_origin
+        for bad in ('https://a.example" /v 1 /d "x', "https://a b.example", "https://a%22b.example", "https://a;b.example"):
+            self.assertIsNone(o(bad), bad)
+        self.assertEqual(o("https://[::1]:8443/x"), "https://[::1]:8443")
+        self.assertEqual(o("https://키오스크.example"), "https://키오스크.example")
+        self.assertEqual(o("http://my_kiosk.local"), "http://my_kiosk.local")
+
 
 class SlotTest(unittest.TestCase):
     def test_next_free_number(self):
@@ -131,6 +140,15 @@ class ApplyTest(unittest.TestCase):
         run, calls = self.runner(reg)
         self.assertEqual(chromepolicy.apply(self.URL, reg, run)[0], chromepolicy.SET)
         self.assertIn("/v 1 ", calls[0][1])
+
+    def test_unreadable_policy_is_not_overwritten(self):
+        """지금 값을 못 읽으면 쓰지 않는다 — 빈 것으로 치면 '1' 번(다른 사이트)을 덮어쓴다. 관리자 권한도 묻지 않는다."""
+        reg = FakeWinreg(deny=True)
+        run, calls = self.runner(reg)
+        result, why = chromepolicy.apply(self.URL, reg, run)
+        self.assertEqual(result, chromepolicy.FAILED)
+        self.assertIn("읽지 못해", why)
+        self.assertEqual(calls, [])
 
     def test_refused_and_failed(self):
         reg = FakeWinreg({})

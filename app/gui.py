@@ -16,7 +16,7 @@ import customtkinter as ctk
 
 from . import APP_COPYRIGHT, APP_DIR_NAME, APP_NAME, APP_NAME_EN, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import aliases, autostart, cleanup, devmode, diag, events, infopage, network, place, updater
-from . import kiosk, theme, touch
+from . import chromepolicy, kiosk, theme, touch
 from .api import jobs, print_idle, print_quiet_for, set_selected_printer, start_monitors, watch
 from .changelog import CHANGELOG, parse_change
 from .config import allow_external, bind_host, get_config
@@ -38,6 +38,13 @@ STATUS_SEP = "  ·  "          # 프린터 선택 목록의 "프린터 이름  �
 CHROME_LOCAL_NETWORK_HINT = (
     "이 프로그램이 연 키오스크 크롬은 '로컬 네트워크' 허용을 묻지 않고 이 프로그램으로 인쇄를 보냅니다 (그 키오스크 창에서만). "
     "크롬을 손으로 열어 사이트를 쓰면 처음 인쇄할 때 크롬이 물으니 [허용] 을 누르세요.")
+
+# 카메라 자동 허용 — 크롬 정책 (app/chromepolicy.py, 1.0.3). 윈도우 크롬은 전용 프로필 설정(1.0.1)만으로는 여전히 물었다
+CAMERA_POLICY_HINT = (
+    "키오스크 URL 의 사이트가 묻지 않고 카메라를 쓰게 크롬 정책에 넣습니다 — 관리자 권한 창에서 [예]. 키오스크 크롬을 다시 열면 "
+    "적용됩니다. 키오스크 URL 을 바꾸면 다시 눌러야 합니다.")
+CAMERA_STATUS_TEXT = {True: ("● 설정됨", theme.OK), False: ("● 안 됨", theme.BAD)}
+CAMERA_STATUS_DELAY_MS = 400   # URL 칸에 적는 동안은 미뤘다가 한 번 읽는다
 
 MAX_LOG_LINES = 1000          # GUI 기술 기록([기록] 탭의 [자세히 보기]) 최대 줄 수 (링 버퍼)
 TAB_BASIC = "기본"
@@ -765,6 +772,23 @@ class PrinterAPILauncher:
         self.kiosk_args_container.pack(fill='x', padx=10, pady=(0, 4))
         self._add_kiosk_arg_row()
 
+        # 카메라 자동 허용 — 크롬 정책(관리자 권한). 버튼 옆은 지금 키오스크 주소가 정책에 들어 있는지 (1.0.3)
+        camera_frame = ctk.CTkFrame(adv, fg_color="transparent")
+        camera_frame.pack(fill='x', padx=10, pady=(2, 0))
+        self.camera_button = ctk.CTkButton(
+            camera_frame, text="카메라 자동 허용 설정 (관리자 권한)", command=self._on_camera_policy, font=font, width=250,
+            **theme.SECONDARY)
+        self.camera_button.pack(side='left', padx=5)
+        self.camera_status = ctk.CTkLabel(camera_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+                                          text_color=theme.MUTE)
+        self.camera_status.pack(side='left', padx=(8, 0))
+        ctk.CTkLabel(
+            adv, text=CAMERA_POLICY_HINT, font=small, text_color=theme.MUTE,
+            wraplength=560, justify='left').pack(fill='x', padx=15, pady=(2, 2), anchor='w')
+        self._camera_status_job = None
+        self._camera_busy = False
+        self.kiosk_url_var.trace_add("write", lambda *_: self._schedule_camera_status())
+
         # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 크롬이 '로컬 네트워크' 허용을 한 번 묻는다 — 화면에서 [허용].
         # 예전 [크롬 허용 미리 하기] 버튼(관리자로 크롬 정책 기록)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24, 사용자 결정)
         ctk.CTkLabel(
@@ -1193,6 +1217,7 @@ class PrinterAPILauncher:
 
         # [고급 설정] 을 펴 두었으면 그대로 (기본은 접힘)
         self._show_advanced(self.config.get(ADVANCED_OPEN_KEY, False) is True, remember=False)
+        self._refresh_camera_status()
 
     def _apply_saved_printer(self):
         """프린터 관련 저장 설정을 적용 (프린터 목록 로드 완료 후 호출)."""
@@ -1983,6 +2008,71 @@ class PrinterAPILauncher:
         """키오스크 자동 열기 체크박스 변경 시 호출"""
         self.config.set("kiosk_auto_open", self.kiosk_auto_open_var.get())
         events.note(events.settings_saved(f"서버 시작 시 크롬 자동 열기 {'켬' if self.kiosk_auto_open_var.get() else '끔'}"))
+
+    def _schedule_camera_status(self):
+        """키오스크 URL 칸이 바뀌면 조금 뒤 한 번 '설정됨 / 안 됨' 을 다시 읽는다 (적는 글자마다 읽지 않게)."""
+        if self._camera_status_job is not None:
+            try:
+                self.root.after_cancel(self._camera_status_job)
+            except Exception:
+                pass
+        self._camera_status_job = self.root.after(CAMERA_STATUS_DELAY_MS, self._refresh_camera_status)
+
+    def _refresh_camera_status(self):
+        """버튼 옆 — 지금 키오스크 주소의 origin 이 크롬 정책(HKLM, 읽기는 권한 필요 없음)에 있는지."""
+        self._camera_status_job = None
+        url = self.kiosk_url_var.get().strip()
+        try:
+            state = chromepolicy.status(url)
+        except Exception as e:
+            logger.debug("카메라 정책 확인 실패: %s", e)
+            state = None
+        if state is None:
+            text = ("윈도우에서만" if os.name != "nt" else
+                    "키오스크 URL 이 없습니다" if not chromepolicy.site_origin(url) else "확인 못 함")
+            color = theme.MUTE
+        else:
+            text, color = CAMERA_STATUS_TEXT[state]
+        self.camera_status.configure(text=text, text_color=color)
+
+    def _on_camera_policy(self):
+        """[카메라 자동 허용 설정] — UAC 로 관리자 권한을 받아 크롬 정책에 키오스크 origin 을 넣는다 (뒤 스레드, 끝나면 기록에 한 줄)."""
+        if self._camera_busy:
+            return
+        url = self.kiosk_url_var.get().strip()
+        if not chromepolicy.site_origin(url):
+            messagebox.showwarning("카메라 자동 허용", "먼저 키오스크 URL 을 적어 주세요.")
+            return
+        self._remember_kiosk_inputs()
+        self._camera_busy = True
+        self.camera_button.configure(state='disabled')
+        self.camera_status.configure(text="관리자 권한 창을 확인하세요…", text_color=theme.WARN)
+
+        def worker():
+            try:
+                result = chromepolicy.apply(url)
+            except Exception as e:
+                logger.exception("카메라 자동 허용 설정 실패")
+                result = (chromepolicy.FAILED, str(e))
+            self.root.after(0, lambda: self._camera_policy_done(*result))
+        threading.Thread(target=worker, daemon=True, name="camera-policy").start()
+
+    def _camera_policy_done(self, result, detail):
+        self._camera_busy = False
+        self.camera_button.configure(state='normal')
+        if result == chromepolicy.SET:
+            self._append_log(f"크롬 카메라 정책에 넣었습니다: {detail} — 키오스크 크롬을 다시 열면 적용됩니다\n")
+            events.note(events.camera_policy_set())
+        elif result == chromepolicy.ALREADY:
+            self._append_log(f"크롬 카메라 정책에 이미 있습니다: {detail}\n")
+            events.note(events.camera_policy_already())
+        elif result == chromepolicy.REFUSED:
+            self._append_log("카메라 자동 허용 — 관리자 권한 창에서 [아니요] 를 눌렀습니다\n")
+            events.note(events.camera_policy_refused())
+        else:
+            self._append_log(f"카메라 자동 허용 설정 실패: {detail}\n")
+            events.note(events.camera_policy_failed())
+        self._refresh_camera_status()
 
     def _open_kiosk_chrome(self):
         """키오스크 모드로 크롬 열기"""

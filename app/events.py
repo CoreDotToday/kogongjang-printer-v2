@@ -241,3 +241,20 @@ def update_applied(version):
 # ---- 설정 ------------------------------------------------------------------------------------
 def settings_saved(what):
     return f"설정을 저장했습니다 — {what}", INFO
+
+
+# ---- 키오스크 크롬 카메라 자동 허용 (app/chromepolicy.py, 1.0.3) -----------------------------------
+def camera_policy_set():
+    return "카메라 자동 허용을 설정했습니다 — 키오스크 크롬을 다시 열면 적용됩니다", OK
+
+
+def camera_policy_already():
+    return "카메라 자동 허용이 이미 설정되어 있습니다 — 안 되면 키오스크 크롬을 다시 여세요", INFO
+
+
+def camera_policy_refused():
+    return "카메라 자동 허용을 설정하지 않았습니다 — 관리자 권한 창에서 [예] 를 눌러야 합니다", WARN
+
+
+def camera_policy_failed():
+    return "카메라 자동 허용을 설정하지 못했습니다 — 손님 화면에 '카메라 허용?' 이 뜨면 [허용] 을 누르세요", BAD

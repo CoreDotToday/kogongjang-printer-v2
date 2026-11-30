@@ -161,7 +161,8 @@ def allow_camera(url, profile=None):
     설치본 없이 USB 의 exe 만으로 끝나게 여기서 넣는다. 정책 대신 이 프로그램만 쓰는 프로필의 설정 파일
     (ChromeData\\Default\\Preferences 의 카메라 허용 표)에 적는다: 관리자 권한이 필요 없고, 다른 크롬 · 다른 사이트에는
     아무 영향이 없다. 크롬이 꺼져 있을 때만 부른다(open_kiosk 가 먼저 닫는다) — 켜져 있으면 크롬이 덮어쓴다.
-    바꿨으면 True. 실패해도 크롬은 열린다(처음 한 번 허용 창이 뜰 뿐)."""
+    바꿨으면 True. 실패해도 크롬은 열린다(처음 한 번 허용 창이 뜰 뿐).
+    윈도우 크롬은 이것만으로는 여전히 물었다(현장 1.0.2) — 확실한 방법은 [고급 설정] 의 크롬 정책 버튼 (app/chromepolicy.py, 1.0.3)."""
     key = _site_origin(url)
     if not key:
         return False

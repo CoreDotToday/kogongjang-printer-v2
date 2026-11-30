@@ -655,7 +655,12 @@ def _watched_printers():
     return names + ([default] if default else [])
 
 
-watch = printwatch.PrintWatch(_watched_printers, lambda: jobs.busy())
+def _watched_taken(name):
+    """상태 확인이 그 이름을 해석할 때 뺄 대기열 — 인쇄와 같은 규칙(다른 줄이 쓰는 것만). 기본 프린터(줄 밖)는 넣지 않는다."""
+    return _taken(aliases.load_rows(get_config().get), name)
+
+
+watch = printwatch.PrintWatch(_watched_printers, lambda: jobs.busy(), taken=_watched_taken)
 _monitors_started = False
 
 

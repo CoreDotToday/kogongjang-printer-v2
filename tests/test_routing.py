@@ -174,6 +174,17 @@ class LiveQueueRouteTest(unittest.TestCase):
             got = self.api._describe_default_printer()
         self.assertEqual((got["name"], got["using"], got["connected"]), ("EPSON", "EPSON (2 복사)", True))
 
+    def test_the_status_check_takes_the_same_rows_as_printing(self):
+        """상태 확인(PrintWatch)이 빼는 대기열도 인쇄와 같은 규칙 — 다른 줄의 프린터만. 줄 밖의 기본 프린터는 넣지 않는다
+        (넣으면 인쇄는 '대신', 상태 확인은 '안 대신' 으로 갈려 [프린터 대신] 줄이 10초마다 오갔다)."""
+        api = self.api
+        with mock.patch.object(api.printing, "get_default_printer", return_value="EPSON (2 복사)"), \
+                mock.patch.object(api, "get_selected_printer", return_value=None):
+            self.assertIn("EPSON (2 복사)", api._watched_printers())
+            self.assertEqual(api._watched_taken("EPSON"), api._taken(self.rows, "EPSON"))
+            self.assertEqual(api._watched_taken("EPSON"), {"HP"})
+        self.assertIs(api.watch._taken, api._watched_taken)
+
 
 class OnceTest(unittest.TestCase):
     def test_the_same_key_is_done_once(self):

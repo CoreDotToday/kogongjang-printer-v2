@@ -169,11 +169,14 @@ class PrintWatch:
 
     def __init__(self, printers, local_busy, read_state=printer_state, read_jobs=windows_jobs,
                  presence=usbport.usb_port_presence, usb_status=usbport.usb_port_status,
-                 clock=time.monotonic, stuck_seconds=STUCK_SECONDS, usb_diagnose="auto", resolve=None):
+                 clock=time.monotonic, stuck_seconds=STUCK_SECONDS, usb_diagnose="auto", resolve=None, taken=None):
         """printers() → 지켜볼 프린터 이름들. local_busy() → [(프린터, 지금 상태로 지낸 초)] — 이 프로그램 큐에서 넘기는 중인 장.
         usb_diagnose: [USB 진단] 에 쓸 조회 (usbport.usb_port_diagnose 모양). "auto" 면 진짜 usb_status 일 때만 진짜 진단,
         시험처럼 usb_status 를 바꿔 넣으면 진단하지 않는다 (None).
-        resolve(name, taken, presence, queues) → 지금 쓸 대기열 (1.0.3). None 이면 livequeue.live_queue (시험은 가짜로)."""
+        resolve(name, taken, presence, queues) → 지금 쓸 대기열 (1.0.3). None 이면 livequeue.live_queue (시험은 가짜로).
+        taken(name) → 그 줄이 가로채면 안 되는 대기열들 (다른 줄이 쓰는 것). None 이면 지켜보는 다른 이름 전부.
+        인쇄 경로(api._taken — 프린터 줄만)와 같은 규칙을 넘겨야 한다: 지켜보는 이름에는 줄 밖의 기본 프린터도 들어 있어,
+        규칙이 다르면 같은 줄을 인쇄는 '대신', 상태 확인은 '안 대신' 으로 번갈아 판단해 [프린터 대신] 줄이 10초마다 오간다."""
         self._printers = printers
         self._local_busy = local_busy
         self._read_state = read_state
@@ -193,6 +196,7 @@ class PrintWatch:
             usb_diagnose = usbport.usb_port_diagnose if usb_status is usbport.usb_port_status else None
         self._usb_diagnose = usb_diagnose
         self._resolve = resolve or livequeue.live_queue
+        self._taken = taken
         self._diagnosed = set()   # [USB 진단] 을 남긴 프린터 (이 프로세스에서 한 번)
         self._diag_noted = {}     # 프린터 → 아직 묻지 못한 까닭으로 남긴 글 (같은 글은 다시 남기지 않는다)
         self._thread = None
@@ -261,7 +265,8 @@ class PrintWatch:
         for name in names:
             # 줄의 USB 프린터가 뽑혀 있으면 같은 기종으로 꽂힌 대기열 (1.0.3) — 아래는 모두 그 이름(live)으로 본다
             try:
-                live = self._resolve(name, set(names) - {name}, presence, queues) or name
+                taken = self._taken(name) if self._taken else set(names) - {name}
+                live = self._resolve(name, taken, presence, queues) or name
             except Exception:
                 live = name
             try:

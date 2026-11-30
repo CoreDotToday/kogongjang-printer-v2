@@ -248,6 +248,26 @@ class PrintWatchTest(unittest.TestCase):
         self.assertIn("[인쇄 확인] A → B — ", logs.output[0])
         note.assert_called_once_with(printwatch.events.printer_problem("A → B", printwatch.STUCK_TEXT))
 
+    def test_taken_hook_replaces_the_other_watched_names(self):
+        """taken 을 넘기면 지켜보는 다른 이름 대신 그것으로 뺀다 (api — 인쇄와 같은 규칙). 실패하면 줄 이름 그대로."""
+        resolved = []
+
+        def resolve(name, taken, presence, queues):
+            resolved.append((name, set(taken)))
+            return name
+
+        def taken(name):
+            if name == "D":
+                raise RuntimeError("설정을 못 읽음")
+            return {"C"} - {name}
+
+        watch = printwatch.PrintWatch(lambda: ["A", "C", "D"], lambda: [], read_state=lambda n, presence: READY,
+                                      read_jobs=lambda n: [], presence=lambda: {}, clock=lambda: self.now[0],
+                                      resolve=resolve, taken=taken)
+        report = watch.check_once()
+        self.assertEqual(resolved, [("A", {"C"}), ("C", set())])   # 기본 프린터 D 는 빼지 않는다
+        self.assertEqual([r["printer"] for r in report], ["A", "C", "D"])
+
 
 USB_READY = {"state": "ready", "detail": "", "port": "USB001"}
 

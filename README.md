@@ -42,7 +42,7 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
 
   `GET /status` 의 printers 는 `printer` 가 줄 이름 그대로이고, 대신 보내는 중이면 `using` 칸에 실제 대기열(상태 · 장 · USB 포트 ·
   [USB 진단] 은 그 대기열로 본다). `/printers` 의 `default_printer` 에도 `using`. [기본] 탭의 그 줄 용지 글 옆에 '→ USB006 로 대신'.
-- **USB 용지 감지가 윈도우에서 한 줄도 안 나오던 것** (`app/usbport.py`): 1.0.2 는 상태 요청(IOCTL_USBPRINT_GET_LPT_STATUS)을
+- **USB 용지 감지 — 늦게 답하는 장치** (`app/usbport.py`): 1.0.2 는 상태 요청(IOCTL_USBPRINT_GET_LPT_STATUS)을
   동기 핸들로 보내 장치가 늦게 답하면 3초 시간 제한에 걸린 조회의 답을 버리고 `logger.debug` 로만 남겼다 — 늘 조금 늦는 장치면
   [USB 상태] 줄이 영영 없다. 이제 겹친 I/O(`FILE_FLAG_OVERLAPPED`)로 보내 2.5초가 지나면 `CancelIoEx` 로 거두고 핸들을 닫는다
   (조회 전체 8초). 예외 · 시간 초과는 처음 한 번 WARNING, 되풀이는 debug. kernel32 인자 형을 64비트에 맞게(DWORD 32비트 ·
@@ -58,7 +58,7 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
   ```
 
   기종은 같은 핸들로 IEEE 1284 DEVICE ID(IOCTL_USBPRINT_GET_1284_ID)를 물어 `MFG` · `MDL` 로 적는다. 엡손 L8050 실측(맥 pyusb):
-  평소 `0x18`, 용지만 빼면 그대로, 용지 없이 인쇄를 보내면 약 13초 뒤 `0x30`(용지 없음 + 오류) — 장이 프린터로 넘어가 윈도우
+  평소 `0x18`, 용지만 빼면 그대로, 용지 없이 인쇄를 보내면 약 13초 뒤(현장 윈도우 1.0.2 에서는 18초 뒤) `0x30`(용지 없음 + 오류) — 장이 프린터로 넘어가 윈도우
   대기열이 비면 '쉬는 중' 으로 보고 읽어 문제로 올린다. 못 읽어도 인쇄에는 영향이 없다.
 - **카메라 자동 허용 — 크롬 정책** (`app/chromepolicy.py`): 윈도우 크롬은 전용 프로필 Preferences(1.0.1)만으로는 여전히 물었다.
   [고급 설정] → [카메라 자동 허용 설정 (관리자 권한)] 을 누르면 UAC 로 권한을 받아 `reg.exe` 를 숨긴 창으로 한 번 돌려

@@ -12,7 +12,7 @@ PnP 관리자(cfgmgr32)에 직접 물어 "지금 꽂혀 있는가"를 판정한�
 (엡손 L8050 실측: 평소 0x18, 용지를 뺀 채 인쇄를 보내면 약 13초 뒤 0x30 — 용지 없음 + 오류. 용지만 빼면 그대로 0x18)
 
 1.0.3: 겹친 I/O(FILE_FLAG_OVERLAPPED) + 요청마다 시간 제한 · CancelIoEx, 오류 번호(GetLastError)를 [USB 진단] 줄에,
-예외 · 시간 초과는 처음 한 번 WARNING (1.0.2 는 debug 로만 남겨 현장에서 아무 줄도 보이지 않았다).
+예외 · 시간 초과는 처음 한 번 WARNING (1.0.2 는 debug 로만 남겨 못 읽어도 현장 기록에는 아무 줄도 보이지 않았다).
 
 표준 라이브러리(ctypes·winreg)만 사용한다. 비Windows에서는 빈 결과를 돌려준다.
 """
@@ -327,7 +327,8 @@ def _ioctl(kernel32, handle, code, outsize, wait, owner=""):
     """연 핸들(겹친 I/O)에 출력만 있는 IOCTL 을 보내고 wait 초까지만 기다린다. (받은 bytes 또는 None, 못 받은 까닭 글).
 
     1.0.2 는 동기 핸들로 보냈다 — 장치가 늦게 답하면 그 스레드가 핸들을 쥔 채 멈추고, 3초 시간 제한에 걸린 조회는 결과를 버린 채
-    소리 없이 {} 였다 (현장 1.0.2: [USB 상태] 줄이 한 줄도 없음). 이제 시간이 지나면 CancelIoEx 로 거두고 핸들을 닫는다."""
+    소리 없이 {} 였다. 이제 시간이 지나면 CancelIoEx 로 거두고 핸들을 닫는다. (제때 답하는 장치는 그대로 — 현장 1.0.2 의 엡손
+    L8050 은 용지 없이 인쇄하자 18초 뒤 0x30 을 읽어 경고했다. usbprint 가 요청을 안에서 동기로 끝내면 DeviceIoControl 이 바로 끝난다)"""
     event = kernel32.CreateEventW(None, True, False, None)
     if not event:
         return None, f"요청 준비 실패 — {error_text(_last_error(kernel32))}"

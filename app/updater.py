@@ -41,7 +41,7 @@ import time
 import urllib.request
 from datetime import datetime
 
-from . import VERSION
+from . import VERSION, events
 
 logger = logging.getLogger(__name__)
 
@@ -442,6 +442,7 @@ class Updater:
         self.status = f"새 판 {asset['tag']} 을 받았습니다 — 다음에 켤 때 바꿉니다"
         if fresh:
             logger.warning("[업데이트] %s (지금 바꾸려면 화면의 [지금 바꾸기])", self.status)
+            events.note(events.update_downloaded(asset["tag"]))
         return self.ready
 
     def check_now(self):
@@ -498,6 +499,7 @@ class Updater:
             launch_swap(self.exe, ready["path"])
             launched = True
             logger.warning("[업데이트] %s 로 바꾸려고 프로그램을 다시 켭니다", ready["tag"])
+            events.note(events.update_swapping(ready["tag"]))
             self.quit_app()
         except Exception as e:
             self.status = f"바꾸지 못했습니다: {e}"

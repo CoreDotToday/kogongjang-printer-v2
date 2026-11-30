@@ -1,28 +1,22 @@
 # -*- coding: utf-8 -*-
 """customtkinter GUI 런처 — 코끼리공장 프린터 창. 색 · 글꼴 · 버튼 모양은 app/theme.py (아이마음 관리자 화면처럼, 1.0.2)."""
-import copy
 import ctypes
 import logging
-import math
 import os
 import queue
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import filedialog
 from tkinter import messagebox
 
 import customtkinter as ctk
-from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
 from . import APP_COPYRIGHT, APP_DIR_NAME, APP_NAME, APP_NAME_EN, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
-from . import aliases, autostart, cleanup, devmode, diag, infopage, network, place, updater
+from . import aliases, autostart, cleanup, devmode, diag, events, infopage, network, place, updater
 from . import kiosk, theme, touch
-from . import compose
 from . import template as tpl
 from .api import jobs, print_idle, set_selected_printer, start_monitors, watch
 from .changelog import CHANGELOG, parse_change
@@ -46,7 +40,15 @@ CHROME_LOCAL_NETWORK_HINT = (
     "이 프로그램이 연 키오스크 크롬은 '로컬 네트워크' 허용을 묻지 않고 이 프로그램으로 인쇄를 보냅니다 (그 키오스크 창에서만). "
     "크롬을 손으로 열어 사이트를 쓰면 처음 인쇄할 때 크롬이 물으니 [허용] 을 누르세요.")
 
-MAX_LOG_LINES = 1000          # GUI 로그 최대 줄 수 (링 버퍼)
+MAX_LOG_LINES = 1000          # GUI 기술 기록([기록] 탭의 [자세히 보기]) 최대 줄 수 (링 버퍼)
+TAB_BASIC = "기본"
+TAB_LOG = "기록"               # 1.0.2 — 예전 [템플릿] 탭 자리. 쉬운 기록(app/events.py) + [자세히 보기] 기술 기록
+RECENT_LINES = 3              # [기본] 탭 아래 '최근 기록' 줄 수
+ADVANCED_OPEN_KEY = "gui_advanced_open"   # [고급 설정] 을 펴 두었는지 (설정에 남는다)
+KIOSK_WATCH_MS = 20_000       # 키오스크 화면이 닫혔는지 보는 주기 (윈도우)
+KIOSK_WATCH_GRACE_SEC = 15.0  # 연 뒤 이만큼은 보지 않는다 — 크롬이 뜨는 사이 '닫혔습니다' 로 보지 않게
+#: 쉬운 기록 등급 → 글자 색 (문제 빨강 · 정상 복귀 초록 · 알아 둘 일 주황)
+FEED_COLORS = {events.INFO: theme.INK, events.OK: theme.OK, events.WARN: theme.WARN, events.BAD: theme.BAD}
 STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
 SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
@@ -55,17 +57,12 @@ MAX_KIOSK_ARG_ROWS = 5        # 키오스크 시작 옵션 입력 칸 최대 수
 DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안의 열기 요청은 무시 (다시 눌러 닫기)
 WINDOW_WIDTH = 720            # 1.0.2: 680 → 720 — 카드 둘레 여백 (아이마음 디자인)
 WINDOW_HEIGHT = 870           # 처음 열 때의 창 높이 (1.0.2: 840 → 870 — 머리줄 · 정보 카드)
-WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼과 하단 정보 줄이 보인다 (로그 창만 줄어든다)
+WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼 · 하단 정보 줄 · 최근 기록이 보인다 ([기본] 탭 안이 넘치면 스크롤)
 MAX_PRINTER_ROWS = aliases.MAX_ROWS   # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
 KIOSK_ARGS_MENU_LABEL = "저장된 옵션"
 KIOSK_ARGS_MENU_EMPTY = "(저장된 옵션 없음)"
-
-LIVE_PREVIEW_DEBOUNCE_MS = 300   # 편집 중 미리보기 재렌더 디바운스
-LIVE_PREVIEW_DPI = 72            # 내장 미리보기 렌더 해상도 (A4 → 595×842px)
-PREVIEW_MAX_W = 250              # 미리보기 표시 최대 폭(px)
-PREVIEW_MAX_H = 340              # 미리보기 표시 최대 높이(px)
 
 
 class Tooltip:
@@ -183,33 +180,12 @@ class PrinterAPILauncher:
         self._saved_kiosk_args = []        # '저장된 옵션' 목록
         self._printer_rows = []            # 프린터 줄 [{frame, lamp, entry, combo, summary, devmode, paper, status, saved}]
         self._default_paper_cache = {}     # 프린터 → Windows 기본 설정의 용지 (드라이버 조회 결과, 새로고침 때 비움)
-        self._extra_rows_height = 0        # 추가한 줄(프린터·시작 옵션) 때문에 늘린 창 높이
+        self._extra_rows_height = 0        # 추가한 프린터 줄 · 편 [고급 설정] 때문에 늘린 창 높이
+        self._kiosk_opened_at = None       # 이 프로그램이 키오스크 화면을 연 때 (monotonic) — 닫힘 지켜보기
+        self._kiosk_watching = False
         self._fit_pending = False          # 창이 그려진 뒤 높이를 다시 맞출 예약 여부
 
-        # 템플릿 탭 상태
-        self._templates = {}               # id(파일명 스템) → 정규화된 템플릿
-        self._template_param_widgets = {}  # param → {"type", "widget"|"path_var"}
-        self._template_busy = False        # 크게 보기/테스트 인쇄 재진입 방지
-        self._working_template = None      # 편집 중 작업 사본 (deepcopy)
-        self._edit_element = None          # 편집 필드가 바인딩된 요소 (콤보 전환 시 플러시 대상)
-        self._template_dirty = False       # 미저장 편집 여부
-        self._suspend_traces = False       # 프로그램적 값 설정 중 trace 무시
-        self._live_after_id = None         # 디바운스 예약 id
-        self._live_generation = 0          # 낡은 렌더 폐기용 세대 토큰
-        self._preview_ctk_image = None     # CTkImage 참조 유지 (GC 방지)
-        # 요소 편집 필드 변수
-        self._el_x_var = tk.StringVar(); self._el_y_var = tk.StringVar()
-        self._el_w_var = tk.StringVar(); self._el_h_var = tk.StringVar()
-        self._el_size_var = tk.StringVar(); self._el_font_var = tk.StringVar()
-        self._el_align_var = tk.StringVar(); self._el_valign_var = tk.StringVar()
-        self._bg_var = tk.StringVar()
-        self._guide_var = tk.BooleanVar(value=True)
-        for var in (self._el_x_var, self._el_y_var, self._el_w_var, self._el_h_var,
-                    self._el_size_var, self._el_font_var, self._el_align_var,
-                    self._el_valign_var, self._bg_var):
-            var.trace_add("write", lambda *_: self._on_edit_field_changed())
-
-        # 템플릿·배경·폰트 기본 자원 준비 (data/ 폴더)
+        # 템플릿·배경·폰트 기본 자원 준비 (data/ 폴더) — 화면의 [템플릿] 탭은 뺐지만(1.0.2) /templates · /print-template API 는 남는다
         tpl.ensure_default_data()
 
         # UI 초기화
@@ -245,6 +221,7 @@ class PrinterAPILauncher:
             self._append_log("자동 업데이트 꺼짐 — 새 판을 올릴 저장소가 정해지지 않았습니다\n")
         if updater.AFTER_UPDATE_ARG in sys.argv:
             self._append_log(f"새 판 v{VERSION} 으로 바뀌었습니다 (설정 · 인쇄 기록은 그대로)\n")
+            events.note(events.update_applied(VERSION))
 
         # 프린터 목록 로드 (백그라운드) 후 프린터 관련 설정 적용
         self.load_printers(then=self._apply_saved_printer)
@@ -257,6 +234,8 @@ class PrinterAPILauncher:
         self.root.after(STATUS_REFRESH_MS, self._auto_refresh_printers)
         # 옛 판이 풀어 둔 프로그램 폴더(판마다 120~130MB) 정리 — 켜는 데 방해되지 않게 조금 뒤, 뒤 스레드에서 (app/cleanup.py)
         self.root.after(20000, cleanup.start)
+        # 키오스크 화면이 닫혔는지 — 쉬운 기록에 한 줄 (윈도우)
+        self.root.after(KIOSK_WATCH_MS, self._watch_kiosk)
 
         # 종료 시 정리
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -429,21 +408,41 @@ class PrinterAPILauncher:
             corner_radius=12, height=24, anchor='w', justify='left', wraplength=600)
         self.health_label.pack(side='left')
 
-        # ── 탭 ── [기본] = 서버+키오스크 한 화면 (운영 시 한눈에), [템플릿] = 조판 기능 분리
-        self.tabview = ctk.CTkTabview(self.root, height=460, fg_color=theme.CARD, corner_radius=theme.CARD_RADIUS)
-        self.tabview.pack(fill='x', padx=16, pady=(0, 4))
-        try:
-            self.tabview._segmented_button.configure(font=f(13, "bold"), height=32)
-        except Exception:   # customtkinter 안쪽 이름이 바뀌면 기본 글꼴 그대로
-            pass
-        tab_basic = self.tabview.add("기본")
-        self._build_server_tab(tab_basic)
-        self._build_kiosk_tab(tab_basic)
-        self._build_template_tab(self.tabview.add("템플릿"))
+        # 하단 정보 (상태 문구·고객지원·버전)와 제어 버튼은 탭보다 먼저 아래쪽에 자리를 받는다 — 창이 작아도 가려지지 않게.
+        # pack 은 배치 순서대로 공간을 나눠 준다 (탭은 남은 자리를 받고, [기본] 탭 안은 넘치면 스크롤된다)
+        bottom_frame = ctk.CTkFrame(self.root, fg_color="transparent")
+        bottom_frame.pack(side='bottom', fill='x', padx=18, pady=(0, 8))
+
+        self.info_label = ctk.CTkLabel(bottom_frame, text="준비됨", font=f(12), text_color=theme.NAVY)
+        self.info_label.pack(side='left')
+
+        # 오른쪽 하단: 버전 및 고객지원 링크
+        right_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
+        right_frame.pack(side='right')
+
+        help_link = ctk.CTkLabel(
+            right_frame,
+            text="도움말",
+            font=f(12, "bold", underline=True),
+            text_color=theme.NAVY,
+            cursor="hand2"
+        )
+        help_link.pack(side='left', padx=(0, 12))
+        help_link.bind("<Button-1>", lambda e: webbrowser.open(HELP_URL))
+
+        version_label = ctk.CTkLabel(
+            right_frame,
+            text=f"v{VERSION}",
+            font=f(12, "bold", underline=True),
+            text_color=theme.NAVY,
+            cursor="hand2"
+        )
+        version_label.pack(side='left')
+        version_label.bind("<Button-1>", lambda e: self._show_changelog())
 
         # 제어 버튼 — [▶ 시작] 주황, [■ 중지] 빨간 테두리, [↻ 재시작] 보라 테두리
         button_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        button_frame.pack(fill='x', padx=16, pady=8)
+        button_frame.pack(side='bottom', fill='x', padx=16, pady=8)
 
         self.start_button = ctk.CTkButton(
             button_frame,
@@ -480,83 +479,42 @@ class PrinterAPILauncher:
         )
         self.restart_button.pack(side='left', padx=(8, 0))
 
-        # 로그 출력 창 — 흰 카드
-        log_frame = create_labeled_frame(self.root, "서버 로그", card=True)
-        log_frame.pack(fill='both', expand=True, padx=16, pady=(4, 6))
+        # ── 탭 ── [기본] = 지점 · 프린터 · 키오스크 (자주 안 쓰는 칸은 [고급 설정] 안), [기록] = 지금 일어나는 일 (1.0.2 — 예전
+        # [템플릿] 탭 자리. 아이마음 · 장난감 키오스크는 템플릿을 쓰지 않는다. /templates · /print-template API 는 그대로)
+        self.tabview = ctk.CTkTabview(self.root, height=300, fg_color=theme.CARD, corner_radius=theme.CARD_RADIUS)
+        self.tabview.pack(fill='both', expand=True, padx=16, pady=(0, 0))
+        try:
+            self.tabview._segmented_button.configure(font=f(13, "bold"), height=32)
+        except Exception:   # customtkinter 안쪽 이름이 바뀌면 기본 글꼴 그대로
+            pass
+        tab_basic = self.tabview.add(TAB_BASIC)
+        tab_log = self.tabview.add(TAB_LOG)
 
-        self.log_text = ctk.CTkTextbox(
-            log_frame,
-            wrap=tk.WORD,
-            height=200,
-            font=f(12),
-        )
-        self.log_text.pack(fill='both', expand=True, padx=12, pady=(0, 12))
-
-        # 하단 정보 (상태 문구·고객지원·버전) — 로그 창보다 먼저 자리를 받게 한다.
-        # pack은 배치 순서대로 공간을 나눠 주는데, 로그 창은 원하는 높이가 커서 남은 공간을 전부 가져간다.
-        # 뒤에 배치하면 창이 넉넉하지 않을 때 이 줄이 아예 그려지지 않는다 (창을 아래로 늘려야만 보였다).
-        bottom_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        bottom_frame.pack(side='bottom', fill='x', padx=18, pady=(0, 8), before=log_frame)
-
-        self.info_label = ctk.CTkLabel(bottom_frame, text="준비됨", font=f(12), text_color=theme.NAVY)
-        self.info_label.pack(side='left')
-
-        # 오른쪽 하단: 버전 및 고객지원 링크
-        right_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
-        right_frame.pack(side='right')
-
-        help_link = ctk.CTkLabel(
-            right_frame,
-            text="도움말",
-            font=f(12, "bold", underline=True),
-            text_color=theme.NAVY,
-            cursor="hand2"
-        )
-        help_link.pack(side='left', padx=(0, 12))
-        help_link.bind("<Button-1>", lambda e: webbrowser.open(HELP_URL))
-
-        version_label = ctk.CTkLabel(
-            right_frame,
-            text=f"v{VERSION}",
-            font=f(12, "bold", underline=True),
-            text_color=theme.NAVY,
-            cursor="hand2"
-        )
-        version_label.pack(side='left')
-        version_label.bind("<Button-1>", lambda e: self._show_changelog())
+        # [기본] 탭 아래 — 최근 기록 몇 줄 (먼저 아래에 자리를 받아 창이 작아도 보인다)
+        self._build_recent_lines(tab_basic)
+        # 나머지는 스크롤되는 칸 안 — [고급 설정] 을 펴서 넘치면 스크롤 (넘치지 않으면 스크롤 막대를 숨긴다)
+        self.basic_body = ctk.CTkScrollableFrame(tab_basic, fg_color="transparent", corner_radius=0, height=200)
+        self.basic_body.pack(fill='both', expand=True)
+        self._hide_scrollbar_when_fits(self.basic_body)
+        self._build_server_tab(self.basic_body)
+        self._build_kiosk_tab(self.basic_body)
+        self._build_advanced(self.basic_body)
+        self._build_log_tab(tab_log)
 
         # 로그 업데이트 타이머
         self.update_log()
 
     def _build_server_tab(self, parent):
-        port_frame = ctk.CTkFrame(parent, fg_color="transparent")
-        port_frame.pack(fill='x', padx=10, pady=(8, 0))
-        ctk.CTkLabel(port_frame, text="포트:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
-        self.port_entry = ctk.CTkEntry(
-            port_frame,
-            textvariable=self.port_var,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=70
-        )
-        self.port_entry.pack(side='left', padx=2)
-        ctk.CTkButton(
-            port_frame,
-            text="저장",
-            command=self._save_port,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=60,
-            **theme.SECONDARY
-        ).pack(side='left', padx=2)
-
+        font = ctk.CTkFont(family="맑은 고딕", size=12)
+        site_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        site_frame.pack(fill='x', padx=10, pady=(4, 0))
         # 지점 이름(예: 동탄 1호점) — 관리자 화면에 이 이름으로 뜨고 "동탄" 지역으로 묶인다 (키오스크 사이트가 GET /status 로 읽는다)
-        ctk.CTkLabel(port_frame, text="지점 이름:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=(20, 5))
+        ctk.CTkLabel(site_frame, text="지점 이름:", font=font).pack(side='left', padx=5)
         self.site_entry = ctk.CTkEntry(
-            port_frame, textvariable=self.site_var, placeholder_text="예: 동탄점",
-            font=ctk.CTkFont(family="맑은 고딕", size=12), width=150)
+            site_frame, textvariable=self.site_var, placeholder_text="예: 동탄점", font=font, width=180)
         self.site_entry.pack(side='left', padx=2)
         ctk.CTkButton(
-            port_frame, text="저장", command=self._save_site,
-            font=ctk.CTkFont(family="맑은 고딕", size=12), width=60,
+            site_frame, text="저장", command=self._save_site, font=font, width=60,
             **theme.SECONDARY
         ).pack(side='left', padx=2)
 
@@ -585,26 +543,16 @@ class PrinterAPILauncher:
         self.printer_rows_container.pack(fill='x', padx=10, pady=(2, 0))
         self._add_printer_row()
 
-        ctk.CTkLabel(
-            printer_frame,
-            text="※ 첫 줄 = 기본 프린터. 사이트가 용지 크기를 보내면 [속성]에서 그 용지로 정해 둔 줄로 갑니다. "
-                 "별칭 뒤에 쉼표로 사이트가 보내는 이름을 더 적으면(예: 포토카드, card) 같은 크기 줄을 그 이름으로 가릅니다.",
-            font=ctk.CTkFont(family="맑은 고딕", size=11),
-            text_color=theme.MUTE,
-            wraplength=580,
-            justify='left'
-        ).pack(padx=10, pady=(0, 4), anchor='w')
-
-        # 자동 실행 체크박스
+        # 자동 실행 체크박스 (외부 접속 · 원격 제어 허용은 [고급 설정] 안)
         auto_start_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
-        auto_start_frame.pack(fill='x', padx=10, pady=(0, 8))
+        auto_start_frame.pack(fill='x', padx=10, pady=(4, 8))
 
         self.auto_start_check = ctk.CTkCheckBox(
             auto_start_frame,
             text="Windows 시작 시 자동 실행",
             variable=self.auto_start_var,
             command=self._on_auto_start_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
+            font=font
         )
         self.auto_start_check.pack(side='left')
 
@@ -616,48 +564,22 @@ class PrinterAPILauncher:
         )
         self.auto_start_info.pack(side='left', padx=5)
 
-        # 외부 접속 허용 체크박스
-        self.allow_external_check = ctk.CTkCheckBox(
-            auto_start_frame,
-            text="외부 접속 허용 (같은 네트워크)",
-            variable=self.allow_external_var,
-            command=self._on_allow_external_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
-        )
-        self.allow_external_check.pack(side='left', padx=(20, 0))
-
-        # 원격 제어 허용 (POST /shutdown, /close-kiosk를 같은 네트워크에서도 허용)
-        remote_frame = ctk.CTkFrame(printer_frame, fg_color="transparent")
-        remote_frame.pack(fill='x', padx=10, pady=(0, 8))
-        self.allow_remote_control_check = ctk.CTkCheckBox(
-            remote_frame,
-            text="원격 제어 허용 — 다른 기기에서 /shutdown·/close-kiosk 호출 가능 (기본: 같은 PC만)",
-            variable=self.allow_remote_control_var,
-            command=self._on_allow_remote_control_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
-        )
-        self.allow_remote_control_check.pack(side='left')
-
     def _build_kiosk_tab(self, parent):
-        # 키오스크 설정 프레임
+        font = ctk.CTkFont(family="맑은 고딕", size=12)
+        # 키오스크 설정 프레임 — 주소와 자동 열기만 (확대율 · 시작 옵션 · 크롬 안내는 [고급 설정] 안)
         kiosk_frame = create_labeled_frame(parent, "키오스크 설정")
         kiosk_frame.pack(fill='x', padx=10, pady=5)
-        # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 크롬이 '로컬 네트워크' 허용을 한 번 묻는다 — 화면에서 [허용].
-        # 예전 [크롬 허용 미리 하기] 버튼(관리자로 크롬 정책 기록)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24, 사용자 결정)
-        ctk.CTkLabel(
-            kiosk_frame, text=CHROME_LOCAL_NETWORK_HINT, font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.MUTE,
-            wraplength=600, justify='left').pack(fill='x', padx=15, pady=(6, 0), anchor='w')
 
         kiosk_url_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        kiosk_url_frame.pack(fill='x', padx=10, pady=8)
+        kiosk_url_frame.pack(fill='x', padx=10, pady=(0, 4))
 
-        ctk.CTkLabel(kiosk_url_frame, text="URL:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
+        ctk.CTkLabel(kiosk_url_frame, text="URL:", font=font).pack(side='left', padx=5)
 
         self.kiosk_url_entry = ctk.CTkEntry(
             kiosk_url_frame,
             textvariable=self.kiosk_url_var,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=220
+            font=font,
+            width=260
         )
         self.kiosk_url_entry.pack(side='left', padx=(5, 2))
         # 적은 주소는 칸을 벗어나거나 Enter 면 남긴다 — [저장] 은 '저장된 URL' 목록에 더하는 것 (예전엔 [저장] 을 안 누르면
@@ -678,7 +600,7 @@ class PrinterAPILauncher:
             kiosk_url_frame,
             text="저장",
             command=self._save_kiosk_url,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            font=font,
             width=60,
             **theme.SECONDARY
         ).pack(side='left', padx=2)
@@ -687,48 +609,239 @@ class PrinterAPILauncher:
             kiosk_url_frame,
             text="삭제",
             command=self._delete_kiosk_url,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
+            font=font,
             width=60,
             **theme.DANGER
         ).pack(side='left', padx=2)
 
-        # 확대율 + 자동 열기를 한 줄에 — 시작 옵션 칸이 들어갈 세로 공간 확보 (탭이 길어지면 로그 창이 줄어든다)
-        kiosk_zoom_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
-        kiosk_zoom_frame.pack(fill='x', padx=10, pady=(0, 4))
-
-        ctk.CTkLabel(kiosk_zoom_frame, text="확대율:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
-
-        self.kiosk_zoom_entry = ctk.CTkEntry(
-            kiosk_zoom_frame,
-            textvariable=self.kiosk_zoom_var,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=60
-        )
-        self.kiosk_zoom_entry.pack(side='left', padx=2)
-
-        ctk.CTkLabel(kiosk_zoom_frame, text="%", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left')
-
-        ctk.CTkButton(
-            kiosk_zoom_frame,
-            text="저장",
-            command=self._save_kiosk_zoom,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=60,
-            **theme.SECONDARY
-        ).pack(side='left', padx=(10, 2))
-
+        auto_open_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
+        auto_open_frame.pack(fill='x', padx=10, pady=(0, 10))
         ctk.CTkCheckBox(
-            kiosk_zoom_frame,
+            auto_open_frame,
             text="서버 시작 시 크롬 자동 열기 (풀스크린)",
             variable=self.kiosk_auto_open_var,
             command=self._on_kiosk_auto_open_changed,
-            font=ctk.CTkFont(family="맑은 고딕", size=12)
-        ).pack(side='left', padx=(24, 0))
+            font=font
+        ).pack(side='left', padx=5)
+
+    def _build_advanced(self, parent):
+        """[고급 설정] — 현장에서 거의 손대지 않는 칸 (포트 · 외부 접속 · 원격 제어 · 확대율 · 시작 옵션 · 설명 글).
+        기본은 접혀 있고, 편 상태는 설정(gui_advanced_open)에 남는다. 칸의 동작은 예전 그대로다."""
+        font = ctk.CTkFont(family="맑은 고딕", size=12)
+        small = ctk.CTkFont(family="맑은 고딕", size=11)
+        toggle_row = ctk.CTkFrame(parent, fg_color="transparent")
+        toggle_row.pack(fill='x', padx=10, pady=(4, 2))
+        self.advanced_button = ctk.CTkButton(
+            toggle_row, text="", command=self._toggle_advanced,
+            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"), width=130, height=28, **theme.QUIET)
+        self.advanced_button.pack(side='left')
+        ctk.CTkLabel(toggle_row, text="포트 · 외부 접속 · 원격 제어 · 확대율 · 시작 옵션", font=small,
+                     text_color=theme.MUTE).pack(side='left', padx=(10, 0))
+
+        adv = self.advanced_frame = theme.section(ctk, parent)
+        self._advanced_open = False   # _apply_saved_settings 가 설정대로 편다
+
+        # 서버 — 포트 · 외부 접속 허용 · 원격 제어 허용
+        ctk.CTkLabel(adv, text="서버", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"),
+                     text_color=theme.PURPLE).pack(anchor='w', padx=14, pady=(10, 2))
+        port_frame = ctk.CTkFrame(adv, fg_color="transparent")
+        port_frame.pack(fill='x', padx=10, pady=(0, 4))
+        ctk.CTkLabel(port_frame, text="포트:", font=font).pack(side='left', padx=5)
+        self.port_entry = ctk.CTkEntry(port_frame, textvariable=self.port_var, font=font, width=70)
+        self.port_entry.pack(side='left', padx=2)
+        ctk.CTkButton(
+            port_frame, text="저장", command=self._save_port, font=font, width=60,
+            **theme.SECONDARY
+        ).pack(side='left', padx=2)
+
+        # 외부 접속 허용 체크박스
+        self.allow_external_check = ctk.CTkCheckBox(
+            adv,
+            text="외부 접속 허용 (같은 네트워크)",
+            variable=self.allow_external_var,
+            command=self._on_allow_external_changed,
+            font=font
+        )
+        self.allow_external_check.pack(anchor='w', padx=15, pady=(2, 4))
+
+        # 원격 제어 허용 (POST /shutdown, /close-kiosk를 같은 네트워크에서도 허용)
+        self.allow_remote_control_check = ctk.CTkCheckBox(
+            adv,
+            text="원격 제어 허용 — 다른 기기에서 /shutdown·/close-kiosk 호출 가능 (기본: 같은 PC만)",
+            variable=self.allow_remote_control_var,
+            command=self._on_allow_remote_control_changed,
+            font=font
+        )
+        self.allow_remote_control_check.pack(anchor='w', padx=15, pady=(2, 6))
+
+        # 키오스크 크롬 — 확대율 · 시작 옵션 · 로컬 네트워크 안내
+        ctk.CTkLabel(adv, text="키오스크 크롬", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"),
+                     text_color=theme.PURPLE).pack(anchor='w', padx=14, pady=(6, 2))
+        kiosk_zoom_frame = ctk.CTkFrame(adv, fg_color="transparent")
+        kiosk_zoom_frame.pack(fill='x', padx=10, pady=(0, 4))
+        ctk.CTkLabel(kiosk_zoom_frame, text="확대율:", font=font).pack(side='left', padx=5)
+        self.kiosk_zoom_entry = ctk.CTkEntry(kiosk_zoom_frame, textvariable=self.kiosk_zoom_var, font=font, width=60)
+        self.kiosk_zoom_entry.pack(side='left', padx=2)
+        ctk.CTkLabel(kiosk_zoom_frame, text="%", font=font).pack(side='left')
+        ctk.CTkButton(
+            kiosk_zoom_frame, text="저장", command=self._save_kiosk_zoom, font=font, width=60,
+            **theme.SECONDARY
+        ).pack(side='left', padx=(10, 2))
 
         # Chrome 시작 옵션 — 고정 옵션 뒤에 덧붙임 (다음에 키오스크를 열 때 적용). 기본 1칸, +로 칸 추가 / −로 제거
-        self.kiosk_args_container = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
+        self.kiosk_args_container = ctk.CTkFrame(adv, fg_color="transparent")
         self.kiosk_args_container.pack(fill='x', padx=10, pady=(0, 4))
         self._add_kiosk_arg_row()
+
+        # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 크롬이 '로컬 네트워크' 허용을 한 번 묻는다 — 화면에서 [허용].
+        # 예전 [크롬 허용 미리 하기] 버튼(관리자로 크롬 정책 기록)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24, 사용자 결정)
+        ctk.CTkLabel(
+            adv, text=CHROME_LOCAL_NETWORK_HINT, font=small, text_color=theme.MUTE,
+            wraplength=560, justify='left').pack(fill='x', padx=15, pady=(2, 6), anchor='w')
+
+        # 프린터 줄 설명
+        ctk.CTkLabel(adv, text="프린터 줄", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"),
+                     text_color=theme.PURPLE).pack(anchor='w', padx=14, pady=(4, 2))
+        ctk.CTkLabel(
+            adv,
+            text="※ 첫 줄 = 기본 프린터. 사이트가 용지 크기를 보내면 [속성]에서 그 용지로 정해 둔 줄로 갑니다. "
+                 "별칭 뒤에 쉼표로 사이트가 보내는 이름을 더 적으면(예: 포토카드, card) 같은 크기 줄을 그 이름으로 가릅니다.",
+            font=small,
+            text_color=theme.MUTE,
+            wraplength=560,
+            justify='left'
+        ).pack(padx=15, pady=(0, 10), anchor='w')
+        self._show_advanced(False, remember=False)
+
+    def _show_advanced(self, open_, remember=True):
+        """[고급 설정] 펴기 · 접기. remember: 편 상태를 설정에 남긴다 (다음에 켤 때도 그대로)."""
+        self._advanced_open = bool(open_)
+        if self._advanced_open:
+            self.advanced_frame.pack(fill='x', padx=10, pady=(2, 6))
+        else:
+            self.advanced_frame.pack_forget()
+        self.advanced_button.configure(text=("고급 설정  ▾" if self._advanced_open else "고급 설정  ▸"))
+        if remember:
+            self.config.set(ADVANCED_OPEN_KEY, self._advanced_open)
+        self._fit_extra_rows()
+
+    def _toggle_advanced(self):
+        self._show_advanced(not self._advanced_open)
+
+    @staticmethod
+    def _hide_scrollbar_when_fits(scrollable):
+        """CTkScrollableFrame 의 스크롤 막대를 내용이 넘칠 때만 보인다 (customtkinter 5.2 안쪽 이름 — 바뀌면 늘 보인다)."""
+        try:
+            canvas, bar = scrollable._parent_canvas, scrollable._scrollbar
+        except AttributeError:
+            return
+
+        def check(_event=None):
+            try:
+                if canvas.winfo_height() <= 1:
+                    return   # 아직 그려지지 않았다
+                fits = scrollable.winfo_reqheight() <= canvas.winfo_height() + 2
+                shown = bool(bar.winfo_manager())
+                if fits and shown:
+                    bar.grid_remove()
+                    canvas.yview_moveto(0)
+                elif not fits and not shown:
+                    bar.grid()
+            except tk.TclError:
+                pass
+        scrollable.bind("<Configure>", check, add="+")
+        canvas.bind("<Configure>", check, add="+")
+
+    def _build_recent_lines(self, parent):
+        """[기본] 탭 아래 — 쉬운 기록 최근 RECENT_LINES 줄 (app/events.py). [전체 보기] 는 [기록] 탭으로."""
+        frame = ctk.CTkFrame(parent, fg_color=theme.LAV_SOFT, corner_radius=theme.SECTION_RADIUS)
+        frame.pack(side='bottom', fill='x', padx=10, pady=(4, 6))
+        head = ctk.CTkFrame(frame, fg_color="transparent")
+        head.pack(fill='x', padx=12, pady=(6, 0))
+        ctk.CTkLabel(head, text="최근 기록", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+                     text_color=theme.PURPLE).pack(side='left')
+        more = ctk.CTkLabel(head, text="기록 전체 보기 ›", font=ctk.CTkFont(family="맑은 고딕", size=11, underline=True),
+                            text_color=theme.PURPLE, cursor="hand2")
+        more.pack(side='right')
+        more.bind("<Button-1>", lambda e: self.tabview.set(TAB_LOG))
+        self._recent_labels = []
+        for _ in range(RECENT_LINES):
+            label = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), anchor='w',
+                                 justify='left', height=18, text_color=theme.MUTE)
+            label.pack(fill='x', padx=14)
+            self._recent_labels.append(label)
+        ctk.CTkFrame(frame, fg_color="transparent", height=4).pack()
+        self._refresh_recent_lines()
+
+    def _refresh_recent_lines(self):
+        lines = events.feed.recent(RECENT_LINES)
+        if not lines:
+            texts = [("아직 기록이 없습니다", theme.MUTE)] + [("", theme.MUTE)] * (RECENT_LINES - 1)
+        else:
+            texts = [(f"{line['time']}   {line['text']}", FEED_COLORS[line["level"]]) for line in lines]   # 새 줄이 아래
+            texts += [("", theme.MUTE)] * (RECENT_LINES - len(texts))
+        for label, (text, color) in zip(self._recent_labels, texts):
+            label.configure(text=text, text_color=color)
+
+    def _build_log_tab(self, parent):
+        """[기록] 탭 — 쉬운 기록 (지금 일어나는 일) + [자세히 보기] 를 누르면 기술 기록(서버 로그)."""
+        head = ctk.CTkFrame(parent, fg_color="transparent")
+        head.pack(fill='x', padx=10, pady=(4, 2))
+        ctk.CTkLabel(head, text="지금 일어나는 일", font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
+                     text_color=theme.PURPLE).pack(side='left')
+        ctk.CTkLabel(head, text=f"최근 {events.MAX_LINES}줄 · 빨강 = 확인할 일 · 초록 = 다시 정상",
+                     font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.MUTE).pack(side='left', padx=(10, 0))
+
+        self.feed_text = ctk.CTkTextbox(parent, wrap=tk.WORD, height=160, font=ctk.CTkFont(family="맑은 고딕", size=13))
+        self.feed_text.pack(fill='both', expand=True, padx=10, pady=(2, 4))
+        self.feed_text.tag_config("time", foreground=theme.MUTE)
+        for level, color in FEED_COLORS.items():
+            self.feed_text.tag_config(f"lv_{level}", foreground=color)
+        self.feed_text.configure(state='disabled')
+        self._feed_seq = 0
+
+        detail_row = ctk.CTkFrame(parent, fg_color="transparent")
+        detail_row.pack(fill='x', padx=10, pady=(0, 4))
+        self.detail_button = ctk.CTkButton(
+            detail_row, text="자세히 보기  ▸", command=self._toggle_detail_log,
+            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"), width=130, height=28, **theme.QUIET)
+        self.detail_button.pack(side='left')
+        ctk.CTkLabel(detail_row, text="기술 기록 — 문제를 물어볼 때 보여 주세요 (server.log 에도 남습니다)",
+                     font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.MUTE).pack(side='left', padx=(10, 0))
+
+        # 기술 기록(예전 '서버 로그' 칸) — 접혀 있어도 글은 계속 쌓인다
+        self.log_text = ctk.CTkTextbox(parent, wrap=tk.WORD, height=200, font=ctk.CTkFont(family="맑은 고딕", size=12))
+        self._detail_open = False
+
+    def _toggle_detail_log(self):
+        self._detail_open = not self._detail_open
+        if self._detail_open:
+            self.log_text.pack(fill='both', expand=True, padx=10, pady=(0, 8))
+            self.log_text.see(tk.END)
+        else:
+            self.log_text.pack_forget()
+        self.detail_button.configure(text="자세히 접기  ▾" if self._detail_open else "자세히 보기  ▸")
+
+    def _pull_feed(self):
+        """쉬운 기록의 새 줄을 [기록] 탭 · 최근 기록에 (update_log 가 0.1초마다)."""
+        lines = events.feed.since(self._feed_seq)
+        if not lines:
+            return
+        self._feed_seq = lines[-1]["seq"]
+        box = self.feed_text
+        box.configure(state='normal')
+        for line in lines:
+            box.insert(tk.END, f"{line['time']}   ", "time")
+            box.insert(tk.END, f"{line['text']}\n", f"lv_{line['level']}")
+        try:
+            total = int(box.index("end-1c").split(".")[0])
+            if total > events.MAX_LINES + 1:
+                box.delete("1.0", f"{total - events.MAX_LINES}.0")
+        except Exception as e:
+            logger.debug("기록 칸 정리 실패: %s", e)
+        box.see(tk.END)
+        box.configure(state='disabled')
+        self._refresh_recent_lines()
 
     def _add_kiosk_arg_row(self, text=""):
         """시작 옵션 입력 칸 추가. 첫 칸에는 +(칸 추가), 나머지 칸에는 −(칸 제거) 버튼이 붙는다."""
@@ -795,123 +908,6 @@ class PrinterAPILauncher:
         self._fit_extra_rows()
         return row
 
-    def _build_template_tab(self, parent):
-        select_row = ctk.CTkFrame(parent, fg_color="transparent")
-        select_row.pack(fill='x', padx=10, pady=(8, 4))
-        ctk.CTkLabel(select_row, text="템플릿:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
-        self.template_combo = ctk.CTkComboBox(
-            select_row, state='readonly', width=200,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            command=self._on_template_selected
-        )
-        self.template_combo.pack(side='left', padx=5)
-        ctk.CTkButton(
-            select_row, text="새로고침", command=self._refresh_templates,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=80,
-            **theme.SECONDARY
-        ).pack(side='left', padx=5)
-
-        body = ctk.CTkFrame(parent, fg_color="transparent")
-        body.pack(fill='both', expand=True, padx=10, pady=4)
-
-        # ── 좌열: 편집 컨트롤 (스크롤) ──
-        left = ctk.CTkScrollableFrame(body, width=360, fg_color="transparent")
-        left.pack(side='left', fill='both', expand=True)
-
-        f11 = ctk.CTkFont(family="맑은 고딕", size=11)
-        f12 = ctk.CTkFont(family="맑은 고딕", size=12)
-
-        bg_row = ctk.CTkFrame(left, fg_color="transparent")
-        bg_row.pack(fill='x', pady=2)
-        ctk.CTkLabel(bg_row, text="배경:", width=60, anchor='w', font=f12).pack(side='left', padx=2)
-        self.bg_combo = ctk.CTkComboBox(bg_row, state='readonly', width=230, font=f11,
-                                        variable=self._bg_var)
-        self.bg_combo.pack(side='left', padx=2)
-
-        el_row = ctk.CTkFrame(left, fg_color="transparent")
-        el_row.pack(fill='x', pady=2)
-        ctk.CTkLabel(el_row, text="요소:", width=60, anchor='w', font=f12).pack(side='left', padx=2)
-        self.element_combo = ctk.CTkComboBox(el_row, state='readonly', width=230, font=f11,
-                                             command=self._on_element_selected)
-        self.element_combo.pack(side='left', padx=2)
-
-        pos_row = ctk.CTkFrame(left, fg_color="transparent")
-        pos_row.pack(fill='x', pady=2)
-        self._pos_row = pos_row   # text_edit_frame 재-pack 시 기준 위젯
-        ctk.CTkLabel(pos_row, text="위치(mm):", width=60, anchor='w', font=f11).pack(side='left', padx=2)
-        for label, var in (("X", self._el_x_var), ("Y", self._el_y_var),
-                           ("W", self._el_w_var), ("H", self._el_h_var)):
-            ctk.CTkLabel(pos_row, text=label, font=f11).pack(side='left', padx=(6, 1))
-            ctk.CTkEntry(pos_row, textvariable=var, width=52, font=f11).pack(side='left')
-
-        # text 요소 전용 (선택 요소가 text가 아니면 pack_forget)
-        self.text_edit_frame = ctk.CTkFrame(left, fg_color="transparent")
-        self.text_edit_frame.pack(fill='x', pady=2)
-        ctk.CTkLabel(self.text_edit_frame, text="크기(pt):", width=60, anchor='w', font=f11).pack(side='left', padx=2)
-        ctk.CTkEntry(self.text_edit_frame, textvariable=self._el_size_var, width=52, font=f11).pack(side='left')
-        ctk.CTkLabel(self.text_edit_frame, text="폰트:", font=f11).pack(side='left', padx=(8, 1))
-        self.font_combo = ctk.CTkComboBox(self.text_edit_frame, state='readonly', width=130,
-                                          font=f11, variable=self._el_font_var)
-        self.font_combo.pack(side='left')
-        ctk.CTkLabel(self.text_edit_frame, text="정렬:", font=f11).pack(side='left', padx=(8, 1))
-        ctk.CTkComboBox(self.text_edit_frame, state='readonly', width=70, font=f11,
-                        values=["left", "center", "right"],
-                        variable=self._el_align_var).pack(side='left')
-        ctk.CTkComboBox(self.text_edit_frame, state='readonly', width=75, font=f11,
-                        values=["top", "middle", "bottom"],
-                        variable=self._el_valign_var).pack(side='left', padx=(4, 0))
-
-        opt_row = ctk.CTkFrame(left, fg_color="transparent")
-        opt_row.pack(fill='x', pady=2)
-        ctk.CTkCheckBox(opt_row, text="영역 가이드 표시", variable=self._guide_var,
-                        command=self._schedule_live_preview, font=f11).pack(side='left', padx=2)
-        ctk.CTkButton(opt_row, text="레이아웃 저장", command=self._save_layout,
-                      font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-                      width=110,
-                      **theme.SECONDARY).pack(side='right', padx=2)
-
-        ctk.CTkLabel(left, text="─ 인쇄 파라미터 (미리보기 샘플값 겸용) ─",
-                     font=f11, text_color=theme.MUTE).pack(pady=(8, 0))
-        self.template_params_frame = ctk.CTkFrame(left, fg_color="transparent")
-        self.template_params_frame.pack(fill='x', pady=2)
-
-        action_row = ctk.CTkFrame(left, fg_color="transparent")
-        action_row.pack(fill='x', pady=4)
-        self.template_preview_button = ctk.CTkButton(
-            action_row, text="크게 보기", command=self._template_preview,
-            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            width=100, **theme.SECONDARY
-        )
-        self.template_preview_button.pack(side='left', padx=3)
-        self.template_print_button = ctk.CTkButton(
-            action_row, text="테스트 인쇄", command=self._template_test_print,
-            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            width=100, **theme.SECONDARY
-        )
-        self.template_print_button.pack(side='left', padx=3)
-
-        folder_row = ctk.CTkFrame(left, fg_color="transparent")
-        folder_row.pack(fill='x', pady=(0, 4))
-        for label, kind in (("템플릿 폴더", "templates"), ("배경 폴더", "backgrounds"), ("폰트 폴더", "fonts")):
-            ctk.CTkButton(folder_row, text=label,
-                          command=lambda k=kind: self._open_data_folder(k),
-                          font=f11, width=85,
-                          **theme.QUIET).pack(side='left', padx=3)
-
-        # ── 우열: 내장 미리보기 ──
-        right = ctk.CTkFrame(body, fg_color=theme.LAV_SOFT, corner_radius=theme.SECTION_RADIUS)
-        right.pack(side='left', fill='y', padx=(8, 0))
-        ctk.CTkLabel(right, text="미리보기", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"), text_color=theme.PURPLE).pack(pady=(8, 2))
-        self.preview_label = ctk.CTkLabel(right, text="(템플릿 없음)", width=PREVIEW_MAX_W,
-                                          height=PREVIEW_MAX_H, font=f11, text_color=theme.MUTE)
-        self.preview_label.pack(padx=10, pady=4)
-        self.preview_status = ctk.CTkLabel(right, text="", font=ctk.CTkFont(family="맑은 고딕", size=10),
-                                           text_color=theme.MUTE, wraplength=PREVIEW_MAX_W)
-        self.preview_status.pack(pady=(0, 8))
-
-        self._refresh_templates()
-
     def _server_url(self):
         """표시용 서버 주소 — 외부 접속 허용 시 내부 IP, 차단 시 localhost."""
         host = get_local_ip() if allow_external(self.config) else "localhost"
@@ -943,10 +939,12 @@ class PrinterAPILauncher:
             return
         if self.server.started:
             self._append_log("\n✓ 서버가 성공적으로 시작되었습니다!\n")
+            events.note(events.server_started())
             if self.kiosk_auto_open_var.get() and self.kiosk_url_var.get().strip():
                 if updater.AFTER_UPDATE_ARG in sys.argv and kiosk.kiosk_running():
                     # 업데이트로 다시 켜졌다 — 키오스크 창은 그대로 떠 있다. 다시 열면 손님 화면이 처음으로 돌아간다
                     self._append_log("키오스크 창이 이미 떠 있어 그대로 둡니다\n")
+                    events.kiosk_state(True)
                 else:
                     if updater.AFTER_UPDATE_ARG in sys.argv and kiosk.close_legacy_kiosk():
                         # 1.0.1 → 1.0.2: 옛 판이 연 창(예전 프로필 CoreDotKiosk)은 새 판이 닫을 수 없다 — 한 번 닫고 새 프로필로 연다
@@ -960,6 +958,7 @@ class PrinterAPILauncher:
         # 스레드 사망(포트 바인드 실패 등) 또는 타임아웃
         port = self.server.port
         self._append_log(f"\n✗ 서버 시작 실패 (포트 {port})\n")
+        events.note(events.server_failed(port))
         self.server.stop()
         self.server = None
         self.is_running = False
@@ -981,6 +980,7 @@ class PrinterAPILauncher:
         self.server = None
         self.is_running = False
         self._append_log(f"서버가 중지되었습니다.\n{'=' * 50}\n")
+        events.note(events.server_stopped())
         self.update_ui_state(running=False)
 
     def restart_server(self):
@@ -995,6 +995,10 @@ class PrinterAPILauncher:
                 self._append_log(self.log_queue.get_nowait())
         except queue.Empty:
             pass
+        try:
+            self._pull_feed()
+        except Exception as e:
+            logger.debug("쉬운 기록 표시 실패: %s", e)
         if getattr(self, "_quit_for_update", False):
             self._remember_kiosk_inputs()
             self._finish_closing()   # 키오스크 크롬은 그대로 둔다 — 손님 화면이 끊기지 않게
@@ -1025,6 +1029,7 @@ class PrinterAPILauncher:
         state = "허용" if allow else "차단 (같은 PC만)"
         suffix = " — 서버 재시작 후 적용됩니다." if self.is_running else ""
         self._append_log(f"외부 접속 {state}{suffix}\n")
+        events.note(events.settings_saved(f"외부 접속 {'허용' if allow else '막음'}" + (" (재시작 뒤 적용)" if self.is_running else "")))
         self._update_url_label()
         if self.is_running:
             messagebox.showinfo("알림", f"외부 접속이 {state}으로 저장되었습니다.\n서버 재시작 후 적용됩니다.")
@@ -1035,6 +1040,7 @@ class PrinterAPILauncher:
         self.config.set("allow_remote_control", allow)
         state = "허용 (같은 네트워크)" if allow else "차단 (같은 PC만)"
         self._append_log(f"원격 제어(/shutdown, /close-kiosk) {state}\n")
+        events.note(events.settings_saved(f"원격 제어 {'허용' if allow else '막음'}"))
 
     def _apply_saved_settings(self):
         """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
@@ -1096,6 +1102,9 @@ class PrinterAPILauncher:
             self._add_printer_row(saved)
         if rows[0]["printer"]:
             self.selected_printer.set(rows[0]["printer"])
+
+        # [고급 설정] 을 펴 두었으면 그대로 (기본은 접힘)
+        self._show_advanced(self.config.get(ADVANCED_OPEN_KEY, False) is True, remember=False)
 
     def _apply_saved_printer(self):
         """프린터 관련 저장 설정을 적용 (프린터 목록 로드 완료 후 호출)."""
@@ -1177,6 +1186,7 @@ class PrinterAPILauncher:
             self._append_log(f"자동 실행 설정됨 (프린터: {printer})\n")
         else:
             self._append_log("자동 실행 해제됨\n")
+        events.note(events.settings_saved(f"Windows 시작 시 자동 실행 {'켬' if enabled else '끔'}"))
 
     def _update_auto_start_info(self):
         """자동 실행 상태 라벨 업데이트"""
@@ -1203,6 +1213,7 @@ class PrinterAPILauncher:
             self._append_log(f"자동 실행 프린터 변경: {printer}\n")
         else:
             self._append_log(f"기본 프린터 선택: {printer}\n")
+        events.note(events.settings_saved(f"기본 프린터 {printer}"))
 
     def _save_kiosk_url(self):
         """현재 입력된 URL을 저장 목록에 추가"""
@@ -1218,6 +1229,7 @@ class PrinterAPILauncher:
 
         self._update_kiosk_url_menu()
         self._append_log(f"키오스크 URL 저장됨: {url}\n")
+        events.note(events.settings_saved("키오스크 주소"))
 
     def _delete_kiosk_url(self):
         """현재 선택된 URL을 저장 목록에서 삭제"""
@@ -1233,6 +1245,7 @@ class PrinterAPILauncher:
         self._update_kiosk_url_menu()
         self.kiosk_url_var.set(self.config.get("kiosk_url", ""))
         self._append_log(f"키오스크 URL 삭제됨: {url}\n")
+        events.note(events.settings_saved("저장된 키오스크 주소 하나를 지움"))
 
     def _save_kiosk_zoom(self):
         """확대율 저장"""
@@ -1248,6 +1261,7 @@ class PrinterAPILauncher:
 
         self.config.set("kiosk_zoom", zoom_val)
         self._append_log(f"키오스크 확대율 저장됨: {zoom_val}%\n")
+        events.note(events.settings_saved(f"키오스크 확대율 {zoom_val}%"))
 
     # ── 프린터 줄 (첫 줄 = 기본 프린터) ─────────────
 
@@ -1487,6 +1501,7 @@ class PrinterAPILauncher:
             messagebox.showerror("오류", f"시험 인쇄를 보내지 못했습니다.\n{e}")
             return
         name = aliases.names_of(alias)[0] if aliases.names_of(alias) else printer
+        events.note(events.test_print_sent(printer))
         self._append_log(f"시험 인쇄: {name} → {printer} "
                          f"({self._paper_size_text(paper) or '용지 모름'}{', 속성' if custom else ', 윈도우 기본'}) "
                          f"(job {job_id[:8]})\n")
@@ -1541,6 +1556,7 @@ class PrinterAPILauncher:
         self._write_printer_rows()
         detail = (f"{alias} → {printer}" if alias else printer) + (" (속성 지정됨)" if row["devmode"] else "")
         self._append_log(f"{'기본 프린터' if first else '프린터 줄'} 저장됨: {detail}\n")
+        events.note(events.settings_saved(f"{'기본 프린터' if first else '프린터 줄'} {alias or printer}"))
         return True
 
     def _remove_printer_row(self, row):
@@ -1555,6 +1571,7 @@ class PrinterAPILauncher:
             saved = row["saved"]
             detail = f"{saved['alias']} → {saved['printer']}" if saved["alias"] else saved["printer"]
             self._append_log(f"프린터 줄 제거됨: {detail}\n")
+            events.note(events.settings_saved(f"프린터 줄 {saved['alias'] or saved['printer']} 을 뺌"))
 
     def _write_printer_rows(self):
         """저장된 줄들을 설정에 기록 (첫 줄은 항상 포함 — 순서가 곧 의미다)."""
@@ -1622,17 +1639,33 @@ class PrinterAPILauncher:
             return True
         return WINDOW_MIN_HEIGHT + self._extra_rows_planned() + EXTRA_ROW_HEIGHT <= limit
 
+    def _extra_height_wanted(self):
+        """창을 늘려 줄 높이 (geometry 단위) — 둘째부터의 프린터 줄 + 편 [고급 설정](그 안의 시작 옵션 칸 포함)."""
+        height = max(len(self._printer_rows) - 1, 0) * EXTRA_ROW_HEIGHT
+        if getattr(self, "_advanced_open", False):
+            height += self._advanced_height()
+        return height
+
+    def _advanced_height(self):
+        """[고급 설정] 묶음이 차지하는 높이 (geometry 단위). 못 재면 0."""
+        try:
+            self.advanced_frame.update_idletasks()
+            pixels = self.advanced_frame.winfo_reqheight() + 8
+            height = int(self.root.geometry().split("+")[0].split("x")[1])
+            return int(pixels * height / max(self.root.winfo_height(), 1))
+        except (AttributeError, ValueError, IndexError, tk.TclError):
+            return 0
+
     def _fit_extra_rows(self):
-        """추가한 줄만큼 창 높이를 조정 — 탭은 내용에 맞춰 늘어나므로, 창을 그대로 두면 로그 창이 그만큼 줄어든다."""
-        # 줄어들 수 있는 한계도 같이 올린다 — 줄을 추가한 뒤 창을 줄여도 시작 버튼·하단 정보 줄이 가려지지 않게
-        self.root.minsize(WINDOW_WIDTH, WINDOW_MIN_HEIGHT + self._extra_rows_planned())
+        """추가한 줄 · 편 [고급 설정] 만큼 창 높이를 조정 — 화면 높이 안에서. 넘치는 만큼은 [기본] 탭 안이 스크롤된다.
+        시작 버튼 · 하단 정보 줄 · 최근 기록은 탭보다 먼저 자리를 받으므로 창이 작아도 가려지지 않는다 (1.0.2)."""
         if not self.root.winfo_viewable():
             # 기동 중(저장된 줄 복원)에는 창 크기를 아직 알 수 없다 — 창이 그려진 뒤 한 번 다시 맞춘다
             if not self._fit_pending:
                 self._fit_pending = True
                 self.root.after(200, self._retry_fit_extra_rows)
             return
-        extra = self._extra_rows_planned()
+        extra = self._extra_height_wanted()
         delta = extra - self._extra_rows_height
         if not delta:
             return
@@ -1640,8 +1673,15 @@ class PrinterAPILauncher:
             self.root.update_idletasks()   # 직전에 요청한 창 크기가 반영된 뒤 읽는다 (연속 호출 대비)
             width, height = (int(v) for v in self.root.geometry().split("+")[0].split("x"))
             limit = int(self._screen_height_limit() or height + delta)
-            self.root.geometry(f"{width}x{max(min(height + delta, limit), WINDOW_MIN_HEIGHT)}")
-            self._extra_rows_height = extra
+            new_height = max(min(height + delta, max(limit, height)), WINDOW_MIN_HEIGHT)
+            if new_height != height:
+                self.root.geometry(f"{width}x{new_height}")
+                self.root.update_idletasks()
+                try:   # 창 관리자가 화면에 맞춰 덜 늘렸을 수 있다 — 실제로 바뀐 높이를 다시 읽는다
+                    new_height = int(self.root.geometry().split("+")[0].split("x")[1])
+                except (ValueError, IndexError):
+                    pass
+            self._extra_rows_height += new_height - height   # 실제로 늘린 만큼 — 접을 때 그만큼만 되돌린다
         except (ValueError, tk.TclError):
             pass
 
@@ -1673,6 +1713,7 @@ class PrinterAPILauncher:
         if removed:
             self._persist_kiosk_args()
             self._append_log(f"키오스크 시작 옵션 칸 제거: {removed} (다음에 열 때 적용)\n")
+            events.note(events.settings_saved("키오스크 시작 옵션"))
 
     def _on_kiosk_arg_selected(self, row, value):
         """저장된 옵션 목록에서 선택 시 해당 칸에 반영"""
@@ -1703,6 +1744,7 @@ class PrinterAPILauncher:
         self._persist_kiosk_args()
         self._update_kiosk_arg_menus()
         self._append_log(f"키오스크 시작 옵션 저장됨: {text} (다음에 열 때 적용)\n")
+        events.note(events.settings_saved("키오스크 시작 옵션"))
 
     def _delete_kiosk_arg(self, row):
         """이 칸의 옵션을 저장 목록에서 삭제하고 칸을 비운다"""
@@ -1715,6 +1757,7 @@ class PrinterAPILauncher:
         self._set_kiosk_arg_text(row, "")
         self._persist_kiosk_args()
         self._update_kiosk_arg_menus()
+        events.note(events.settings_saved("키오스크 시작 옵션"))
         if kiosk.is_builtin_saved_arg(text):
             self._append_log(f"키오스크 시작 옵션 칸을 비웠습니다: {text} — 기본 옵션이라 저장된 옵션 목록에는 남습니다\n")
         else:
@@ -1726,6 +1769,7 @@ class PrinterAPILauncher:
         self.site_var.set(name)
         self.config.set(place.KEY_SITE, name)
         self._append_log(f"지점 이름을 저장했습니다: {name or '(비움)'}\n")
+        events.note(events.settings_saved(f"지점 이름 {name or '(비움)'}"))
 
     def _refresh_health(self):
         """상태 줄 오른쪽 — 인터넷 연결 종류와 인쇄 막힘. 막힌 프린터가 있으면 빨간 글로."""
@@ -1816,6 +1860,7 @@ class PrinterAPILauncher:
             messagebox.showwarning("업데이트", text)
             return
         self._append_log(f"{tag} 로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다\n")
+        events.note(events.update_swapping(tag))
 
     def _save_port(self):
         """서버 포트 저장 — 다음 서버 시작 시 적용"""
@@ -1834,6 +1879,7 @@ class PrinterAPILauncher:
 
         self.config.set("port", port_val)
         self._update_url_label()
+        events.note(events.settings_saved(f"포트 {port_val}" + (" (재시작 뒤 적용)" if self.is_running else "")))
 
         if self.is_running:
             self._append_log(f"포트 저장됨: {port_val} (재시작 후 적용)\n")
@@ -1844,6 +1890,7 @@ class PrinterAPILauncher:
     def _on_kiosk_auto_open_changed(self):
         """키오스크 자동 열기 체크박스 변경 시 호출"""
         self.config.set("kiosk_auto_open", self.kiosk_auto_open_var.get())
+        events.note(events.settings_saved(f"서버 시작 시 크롬 자동 열기 {'켬' if self.kiosk_auto_open_var.get() else '끔'}"))
 
     def _open_kiosk_chrome(self):
         """키오스크 모드로 크롬 열기"""
@@ -1858,433 +1905,33 @@ class PrinterAPILauncher:
             self._append_log(f"크롬 키오스크 모드 열기: {url}\n")
             if extra_args:
                 self._append_log(f"  시작 옵션: {' '.join(extra_args)}\n")
+            self._kiosk_opened_at = time.monotonic()
+            events.kiosk_state(True, opened=True)
         else:
             self._append_log(f"크롬 열기 실패: {error}\n")
+            events.note(events.kiosk_open_failed())
 
-    # ── 템플릿 탭 ──────────────────────────────────
-
-    def _refresh_templates(self):
-        """템플릿 목록을 백그라운드에서 로드해 콤보 갱신."""
-        if not self._confirm_discard_changes():
+    def _watch_kiosk(self):
+        """키오스크 화면(이 프로그램이 연 크롬)이 닫혔는지 뒤 스레드로 본다 — 바뀌면 쉬운 기록에 한 줄 (events.kiosk_state).
+        윈도우에서만 (창을 찾는 방법이 윈도우 관리 정보). 연 직후 KIOSK_WATCH_GRACE_SEC 동안은 보지 않는다."""
+        if getattr(self, "_closing", False):
             return
-        def worker():
-            try:
-                templates = {t["id"]: t for t in tpl.list_templates()}
-            except Exception as e:
-                logger.warning("템플릿 목록 로드 실패: %s", e)
-                templates = {}
-            self.root.after(0, lambda: self._apply_templates(templates))
-        threading.Thread(target=worker, daemon=True).start()
+        opened = self._kiosk_opened_at
+        due = opened is None or time.monotonic() - opened >= KIOSK_WATCH_GRACE_SEC
+        if os.name == "nt" and due and not self._kiosk_watching:
+            self._kiosk_watching = True
 
-    def _apply_templates(self, templates):
-        self._templates = templates
-        names = list(templates)
-        current = self.template_combo.get()
-        self.template_combo.configure(values=names or ["(템플릿 없음)"])
-        if names:
-            selected = current if current in names else names[0]
-            self.template_combo.set(selected)
-            self._on_template_selected(selected)
-        else:
-            self.template_combo.set("(템플릿 없음)")
-            self._on_template_selected(None)
-
-    def _confirm_discard_changes(self):
-        """미저장 편집이 있으면 확인. True=계속 진행."""
-        if not self._template_dirty:
-            return True
-        if messagebox.askyesno("변경 사항", "저장하지 않은 레이아웃 변경이 있습니다. 버리고 계속할까요?"):
-            self._template_dirty = False
-            return True
-        return False
-
-    def _on_template_selected(self, name):
-        """작업 사본 생성 + 편집 필드·파라미터 폼 재구성."""
-        if not self._confirm_discard_changes():
-            # 콤보 표시를 현재 작업 사본으로 되돌림
-            if self._working_template is not None:
-                self.template_combo.set(self._working_template["id"])
-            return
-        template = self._templates.get(name) if name else None
-        self._working_template = copy.deepcopy(template) if template else None
-        self._template_dirty = False
-        self._edit_element = None
-        self._live_generation += 1   # 이전 템플릿의 진행 중 렌더 폐기
-
-        # 파라미터 폼 재구성 (기존 로직 + 라이브 미리보기 trace)
-        for child in self.template_params_frame.winfo_children():
-            child.destroy()
-        self._template_param_widgets = {}
-
-        self._suspend_traces = True
-        try:
-            bg_values = ["(없음)"] + tpl.list_assets("backgrounds")
-            self.bg_combo.configure(values=bg_values)
-            self.font_combo.configure(values=tpl.list_assets("fonts") or [""])
-
-            if self._working_template is None:
-                self.element_combo.configure(values=[""])
-                self.element_combo.set("")
-                self._bg_var.set("(없음)")
-                self.text_edit_frame.pack_forget()
-                for var in (self._el_x_var, self._el_y_var, self._el_w_var, self._el_h_var):
-                    var.set("")
-                self.preview_label.configure(image="", text="(템플릿 없음)")
-                return
-
-            self._bg_var.set(self._working_template["background"] or "(없음)")
-
-            element_labels = [f"{el['param']} ({el['type']})" for el in self._working_template["elements"]]
-            self.element_combo.configure(values=element_labels)
-            self.element_combo.set(element_labels[0])
-
-            for el in self._working_template["elements"]:
-                row = ctk.CTkFrame(self.template_params_frame, fg_color="transparent")
-                row.pack(fill='x', pady=2)
-                suffix = " *" if el["required"] else ""
-                ctk.CTkLabel(
-                    row, text=f"{el['param']}{suffix} ({el['type']})", width=130, anchor='w',
-                    font=ctk.CTkFont(family="맑은 고딕", size=12)
-                ).pack(side='left', padx=5)
-                if el["type"] == "image":
-                    path_var = tk.StringVar()
-                    path_var.trace_add("write", lambda *_: self._schedule_live_preview())
-                    ctk.CTkButton(
-                        row, text="파일 선택",
-                        command=lambda v=path_var: self._pick_image_file(v),
-                        font=ctk.CTkFont(family="맑은 고딕", size=11),
-                        width=75, **theme.QUIET
-                    ).pack(side='left', padx=2)
-                    ctk.CTkButton(
-                        row, text="지우기",
-                        command=lambda v=path_var: v.set(""),
-                        font=ctk.CTkFont(family="맑은 고딕", size=11),
-                        width=50, **theme.QUIET
-                    ).pack(side='left', padx=2)
-                    ctk.CTkLabel(
-                        row, textvariable=path_var, anchor='w',
-                        font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.MUTE
-                    ).pack(side='left', padx=5, fill='x', expand=True)
-                    self._template_param_widgets[el["param"]] = {"type": "image", "path_var": path_var}
-                else:
-                    text_var = tk.StringVar()
-                    text_var.trace_add("write", lambda *_: self._schedule_live_preview())
-                    entry = ctk.CTkEntry(row, textvariable=text_var,
-                                         font=ctk.CTkFont(family="맑은 고딕", size=12), width=200)
-                    entry.pack(side='left', padx=2)
-                    self._template_param_widgets[el["param"]] = {"type": el["type"], "widget": entry}
-        finally:
-            self._suspend_traces = False
-
-        self._on_element_selected(self.element_combo.get())
-
-    def _selected_element(self):
-        """요소 콤보의 현재 선택에 해당하는 작업 사본 요소. 없으면 None."""
-        if self._working_template is None:
-            return None
-        display = self.element_combo.get()
-        for el in self._working_template["elements"]:
-            if f"{el['param']} ({el['type']})" == display:
-                return el
-        return None
-
-    def _on_element_selected(self, _display=None):
-        """선택 요소의 값을 편집 필드에 반영."""
-        # 이전 요소에 바인딩된 편집값을 먼저 반영 (디바운스 대기 중 유실 방지)
-        if self._edit_element is not None:
-            try:
-                self._parse_fields_into(self._edit_element)
-            except ValueError:
-                pass   # 무효 입력은 버림
-        el = self._selected_element()
-        self._edit_element = el
-        if el is None:
-            return
-        self._suspend_traces = True
-        try:
-            x, y, w, h = el["box_mm"]
-            self._el_x_var.set(f"{x:g}"); self._el_y_var.set(f"{y:g}")
-            self._el_w_var.set(f"{w:g}"); self._el_h_var.set(f"{h:g}")
-            if el["type"] == "text":
-                self.text_edit_frame.pack(fill='x', pady=2, after=self._pos_row)
-                self._el_size_var.set(f"{el['size_pt']:g}")
-                self._el_font_var.set(el["font"])
-                self._el_align_var.set(el["align"])
-                self._el_valign_var.set(el["valign"])
-            else:
-                self.text_edit_frame.pack_forget()
-        finally:
-            self._suspend_traces = False
-        self._schedule_live_preview()
-
-    def _on_edit_field_changed(self):
-        if self._suspend_traces:
-            return
-        self._template_dirty = True
-        self._schedule_live_preview()
-
-    def _parse_fields_into(self, el):
-        """편집 필드 값을 주어진 요소에 반영. 잘못된 입력은 ValueError."""
-        try:
-            x = float(self._el_x_var.get()); y = float(self._el_y_var.get())
-            w = float(self._el_w_var.get()); h = float(self._el_h_var.get())
-        except ValueError:
-            raise ValueError("위치 값은 숫자(mm)여야 합니다")
-        if not all(math.isfinite(v) for v in (x, y, w, h)):
-            raise ValueError("위치 값이 유효한 수가 아닙니다")
-        if w <= 0 or h <= 0:
-            raise ValueError("W/H는 양수여야 합니다")
-        el["box_mm"] = [x, y, w, h]
-        if el["type"] == "text":
-            try:
-                size_pt = float(self._el_size_var.get())
-            except ValueError:
-                raise ValueError("글자 크기는 숫자(pt)여야 합니다")
-            if not math.isfinite(size_pt) or size_pt < tpl.MIN_FONT_PT:
-                raise ValueError(f"글자 크기는 {tpl.MIN_FONT_PT}pt 이상이어야 합니다")
-            el["size_pt"] = size_pt
-            if self._el_font_var.get():
-                el["font"] = self._el_font_var.get()
-            el["align"] = self._el_align_var.get() or el["align"]
-            el["valign"] = self._el_valign_var.get() or el["valign"]
-
-    def _apply_fields_to_working(self):
-        """편집 필드 값을 작업 사본에 반영. 잘못된 입력은 ValueError."""
-        template = self._working_template
-        if template is None:
-            raise ValueError("템플릿이 선택되지 않았습니다")
-        bg = self._bg_var.get()
-        template["background"] = None if bg in ("", "(없음)") else bg
-        el = self._edit_element or self._selected_element()
-        if el is not None:
-            self._parse_fields_into(el)
-        return template
-
-    def _save_layout(self):
-        if self._working_template is None:
-            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
-            return
-        try:
-            template = self._apply_fields_to_working()
-            saved = tpl.save_template(template["id"], template)
-        except ValueError as e:   # TemplateError 포함 (ValueError 상속)
-            messagebox.showerror("저장 실패", str(e))
-            return
-        self._templates[saved["id"]] = saved
-        self._working_template = copy.deepcopy(saved)
-        self._template_dirty = False
-        self._append_log(f"템플릿 레이아웃 저장됨: data/templates/{saved['id']}.json\n")
-        self.preview_status.configure(text="저장됨", text_color=theme.OK)
-
-    def _schedule_live_preview(self):
-        """디바운싱 — 연속 변경은 마지막 한 번만 렌더."""
-        if self._live_after_id is not None:
-            try:
-                self.root.after_cancel(self._live_after_id)
-            except Exception:
-                pass
-        self._live_after_id = self.root.after(LIVE_PREVIEW_DEBOUNCE_MS, self._update_live_preview)
-
-    def _update_live_preview(self):
-        self._live_after_id = None
-        if not hasattr(self, "preview_status"):
-            return   # setup_ui 완료 전 trace로 예약된 경우 방어
-        if self._working_template is None:
-            return
-        try:
-            template = self._apply_fields_to_working()
-        except ValueError as e:
-            self.preview_status.configure(text=f"입력값 확인 필요: {e}", text_color=theme.WARN)
-            return   # 직전 미리보기 유지
-
-        try:
-            params = self._collect_template_params()
-        except OSError as e:
-            self.preview_status.configure(text=f"이미지 파일 오류: {e}", text_color=theme.WARN)
-            return
-        # 필수 text/qr 파라미터가 비어 있으면 샘플값으로 미리보기 (인쇄에는 적용 안 됨)
-        for el in template["elements"]:
-            if el["required"] and not params.get(el["param"]):
-                if el["type"] == "text":
-                    params[el["param"]] = "홍길동"
-                elif el["type"] == "qr":
-                    params[el["param"]] = "https://example.com"
-
-        self._live_generation += 1
-        gen = self._live_generation
-        preview_tpl = {**copy.deepcopy(template), "dpi": LIVE_PREVIEW_DPI}
-        guide_el = self._selected_element() if self._guide_var.get() else None
-        guide_box = list(guide_el["box_mm"]) if guide_el else None
-
-        def worker():
-            try:
-                img = compose.render(preview_tpl, params)
-                if guide_box:
-                    draw = ImageDraw.Draw(img)
-                    x = tpl.mm_to_px(guide_box[0], LIVE_PREVIEW_DPI)
-                    y = tpl.mm_to_px(guide_box[1], LIVE_PREVIEW_DPI)
-                    w = tpl.mm_to_px(guide_box[2], LIVE_PREVIEW_DPI)
-                    h = tpl.mm_to_px(guide_box[3], LIVE_PREVIEW_DPI)
-                    draw.rectangle([x, y, x + w - 1, y + h - 1], outline=(220, 60, 60), width=1)
-                error = None
-            except tpl.TemplateParamError as e:
-                img, error = None, str(e)
-            except Exception as e:
-                logger.warning("라이브 미리보기 렌더 실패: %s", e)
-                img, error = None, f"렌더 오류: {e}"
-            self.root.after(0, lambda: self._apply_live_preview(gen, img, error))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _apply_live_preview(self, gen, img, error):
-        if gen != self._live_generation:
-            return   # 더 새로운 렌더가 예약/완료됨
-        if error:
-            self.preview_status.configure(text=f"입력값 확인 필요: {error}", text_color=theme.WARN)
-            return
-        scale = min(PREVIEW_MAX_W / img.width, PREVIEW_MAX_H / img.height)
-        size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
-        self._preview_ctk_image = ctk.CTkImage(light_image=img, dark_image=img, size=size)
-        self.preview_label.configure(image=self._preview_ctk_image, text="")
-        self.preview_status.configure(
-            text="실제 인쇄와 동일 렌더러 · 저해상도 표시", text_color=theme.MUTE)
-
-    def _pick_image_file(self, path_var):
-        path = filedialog.askopenfilename(
-            title="이미지 선택",
-            filetypes=[("이미지", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("모든 파일", "*.*")]
-        )
-        if path:
-            path_var.set(path)
-
-    def _collect_template_params(self):
-        """입력 위젯에서 파라미터 dict 구성. 이미지 파일은 bytes로 읽는다."""
-        params = {}
-        for param, spec in self._template_param_widgets.items():
-            if spec["type"] == "image":
-                path = spec["path_var"].get().strip()
-                if path:
-                    with open(path, "rb") as f:
-                        params[param] = f.read()
-            else:
-                value = spec["widget"].get().strip()
-                if value:
-                    params[param] = value
-        return params
-
-    def _run_template_render(self, template, on_done):
-        """백그라운드 렌더 공통부. on_done(image or None, error or None)는 GUI 스레드에서 호출."""
-        if self._template_busy:
-            return
-        self._template_busy = True
-        self.template_preview_button.configure(state='disabled')
-        self.template_print_button.configure(state='disabled')
-        try:
-            params = self._collect_template_params()
-        except OSError as e:
-            self._template_render_done()
-            messagebox.showerror("오류", f"이미지 파일을 읽을 수 없습니다.\n{e}")
-            return
-
-        def worker():
-            try:
-                image = compose.render(template, params)
-                error = None
-            except tpl.TemplateParamError as e:
-                image, error = None, str(e)
-            except Exception as e:
-                logger.warning("조판 실패: %s", e)
-                image, error = None, f"조판 중 오류가 발생했습니다: {e}"
-            self.root.after(0, lambda: (self._template_render_done(), on_done(image, error)))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _template_render_done(self):
-        self._template_busy = False
-        self.template_preview_button.configure(state='normal')
-        self.template_print_button.configure(state='normal')
-
-    def _template_preview(self):
-        if self._working_template is None:
-            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
-            return
-        try:
-            template = copy.deepcopy(self._apply_fields_to_working())
-        except ValueError as e:
-            messagebox.showwarning("입력 오류", str(e))
-            return
-        preview_template = {**template, "dpi": 150}
-
-        def on_done(image, error):
-            if error:
-                messagebox.showwarning("미리보기 실패", error)
-                return
-            try:
-                fd, path = tempfile.mkstemp(suffix=".png")
-                os.close(fd)
-                image.save(path, "PNG")
-                self._append_log(f"미리보기 생성: {template['name']} → {path}\n")
-                self._open_path(path)
-            except Exception as e:
-                logger.warning("미리보기 결과 처리 실패: %s", e)
-                messagebox.showerror("오류", f"결과 처리 중 오류가 발생했습니다.\n{e}")
-
-        self._run_template_render(preview_template, on_done)
-
-    def _template_test_print(self):
-        if self._working_template is None:
-            messagebox.showwarning("경고", "템플릿을 선택해주세요.")
-            return
-        try:
-            template = copy.deepcopy(self._apply_fields_to_working())
-        except ValueError as e:
-            messagebox.showwarning("입력 오류", str(e))
-            return
-        printer = self.selected_printer.get()
-        if not printer:
-            messagebox.showwarning("경고", "먼저 [기본] 탭에서 프린터를 선택해주세요.")
-            return
-        if not messagebox.askyesno("테스트 인쇄", f"'{template['name']}' 템플릿을 '{printer}'로 인쇄할까요?"):
-            return
-
-        def on_done(image, error):
-            if error:
-                messagebox.showwarning("인쇄 실패", error)
-                return
-            try:
-                fd, path = tempfile.mkstemp(suffix=".png")
-                os.close(fd)
-                image.save(path, "PNG", dpi=(template["dpi"], template["dpi"]))
-                first = self._printer_rows[0]
-                blob = first["devmode"] if first["combo"].get().strip() == printer else None
-                job_id = jobs.submit(path, printer, filename=f"{template['name']}.png", devmode_blob=blob)
-                self._append_log(f"테스트 인쇄 제출: {template['name']} → {printer} (job {job_id[:8]})\n")
-            except Exception as e:
-                logger.warning("테스트 인쇄 결과 처리 실패: %s", e)
-                messagebox.showerror("오류", f"결과 처리 중 오류가 발생했습니다.\n{e}")
-
-        self._run_template_render(template, on_done)
-
-    def _open_data_folder(self, kind):
-        path = os.path.join(tpl.data_dir(), kind)
-        try:
-            os.makedirs(path, exist_ok=True)
-            self._open_path(path)
-        except OSError as e:
-            messagebox.showerror("오류", f"폴더를 열 수 없습니다.\n{e}")
-
-    def _open_path(self, path):
-        """OS 기본 앱으로 파일/폴더 열기 (Windows 우선, 실패는 로그만)."""
-        try:
-            if hasattr(os, "startfile"):
-                os.startfile(path)   # noqa: Windows 전용
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", path])
-            else:
-                subprocess.Popen(["xdg-open", path])
-        except Exception as e:
-            logger.warning("열기 실패 (%s): %s", path, e)
-            self._append_log(f"열기 실패: {path} ({e})\n")
+            def worker():
+                try:
+                    running = kiosk.kiosk_running()
+                    if self._kiosk_opened_at == opened:   # 보는 사이 새로 열었으면 이번 결과는 버린다
+                        events.kiosk_state(running)
+                except Exception as e:
+                    logger.debug("키오스크 화면 확인 실패: %s", e)
+                finally:
+                    self._kiosk_watching = False
+            threading.Thread(target=worker, daemon=True, name="kiosk-watch").start()
+        self.root.after(KIOSK_WATCH_MS, self._watch_kiosk)
 
     # 변경 태그 → 색상 (릴리스 노트 창에서 사용)
     _CHANGELOG_TAG_COLORS = {

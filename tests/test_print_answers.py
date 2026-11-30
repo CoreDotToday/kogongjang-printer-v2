@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from PIL import Image
 from starlette.datastructures import UploadFile
 
-from app import VERSION, api, printcount, printed, printing, routing
+from app import VERSION, api, events, printcount, printed, printing, routing
 from app.jobs import PrintJobQueue
 from app.once import Once
 
@@ -51,6 +51,7 @@ class PrintAnswersTest(unittest.TestCase):
             mock.patch.object(api, "_selected_printer", None),
             mock.patch.object(printing, "printer_exists", side_effect=lambda n: n == "PHOTO-A"),
             mock.patch.object(printing, "get_default_printer", return_value="PHOTO-A"),
+            mock.patch.object(events, "feed", events.Feed()),
         ]
         for p in self.patches:
             p.start()
@@ -141,6 +142,29 @@ class PrintAnswersTest(unittest.TestCase):
         self.assertEqual(api.get_print_job_by_key("k4")["status"], "done")
         self.assertEqual(len([d for d in self.counter.days(1) if d["sent"]]), 1)
         self.assertEqual(self.counter.days(1)[0]["sent"], 1)  # 다시 뽑지 않았다
+
+
+    # -- 화면 [기록] 탭의 쉬운 줄 (app/events.py) -------------------------------------
+    def test_the_record_tab_gets_plain_lines(self):
+        self.send(job_key="k5")
+        self.queue._queue.join()
+        self.send(job_key="k5")                                # 같은 장이 다시 왔다
+        with self.assertRaises(HTTPException):
+            self.send(data=png((800, 800)), width_mm="54", height_mm="86")
+        texts = [line["text"] for line in events.feed.recent(10)]
+        self.assertEqual(len(texts), 4, texts)
+        self.assertCountEqual(texts[:2], ["증서 1장을 받았습니다 (PHOTO-A)", "증서 1장을 프린터로 보냈습니다 (PHOTO-A)"])
+        self.assertIn("중복", texts[2])
+        self.assertTrue(texts[3].startswith("증서를 받지 않았습니다 — 용지 크기"), texts[3])
+        self.assertNotIn("54", texts[3])                       # 기술 글(용지 mm · 줄 이름)은 기술 기록에만
+
+    def test_a_failed_send_is_a_red_line(self):
+        self.queue._print_func = mock.Mock(side_effect=RuntimeError("드라이버 오류"))
+        self.send(job_key="k6")
+        self.queue._queue.join()
+        failed = [line for line in events.feed.recent(10) if line["level"] == events.BAD]
+        self.assertEqual(len(failed), 1)
+        self.assertNotIn("드라이버 오류", failed[0]["text"])
 
 
 class UpdateStatusTest(unittest.TestCase):

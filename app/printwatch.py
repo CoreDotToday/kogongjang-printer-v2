@@ -19,7 +19,7 @@ import logging
 import threading
 import time
 
-from . import usbport
+from . import events, usbport
 
 logger = logging.getLogger(__name__)
 
@@ -269,8 +269,10 @@ class PrintWatch:
         before = self._alerted.get(name, "")
         if problem and problem != before:
             logger.warning("[인쇄 확인] %s — %s (대기 %d장)", name, problem, result["queued"])
+            events.note(events.printer_problem(name, problem))   # 화면 [기록] — 쉬운 말로
         elif not problem and before:
             logger.warning("[인쇄 확인] %s — 다시 정상입니다", name)
+            events.note(events.printer_ok(name))
         self._alerted[name] = problem
 
     def report(self):

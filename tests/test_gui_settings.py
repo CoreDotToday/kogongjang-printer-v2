@@ -87,5 +87,49 @@ class AutoStartTest(unittest.TestCase):
         self.assertEqual(w.config.data, {"auto_start": True, "printer": "Evolis Agilia"})
 
 
+class AdvancedSettingsTest(unittest.TestCase):
+    """[고급 설정] 접기 (1.0.2) — 기본은 접힘, 편 상태는 설정에 남는다. 칸의 동작은 그대로다."""
+
+    def window(self, **config):
+        return SimpleNamespace(config=FakeConfig(**config), advanced_frame=mock.Mock(), advanced_button=mock.Mock(),
+                               _fit_extra_rows=mock.Mock(), _advanced_open=False)
+
+    def test_opening_shows_the_fields_and_is_remembered(self):
+        w = self.window()
+        w._show_advanced = lambda open_, remember=True: gui.PrinterAPILauncher._show_advanced(w, open_, remember)
+        gui.PrinterAPILauncher._toggle_advanced(w)
+        w.advanced_frame.pack.assert_called_once()
+        self.assertEqual(w.config.data, {gui.ADVANCED_OPEN_KEY: True})
+        self.assertIn("▾", w.advanced_button.configure.call_args.kwargs["text"])
+        gui.PrinterAPILauncher._toggle_advanced(w)
+        w.advanced_frame.pack_forget.assert_called_once()
+        self.assertEqual(w.config.data, {gui.ADVANCED_OPEN_KEY: False})
+        self.assertEqual(w._fit_extra_rows.call_count, 2)   # 편 만큼 창 높이를 맞춘다
+
+    def test_restoring_at_start_does_not_write_the_config(self):
+        w = self.window()
+        gui.PrinterAPILauncher._show_advanced(w, True, remember=False)
+        self.assertTrue(w._advanced_open)
+        self.assertEqual(w.config.writes, [])
+
+
+class RecentLinesTest(unittest.TestCase):
+    def test_the_basic_tab_shows_the_last_lines_in_colour(self):
+        labels = [mock.Mock() for _ in range(gui.RECENT_LINES)]
+        w = SimpleNamespace(_recent_labels=labels)
+        feed = gui.events.Feed()
+        with mock.patch.object(gui.events, "feed", feed):
+            gui.PrinterAPILauncher._refresh_recent_lines(w)
+            self.assertEqual(labels[0].configure.call_args.kwargs["text"], "아직 기록이 없습니다")
+            for pair in (gui.events.print_sent("EPSON"), gui.events.printer_problem("EPSON", "용지가 없습니다"),
+                         gui.events.printer_ok("EPSON"), gui.events.print_received("EPSON")):
+                gui.events.note(pair)
+            gui.PrinterAPILauncher._refresh_recent_lines(w)
+        shown = [(label.configure.call_args.kwargs["text"].split("   ", 1)[1], label.configure.call_args.kwargs["text_color"])
+                 for label in labels]
+        self.assertEqual(shown, [("용지가 없습니다 (EPSON)", gui.theme.BAD), ("다시 정상입니다 (EPSON)", gui.theme.OK),
+                                 ("증서 1장을 받았습니다 (EPSON)", gui.theme.INK)])
+
+
 if __name__ == "__main__":
     unittest.main()

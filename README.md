@@ -40,6 +40,7 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
   `CoreDotPrinter*.exe` 만 찾으므로 1.0.2 이후 릴리스에는 같은 exe 를 두 이름으로 붙인다(CI). 교체는 지금 실행 중인 exe 자리 · 이름
   그대로라, 옛 이름(`CoreDotPrinter-1.0.1.exe`)으로 깔린 PC 는 파일 이름이 그대로여도 안은 새 판이다.
 - **USB 용지 상태 (`app/usbport.py` · `app/printwatch.py`)**: USB 프린터에 직접 용지 상태를 묻는다(IEEE 1284 상태 바이트, 10초마다 · 인쇄 중이 아닐 때만) — 기종에 따라 안 될 수 있다, 로그 `[USB 상태]` 줄로 확인 (용지 없음+오류면 문제 `용지가 없습니다 (프린터가 USB 로 알림)`, 용지 없음만이면 그 프린터에서 '용지 있음'을 본 뒤에만 문제 · 아니면 `usb_hint`).
+- **화면 정리 (`app/gui.py` · `app/events.py`)**: 탭은 [기본] · [기록] 둘. [템플릿] 탭은 뺐다(아이마음 · 장난감 키오스크는 템플릿을 안 쓴다 — `/templates` · `/print-template` · `/preview-template` API 는 그대로). [기록] 은 쉬운 한 줄(인쇄 받음 · 보냄 · 거절 · 중복, 프린터 문제 · 다시 정상, 인터넷, 키오스크 화면, 업데이트, 설정 저장 — 최근 200줄, 빨강 문제 · 초록 정상 복귀)이고 기술 기록은 [자세히 보기] · `server.log` 에만. [기본] 아래에 최근 3줄. 포트 · 외부 접속 · 원격 제어 · 확대율 · 시작 옵션 · 설명 글은 [고급 설정] 안(기본 접힘, 편 상태는 설정 `gui_advanced_open`).
 
 ---
 
@@ -126,7 +127,8 @@ app/
   compose.py           PIL+qrcode 조판 렌더러 (텍스트 줄바꿈/축소, cover/contain 이미지, QR, EXIF 회전)
   api.py               FastAPI 엔드포인트, 사전 검증, 업로드 제한, 원격 제어 보호, GUI 선택 프린터 상태
   server.py            uvicorn 백그라운드 래퍼 (started 감지, join 기반 stop, /health 로그 필터, server.log)
-  gui.py               customtkinter 런처 — [기본]/[중앙제어]/[템플릿] 탭, 프린터 상태 백그라운드 조회, 템플릿 레이아웃 편집기
+  gui.py               customtkinter 런처 — [기본]/[기록] 탭, [고급 설정] 접기, 프린터 상태 백그라운드 조회
+  events.py            쉬운 기록 — 현장 직원이 알아야 할 일만 쉬운 한 줄로 (메모리 200줄, 화면 [기록] 탭)
   netutil.py           내부 IP 조회 (UDP 라우팅 → 호스트명 폴백)
   routing.py           키오스크 요청 → 프린터 줄 (용지 크기 먼저, 겹치면 이름, 엇갈리면 이름 + 경고, 크기가 없으면 이름 → 그림 비율) — 중앙과 같은 시험표 kind_rules.json. 순수 로직
   once.py              같은 job_key 는 한 번만 — 두 번째는 첫 요청의 답 (메모리, 10분). 순수 로직
@@ -243,8 +245,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 - 요소 타입: `text`(폰트·pt·정렬·자동 줄바꿈·박스 초과 시 1pt씩 축소, 최소 8pt), `image`(cover/contain·테두리), `qr`
 - 좌표는 mm. 렌더 시 `dpi`로 px 변환. 미리보기와 인쇄가 같은 `compose.render` 경로
 - 폰트·배경은 `data/<kind>/` 우선, 번들 `assets/<kind>/` 폴백. 파일명은 경로 요소 없는 순수 이름만 허용
-- GUI [템플릿] 탭의 편집기는 작업 사본(deepcopy)을 수정하고 300ms 디바운스로 72dpi 미리보기를 갱신,
-  저장 시 `template.save_template`로 `data/templates/<id>.json`에 원자적 기록 → API에 즉시 반영
+- 1.0.2 부터 화면의 [템플릿] 편집 탭은 없다 — 템플릿은 `data/templates/<id>.json` 을 직접 고치면 API 에 바로 반영된다
 - 스키마 상세: 공개 repo `docs/superpowers/specs/2026-07-19-template-printing-design.md`
 
 ### 중앙제어 (`app/central.py`, v2.10)

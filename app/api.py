@@ -20,7 +20,7 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import APP_ID, VERSION, aliases, compose, devmode, duplex, kiosk, network, pdfpages, place, printcount, printed, printwatch
+from . import APP_ID, VERSION, aliases, compose, devmode, duplex, events, kiosk, network, pdfpages, place, printcount, printed, printwatch
 from . import printing
 from . import routing
 from . import template as tpl
@@ -277,12 +277,19 @@ def print_image(
     except HTTPException as e:
         if e.status_code == 400:
             _note_reject(e.detail)   # 받지 않은 장(용지 크기 · 프린터 없음 · 양면 불가 · 그림 아님)도 실패로 센다
+        if e.status_code in (400, 413, 503):
+            events.note(events.print_rejected(e.detail))   # 화면 [기록] — 쉬운 말로 (기술 글은 위 로그 · 답에)
         raise
     if again:
         logger.info("같은 인쇄를 다시 받음 (job_key %s) — 새로 뽑지 않고 처음 답(%s)을 돌려줍니다",
                     tag.get("job_key"), result.get("job_id"))
+        events.note(events.print_duplicate())
         # status 는 처음 답 그대로(queued = 받았음), 지금 진행 상태는 progress 로 (1.0.2)
         return {**result, "progress": _progress(result.get("job_id"), result.get("status"))["status"], "duplicate": True}
+    if result.get("duplicate"):   # 다시 켜기 전에 뽑은 열쇠 (인쇄 기록)
+        events.note(events.print_duplicate())
+    else:
+        events.note(events.print_received(result.get("printer")))
     return result
 
 
@@ -360,6 +367,14 @@ def _get_counter():
 
 def _count_print(status):
     _get_counter().add("sent" if status == "done" else "failed")
+
+
+def _finished(printer):
+    """한 장이 끝났을 때 — 날짜별 장수에 세고, 화면 [기록] 에 '보냈습니다 / 보내지 못했습니다' 한 줄."""
+    def on_done(status):
+        events.note(events.print_sent(printer) if status == "done" else events.print_failed(printer))
+        _count_print(status)
+    return on_done
 
 
 def print_idle():
@@ -441,7 +456,8 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
             raise HTTPException(status_code=400,
                                 detail=f"이 프린터는 양면 인쇄를 할 수 없습니다 ({target_printer}) — 뒷면 없이 보내면 앞면만 찍습니다",
                                 headers={"X-Print-Reason": "no-duplex"})
-        job_id = jobs.submit(tmp_path, target_printer, filename=filename, devmode_blob=devmode_blob, on_done=_count_print)
+        job_id = jobs.submit(tmp_path, target_printer, filename=filename, devmode_blob=devmode_blob,
+                             on_done=_finished(target_printer))
         if tag.get("job_key"):
             # 이 PC 에서 뽑았다 — 다시 켜져 Once(메모리, 10분)를 잊어도 열쇠로 찾게 (사이트는 60분까지 따라간다)
             try:
@@ -572,8 +588,14 @@ def start_monitors():
     watch.start()
 
     def refresh_network():
+        last = None
         while True:
-            network.network.read()
+            now = network.network.read()
+            change = events.network_changed(last, now)   # 화면 [기록] — Wi-Fi · 유선 · 끊김이 바뀔 때만
+            if change:
+                events.note(change)
+            if now.get("type") != "unknown":
+                last = now
             time.sleep(network.CACHE_SECONDS)
     threading.Thread(target=refresh_network, daemon=True, name="network-type").start()
 
@@ -647,6 +669,8 @@ def close_kiosk(request: Request):
     """키오스크 Chrome 프로세스 종료 (allow_remote_control 꺼짐 시 같은 PC 요청만)"""
     _require_remote_control(request)
     status, message = kiosk.close_kiosk()
+    if status == "closed":
+        events.kiosk_state(False)   # 화면 [기록] — 키오스크 화면이 닫혔습니다
     result = {"status": status}
     if message:
         result["message"] = message

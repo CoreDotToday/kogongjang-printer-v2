@@ -1553,6 +1553,10 @@ class PrinterAPILauncher:
         # 이 줄로 인쇄될 용지 크기 — 파란색 ✔ 는 속성을 지정한 것, 회색은 Windows 기본 설정
         row["summary"] = ctk.CTkLabel(frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=11), anchor='w')
         row["summary"].pack(side='left', padx=(6, 0))
+        # '→ USB006 로 대신' 은 줄 아래 따로 한 줄 — 대신 보낼 때만 보인다. 720 폭 창에서는 줄 끝의 용지 글도 이미 잘려
+        # 그 뒤에 붙이면 전혀 보이지 않았다 (1.0.3 2차 점검)
+        row["swap_note"] = ctk.CTkLabel(self.printer_rows_container, text="", anchor='w', height=16,
+                                        font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.WARN)
 
         self._printer_rows.append(row)
         if saved:
@@ -1593,18 +1597,32 @@ class PrinterAPILauncher:
         else:
             text = self._paper_size_text(self._default_paper(row["combo"].get().strip()))
             color = theme.MUTE
-        swap = self._swap_text(row)
-        if swap:
-            text, color = f"{text} · {swap}" if text else swap, theme.WARN
         row["summary"].configure(text=text, text_color=color)
+        self._refresh_swap_note(row)
 
     def _swap_text(self, row):
-        """'→ USB006 로 대신' — 이 줄의 USB 프린터가 뽑혀 같은 기종의 다른 대기열로 보낼 때 (1.0.3). 아니면 빈 글자."""
+        """'→ USB006 로 대신 — 꽂혀 있지 않아 같은 기종 EPSON … (2 복사) 로 보냅니다' — 이 줄의 USB 프린터가 뽑혀 같은 기종의
+        다른 대기열로 보낼 때 (1.0.3). 아니면 빈 글자."""
         swap = getattr(self, "_printer_swaps", {}).get(row["combo"].get().strip())
         if not swap:
             return ""
         live, port = swap
-        return f"→ {port or live} 로 대신"
+        if not port:
+            return f"→ {live} 로 대신 — 꽂혀 있지 않아 같은 기종으로 보냅니다"
+        return f"→ {port} 로 대신 — 꽂혀 있지 않아 같은 기종 {live} 로 보냅니다"
+
+    def _refresh_swap_note(self, row):
+        """줄 아래 한 줄(_swap_text)을 대신 보낼 때만 보이고, 아니면 숨긴다."""
+        note = row.get("swap_note")
+        if note is None:
+            return
+        text = self._swap_text(row)
+        if text:
+            note.configure(text=text)
+            if not note.winfo_manager():
+                note.pack(after=row["frame"], fill='x', padx=(24, 0), pady=(0, EXTRA_ROW_GAP))
+        elif note.winfo_manager():
+            note.pack_forget()
 
     def _refresh_row_status(self, row, announce=False):
         """줄의 연결 표시등 갱신 (초록 연결됨 / 빨강 미연결). 프린터 목록을 조회할 때마다(30초 주기·새로고침) 불린다.
@@ -1795,6 +1813,8 @@ class PrinterAPILauncher:
             return
         self._printer_rows.remove(row)
         row["frame"].destroy()
+        if row.get("swap_note") is not None:
+            row["swap_note"].destroy()
         self._fit_extra_rows()
         if row["saved"]:
             self._write_printer_rows()

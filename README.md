@@ -41,7 +41,7 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
   ```
 
   `GET /status` 의 printers 는 `printer` 가 줄 이름 그대로이고, 대신 보내는 중이면 `using` 칸에 실제 대기열(상태 · 장 · USB 포트 ·
-  [USB 진단] 은 그 대기열로 본다). `/printers` 의 `default_printer` 에도 `using`. [기본] 탭의 그 줄 용지 글 옆에 '→ USB006 로 대신'.
+  [USB 진단] 은 그 대기열로 본다). `/printers` 의 `default_printer` 에도 `using`. [기본] 탭의 그 줄 아래에 '→ USB006 로 대신 — 꽂혀 있지 않아 같은 기종 … 로 보냅니다' 한 줄.
 - **USB 용지 감지 — 늦게 답하는 장치** (`app/usbport.py`): 1.0.2 는 상태 요청(IOCTL_USBPRINT_GET_LPT_STATUS)을
   동기 핸들로 보내 장치가 늦게 답하면 3초 시간 제한에 걸린 조회의 답을 버리고 `logger.debug` 로만 남겼다 — 늘 조금 늦는 장치면
   [USB 상태] 줄이 영영 없다. 이제 겹친 I/O(`FILE_FLAG_OVERLAPPED`)로 보내 2.5초가 지나면 `CancelIoEx` 로 거두고 핸들을 닫는다

@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from . import APP_DIR_NAME   # "KogongjangPrinter" (app/__init__ 은 표준 라이브러리만 — 여기서 먼저 읽어도 된다)
+from . import APP_DIR_NAME, frozen   # "KogongjangPrinter" (app/__init__ 은 표준 라이브러리만 — 여기서 먼저 읽어도 된다)
 
 LOG_DIR_NAME = "logs"
 STARTUP_LOG_NAME = "startup.log"
@@ -126,11 +126,6 @@ def log_dir():
     return _log_dir_cache
 
 
-def frozen():
-    """exe 로 도는가 (소스 실행 · 시험이 아닌가)."""
-    return bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
-
-
 def gather_old_logs():
     """예전 판(10-28 전)이 exe 옆에 남긴 로그를 로그 폴더로 옮긴다 — 바탕 화면에 startup.log · error.log · server.log 가 남지 않게.
     exe 로 돌 때만 (소스 실행의 exe 옆은 저장소 · 파이썬 폴더다). 같은 이름이 이미 있으면 'exe옆-' 을 붙인다. 옮긴 개수, 실패는 넘긴다
@@ -202,7 +197,7 @@ def environment_summary():
         f"exe={os.path.abspath(sys.argv[0])}",
         f"argv={sys.argv[1:]}",
         f"cwd={os.getcwd()}",
-        f"python={sys.version.split()[0]} compiled={'__compiled__' in globals() or hasattr(sys, 'frozen')}",
+        f"python={sys.version.split()[0]} compiled={frozen()}",
         f"onefile_parent={os.environ.get('NUITKA_ONEFILE_PARENT', '-')}",
         f"temp={tempfile.gettempdir()}",
         f"localappdata={os.environ.get('LOCALAPPDATA', '-')}",

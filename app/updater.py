@@ -41,7 +41,7 @@ import time
 import urllib.request
 from datetime import datetime
 
-from . import VERSION, events
+from . import VERSION, events, frozen
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +69,6 @@ def parse_version(text):
 def is_newer(tag, current=VERSION):
     new, cur = parse_version(tag), parse_version(current)
     return bool(new) and new > cur
-
-
-def frozen():
-    """exe(Nuitka onefile)로 실행 중인지 — 소스 실행이면 업데이트하지 않는다."""
-    return bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
 
 
 def exe_path():

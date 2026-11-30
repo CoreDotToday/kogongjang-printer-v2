@@ -20,7 +20,7 @@ import sys
 import threading
 import uuid
 
-from . import APP_DIR_NAME, LEGACY_APP_DIR_NAME, VERSION
+from . import APP_DIR_NAME, LEGACY_APP_DIR_NAME, VERSION, frozen
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +63,6 @@ def current_names():
             if not rel.startswith(".."):
                 names.add(rel.split(os.sep)[0])
     return names
-
-
-def frozen():
-    return bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
 
 
 def size_of(folder):

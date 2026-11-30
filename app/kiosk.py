@@ -237,18 +237,15 @@ def _kiosk_chrome_pids(marker=None):
         pythoncom.CoUninitialize()
 
 
-def _kill_by_profile_dir():
-    """전용 프로필 디렉토리를 명령줄에 가진 Chrome 프로세스를 모두 강제 종료 (Windows).
-
-    핸들이 죽었거나(hand-off) 앱 재시작으로 핸들을 잃은 경우에도 창을 닫기 위한 보강 수단.
-    (종료된 프로세스 수) 반환. 비Windows나 실패 시 0.
-    """
+def _kill_kiosk_chrome(marker=None, failed="키오스크 프로세스 정리 실패"):
+    """그 프로필(marker, 기본 전용 프로필)을 명령줄에 가진 Chrome 프로세스를 모두 강제 종료 (Windows).
+    (종료된 프로세스 수) — 비Windows 나 찾기 실패 시 0 (failed 로 경고)."""
     if os.name != "nt":
         return 0
     try:
-        pids = _kiosk_chrome_pids()
+        pids = _kiosk_chrome_pids(marker)
     except Exception as e:
-        logger.warning("키오스크 프로세스 정리 실패: %s", e)
+        logger.warning("%s: %s", failed, e)
         return 0
     killed = 0
     for pid in pids:
@@ -258,6 +255,15 @@ def _kill_by_profile_dir():
         except OSError:
             pass   # 그 사이 스스로 끝났다
     return killed
+
+
+def _kill_by_profile_dir():
+    """전용 프로필 디렉토리를 명령줄에 가진 Chrome 프로세스를 모두 강제 종료 (Windows).
+
+    핸들이 죽었거나(hand-off) 앱 재시작으로 핸들을 잃은 경우에도 창을 닫기 위한 보강 수단.
+    (종료된 프로세스 수) 반환. 비Windows나 실패 시 0.
+    """
+    return _kill_kiosk_chrome()
 
 
 def open_kiosk(url, zoom=100, extra_args=""):
@@ -317,21 +323,7 @@ def close_legacy_kiosk():
     """1.0.1 까지의 프로필(CoreDotKiosk)로 열린 키오스크 크롬을 닫는다 — 1.0.1 → 1.0.2 업데이트로 다시 켜졌을 때만 부른다.
     그 창은 옛 판이 연 것인데 새 판은 새 프로필로 열므로, 그대로 두면 키오스크 창이 둘이 되고 [닫기] 로도 닫히지 않는다.
     (닫은 프로세스 수) — 윈도우가 아니거나 실패하면 0."""
-    if os.name != "nt":
-        return 0
-    try:
-        pids = _kiosk_chrome_pids(LEGACY_PROFILE_DIR_NAME)
-    except Exception as e:
-        logger.warning("예전 키오스크 창 확인 실패: %s", e)
-        return 0
-    closed = 0
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            closed += 1
-        except OSError:
-            pass
-    return closed
+    return _kill_kiosk_chrome(LEGACY_PROFILE_DIR_NAME, "예전 키오스크 창 확인 실패")
 
 
 def close_kiosk():

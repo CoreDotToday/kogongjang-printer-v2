@@ -106,6 +106,15 @@ class AdvancedSettingsTest(unittest.TestCase):
         self.assertEqual(w.config.data, {gui.ADVANCED_OPEN_KEY: False})
         self.assertEqual(w._fit_extra_rows.call_count, 2)   # 편 만큼 창 높이를 맞춘다
 
+    def test_folding_scrolls_the_basic_tab_back_to_the_top(self):
+        """아래로 내린 채 접으면 줄어든 칸이 보이는 곳 위로 밀려나 빈 칸만 보였다 (2차 점검 — 맥에서 창을 띄워 찾음)."""
+        w = self.window()
+        w.basic_body = SimpleNamespace(_parent_canvas=mock.Mock())
+        gui.PrinterAPILauncher._show_advanced(w, True)
+        w.basic_body._parent_canvas.yview_moveto.assert_not_called()   # 펼 때는 그 자리 그대로
+        gui.PrinterAPILauncher._show_advanced(w, False)
+        w.basic_body._parent_canvas.yview_moveto.assert_called_once_with(0)
+
     def test_restoring_at_start_does_not_write_the_config(self):
         w = self.window()
         gui.PrinterAPILauncher._show_advanced(w, True, remember=False)

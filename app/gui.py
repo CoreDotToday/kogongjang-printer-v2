@@ -909,6 +909,15 @@ class PrinterAPILauncher:
             self.advanced_frame.pack(fill='x', padx=10, pady=(2, 6))
         else:
             self.advanced_frame.pack_forget()
+            # 아래로 내린 채 접으면 줄어든 칸이 보이는 곳 위로 밀려나 그려지지 않는다 — Tk 는 보이는 곳 밖의 캔버스 창을 숨기고,
+            # 숨은 칸은 크기 바뀜(Configure)을 알리지 않아 스크롤 범위가 편 높이 그대로 남는다. 빈 칸(맥은 접기 전 그림)만
+            # 보이고 위로 올려야 돌아왔다 (1.0.2 부터, 1.0.3 2차 점검에서 창을 띄워 찾음). 접으면 맨 위로
+            canvas = getattr(getattr(self, "basic_body", None), "_parent_canvas", None)
+            if canvas is not None:
+                try:
+                    canvas.yview_moveto(0)
+                except tk.TclError:
+                    pass
         self.advanced_button.configure(text=("고급 설정  ▾" if self._advanced_open else "고급 설정  ▸"))
         if remember:
             self.config.set(ADVANCED_OPEN_KEY, self._advanced_open)

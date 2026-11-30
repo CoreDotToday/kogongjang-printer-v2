@@ -34,7 +34,7 @@ class SwapScriptTest(unittest.TestCase):
         self.assertNotIn("\n", self.s.replace("\r\n", ""))
 
     def test_runs_in_hidden_console_not_detached(self):
-        line = next(l for l in inspect.getsource(updater.Updater.apply_if_idle).splitlines() if "flags =" in l)
+        line = next(l for l in inspect.getsource(updater.launch_swap).splitlines() if "flags =" in l)
         self.assertNotIn("DETACHED_PROCESS", line)
         self.assertIn("CREATE_NO_WINDOW", line)
 

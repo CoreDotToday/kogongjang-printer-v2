@@ -230,16 +230,18 @@ class PrinterAPILauncher:
         jobs.start()
         start_monitors()
 
-        # 자동 업데이트 — 새 판을 받아 두었다가 인쇄가 없을 때 바꾸고 다시 켠다 (app/updater.py).
+        # 자동 업데이트 — 새 판을 1시간마다 확인해 받아 둔다. 바꾸는 건 켤 때(printer_server.py → updater.apply_on_boot)와
+        # [지금 바꾸기] 뿐이다 — 낮에 손님이 있을 때 저절로 꺼졌다 켜지지 않게 (1.0.2, app/updater.py).
         # 업데이트 스레드는 끄라고만 알리고(_quit_for_update), 실제로 닫는 건 GUI 스레드(update_log)가 한다
         self._quit_for_update = False
-        self.updater = updater.Updater(self.config, lambda: print_idle(updater.IDLE_SECONDS),
+        self.updater = updater.Updater(self.config, print_idle,
                                        lambda: setattr(self, "_quit_for_update", True))
         self.updater.start()
         from . import api as _api_module   # /status 에 업데이트 상태를 싣게
         _api_module.update_status_source = self.updater
         if self.updater.enabled():
-            self._append_log(f"자동 업데이트 켜짐 — {self.updater.repo()} 의 새 판을 3시간마다 확인합니다\n")
+            self._append_log(f"자동 업데이트 켜짐 — {self.updater.repo()} 의 새 판을 1시간마다 확인해 받아 두고, "
+                             f"다음에 켤 때 바꿉니다 (지금 바꾸려면 [지금 바꾸기])\n")
         elif updater.frozen() and not self.updater.repo():
             self._append_log("자동 업데이트 꺼짐 — 새 판을 올릴 저장소가 정해지지 않았습니다\n")
         if updater.AFTER_UPDATE_ARG in sys.argv:
@@ -248,8 +250,9 @@ class PrinterAPILauncher:
         # 프린터 목록 로드 (백그라운드) 후 프린터 관련 설정 적용
         self.load_printers(then=self._apply_saved_printer)
 
-        # 연결 종류 · 인쇄 막힘 표시 갱신 (상태 줄 오른쪽)
+        # 연결 종류 · 인쇄 막힘 표시 갱신 (상태 줄 오른쪽) · 업데이트 한 줄
         self.root.after(2000, self._refresh_health)
+        self.root.after(1000, self._refresh_update_ui)
 
         # 프린터 상태 자동 갱신 타이머
         self.root.after(STATUS_REFRESH_MS, self._auto_refresh_printers)
@@ -386,16 +389,31 @@ class PrinterAPILauncher:
         )
         self.url_label.pack(side='left')
 
-        # 버전 표시 (클릭 시 릴리스 노트)
-        version_inline = ctk.CTkLabel(
+        # 버전 · 업데이트 한 줄 — 지금 판 · 새 판 · 받는 중 (클릭 시 릴리스 노트, 마우스를 올리면 자세히) (1.0.2)
+        self.version_inline = ctk.CTkLabel(
             info_frame,
             text=f"  ·  v{VERSION}",
             font=ctk.CTkFont(family="맑은 고딕", size=12, underline=True),
             text_color="#5599FF",
             cursor="hand2"
         )
-        version_inline.pack(side='left')
-        version_inline.bind("<Button-1>", lambda e: self._show_changelog())
+        self.version_inline.pack(side='left')
+        self.version_inline.bind("<Button-1>", lambda e: self._show_changelog())
+        Tooltip(self.version_inline, self._update_tip)
+
+        # 업데이트 버튼 — 낮에는 저절로 바꾸지 않는다. 받아 둔 새 판은 켤 때 바뀌고, 지금 바꾸려면 [지금 v… 로 바꾸기]
+        update_frame = ctk.CTkFrame(info_frame, fg_color="transparent")
+        update_frame.pack(side='right')
+        self.update_check_button = ctk.CTkButton(
+            update_frame, text="업데이트 확인", command=self._on_check_update,
+            font=ctk.CTkFont(family="맑은 고딕", size=11), fg_color="gray30", hover_color="gray40",
+            width=90, height=24, corner_radius=6)
+        self.update_check_button.pack(side='left', padx=(0, 4))
+        self.update_apply_button = ctk.CTkButton(
+            update_frame, text="지금 바꾸기", command=self._on_apply_update,
+            font=ctk.CTkFont(family="맑은 고딕", size=11, weight="bold"), fg_color="#FF9800", hover_color="#FFB74D",
+            text_color="black", width=130, height=24, corner_radius=6)
+        self._update_apply_shown = False   # 받아 둔 판이 있을 때만 보인다
 
         # ── 탭 ── [기본] = 서버+키오스크 한 화면 (운영 시 한눈에), [템플릿] = 조판 기능 분리
         self.tabview = ctk.CTkTabview(self.root, height=460)
@@ -1722,6 +1740,73 @@ class PrinterAPILauncher:
             color = "#4CAF50" if report else "gray"
         self.health_label.configure(text=STATUS_SEP.join(p for p in parts if p), text_color=color)
         self.root.after(5000, self._refresh_health)
+
+    # ── 업데이트 (1.0.2) ──────────────────────────────
+
+    def _update_tip(self):
+        snap = self.updater.snapshot() if getattr(self, "updater", None) else None
+        if not snap:
+            return ""
+        lines = [f"지금 판 v{snap['version']}"]
+        if snap["latest"]:
+            lines.append(f"공개된 최신 판 {snap['latest']}")
+        if snap["status"]:
+            lines.append(snap["status"])
+        if snap["checked_at"]:
+            lines.append(f"마지막 확인 {snap['checked_at'][:16].replace('T', ' ')}")
+        lines.append("받아 둔 새 판은 PC(프로그램)를 켤 때 바뀝니다. 클릭하면 바뀐 점")
+        return "\n".join(lines)
+
+    def _refresh_update_ui(self):
+        """버전 옆 한 줄과 [지금 바꾸기] 버튼 — 받아 둔 판이 있을 때만 버튼이 보인다."""
+        if getattr(self, "_closing", False):
+            return
+        u = getattr(self, "updater", None)
+        if u is not None:
+            snap = u.snapshot()
+            self.version_inline.configure(text=f"  ·  {updater.summary(snap, u.enabled())}",
+                                          text_color="#FF9800" if snap["ready"] else "#5599FF")
+            want = bool(snap["ready"]) and not snap["downloading"]
+            if want:
+                self.update_apply_button.configure(text=f"지금 {snap['ready']} 로 바꾸기")
+            if want != self._update_apply_shown:
+                if want:
+                    self.update_apply_button.pack(side='left')
+                else:
+                    self.update_apply_button.pack_forget()
+                self._update_apply_shown = want
+            self.update_check_button.configure(state='disabled' if snap["downloading"] else 'normal')
+        self.root.after(2000, self._refresh_update_ui)
+
+    def _on_check_update(self):
+        """[업데이트 확인] — 한 시간을 기다리지 않고 바로 확인해 받는다 (바꾸지는 않는다)."""
+        if self.updater.check_now():
+            self._append_log("새 판을 확인합니다 — 있으면 받아 둡니다\n")
+        else:
+            self._append_log("자동 업데이트가 꺼져 있어 확인하지 않습니다 (exe 로 켰을 때만 · 설정 auto_update)\n")
+
+    def _on_apply_update(self):
+        """[지금 v… 로 바꾸기] — 확인 창 뒤 받아 둔 판으로 바꾼다. 인쇄 중이면 거절한다."""
+        tag = self.updater.snapshot()["ready"]
+        if not tag:
+            return
+        if not print_idle():
+            messagebox.showwarning("업데이트", "지금 인쇄 중입니다.\n인쇄가 끝난 뒤 다시 눌러 주세요.")
+            return
+        if not messagebox.askyesno(
+                "업데이트",
+                f"지금 {tag} 로 바꿀까요?\n\n프로그램이 잠깐(10~30초) 꺼졌다 켜집니다. 그동안 인쇄를 받지 못합니다.\n"
+                f"키오스크 화면 · 설정 · 기기 ID · 인쇄 기록은 그대로입니다."):
+            return
+        problem = self.updater.apply_now()
+        if problem:
+            text = {"busy": "지금 인쇄 중입니다.\n인쇄가 끝난 뒤 다시 눌러 주세요.",
+                    "downloading": "새 판을 받는 중입니다.\n다 받은 뒤 다시 눌러 주세요.",
+                    "no_update": "받아 둔 새 판이 없습니다.",
+                    "applying": "이미 바꾸는 중입니다."}.get(problem, problem)
+            messagebox.showwarning("업데이트", text)
+            return
+        self._append_log(f"{tag} 로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다\n")
 
     def _save_port(self):
         """서버 포트 저장 — 다음 서버 시작 시 적용"""

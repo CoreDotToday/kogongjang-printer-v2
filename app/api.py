@@ -315,18 +315,13 @@ def _get_counter():
         return _counter
 
 
-_last_print_at = None   # 마지막으로 인쇄를 받은 때 (monotonic) — 자동 업데이트는 이만큼 조용할 때만 (app/updater.py)
-
-
 def _count_print(status):
     _get_counter().add("sent" if status == "done" else "failed")
 
 
-def print_idle(quiet_seconds):
-    """지금 이 프로그램을 다시 켜도 되는가 — 인쇄 큐가 비었고, 마지막 인쇄를 받은 뒤 quiet_seconds 가 지났다."""
-    if jobs.active():
-        return False
-    return _last_print_at is None or time.monotonic() - _last_print_at >= quiet_seconds
+def print_idle():
+    """지금 이 프로그램을 다시 켜도 되는가 — 인쇄 대기열(기다림 · 넘기는 중)이 비었다. 화면의 [지금 바꾸기] 가 본다 (app/updater.py)."""
+    return not jobs.active()
 
 
 def _printed_get(key):
@@ -357,8 +352,6 @@ def _held_status(key):
 
 
 def _take_print(file, printer, kind, name, ref, tag, back=None):
-    global _last_print_at
-    _last_print_at = time.monotonic()
     key = (tag or {}).get("job_key", "")
     done = _printed_get(key) if key else None
     if done is not None:
@@ -536,12 +529,16 @@ def start_monitors():
     threading.Thread(target=refresh_network, daemon=True, name="network-type").start()
 
 
-update_status_source = None   # GUI 가 자동 업데이트를 켜면 그 Updater 를 넣는다 — /status 에 상태 한 줄
+update_status_source = None   # GUI 가 그 Updater 를 넣는다 — /status 의 update 칸 (app/updater.py snapshot)
 
 
 def _update_status():
+    """{version, latest, ready, downloading, status, checked_at} — 키오스크 사이트 · 관리자 화면이 판을 보인다."""
     u = update_status_source
-    return {"version": VERSION, "status": getattr(u, "status", "") or "", "ready": (u.ready or {}).get("tag") if u else None}
+    if u is None:
+        return {"version": VERSION, "latest": None, "ready": None, "downloading": False, "status": "",
+                "checked_at": None}
+    return u.snapshot()
 
 
 @api.get("/status")

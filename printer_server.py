@@ -153,6 +153,19 @@ if __name__ == "__main__":
             )
             sys.exit(0)
 
+        # 켤 때 교체 (1.0.2) — 지난번에 받아 둔 확인된 새 판이 있으면 키오스크 크롬을 열기 전에 바꾸고 끝낸다.
+        # 교체 스크립트가 이 프로그램이 끝나길 기다렸다가 새 판을 --after-update 로 켠다. 받아 둔 게 없으면 기다리지 않는다
+        from app import updater
+        try:
+            swapped = updater.apply_on_boot(get_config())
+        except Exception as e:
+            swapped = None
+            diag.mark("boot update failed", f"{type(e).__name__}: {e}")
+        if swapped:
+            diag.mark("boot update → exit", f"받아 둔 {swapped} 로 바꿉니다")
+            diag.dismiss_onefile_splash()
+            sys.exit(0)
+
         _keep_awake()
         PrinterAPILauncher().run()
         diag.mark("exit", "mainloop 종료")

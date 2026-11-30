@@ -166,6 +166,30 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
 
 api = FastAPI(title="코끼리공장 프린터 API")
 
+
+#: 같은 PC 의 웹 페이지가 부르면 안 되는 주소 — PC 끄기 · 키오스크 닫기 (원격 제어가 꺼져 있을 때)
+GUARDED_PATHS = ("/shutdown", "/close-kiosk")
+#: 원격 제어가 꺼져 있을 때 Origin 이 있는 요청은 이 헤더가 있어야 받는다. 이 두 주소의 CORS 사전 요청은 거절하므로(GuardPreflight)
+#: 브라우저 페이지는 이 헤더를 붙여 보낼 수 없다 — curl · 스크립트 같은 프로그램만
+CONTROL_HEADER = "X-Kogongjang"
+
+
+class GuardPreflight:
+    """원격 제어가 꺼져 있으면 /shutdown · /close-kiosk 의 CORS 사전 요청(OPTIONS)을 403 으로 — CORS(allow_headers *)보다 바깥.
+    그래서 브라우저 페이지는 사용자 정의 헤더(X-Kogongjang)를 붙인 요청을 보낼 수 없다 (1.0.2)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] == "http" and scope.get("method") == "OPTIONS" and scope.get("path") in GUARDED_PATHS
+                and not get_config().get("allow_remote_control", False)):
+            response = JSONResponse(status_code=403, content={"detail": "브라우저 페이지에서는 부를 수 없습니다"})
+            return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
+# 미들웨어는 나중에 넣은 것이 바깥 — GuardPreflight → CORS → 라우터
 api.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -178,6 +202,7 @@ api.add_middleware(
     # 크롬 142 부터는 이 헤더 대신 '로컬 네트워크 기기 연결' 허용 창을 띄운다 (한 번 허용하면 그 크롬 프로필에 남는다)
     allow_private_network=True,
 )
+api.add_middleware(GuardPreflight)
 
 
 
@@ -658,10 +683,13 @@ def is_loopback_request(request):
 
 
 def _require_remote_control(request):
-    """파괴적 엔드포인트 보호 — allow_remote_control이 꺼져 있으면 같은 PC 요청만 허용.
+    """파괴적 엔드포인트 보호 — allow_remote_control이 꺼져 있으면 같은 PC 요청만, 그것도 웹 페이지가 아닌 것만 허용.
 
     1.0.2 부터 기본 바인드는 127.0.0.1(외부 접속 끔)이지만, 외부 접속을 켠 PC(0.0.0.0 + CORS *)는 이 검사가 없으면
     같은 네트워크의 아무 기기나 PC 를 끌 수 있다. (토큰 인증은 스코프 제외 — 설정 토글로 대신)
+    같은 PC 라도 크롬에 뜬 아무 웹 페이지가 간단한 POST(fetch · form)로 PC 를 끄거나 키오스크를 닫을 수 있었다 — 브라우저는
+    POST 에 늘 Origin 을 붙이므로, Origin 이 있으면 X-Kogongjang: 1 헤더가 있어야 받는다. 이 두 주소의 사전 요청은 GuardPreflight 가
+    거절하므로 웹 페이지는 그 헤더를 붙일 수 없다. 키오스크 사이트(아이마음 · 장난감)는 이 두 주소를 부르지 않는다.
     """
     if get_config().get("allow_remote_control", False):
         return
@@ -670,6 +698,11 @@ def _require_remote_control(request):
             status_code=403,
             detail="원격 제어가 허용되지 않았습니다 (같은 PC에서만 가능). "
                    "GUI의 '원격 제어 허용'을 켜면 같은 네트워크에서도 사용할 수 있습니다.")
+    if request.headers.get("origin") is not None and request.headers.get(CONTROL_HEADER) != "1":
+        raise HTTPException(
+            status_code=403,
+            detail="웹 페이지에서는 부를 수 없습니다 (원격 제어가 꺼져 있을 때). "
+                   f"같은 PC 의 프로그램이면 Origin 없이 보내거나 {CONTROL_HEADER}: 1 헤더를 붙이세요.")
 
 
 @api.post("/close-kiosk")

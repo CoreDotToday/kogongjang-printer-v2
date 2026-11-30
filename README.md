@@ -375,7 +375,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 | GET | `/templates` | `{"templates":[{id,name,size,dpi,orientation,params:[{param,type,required}]}],"count"}` | |
 | POST | `/print-template` | multipart `template`(=id) `printer` + 요소 파라미터(text/qr 문자열, image 파일·URL·data URI ≤20MB) | 400/404/413/503 |
 | GET | `/preview-template` | 쿼리 `template`, `dpi`(72~300, 기본 150), 파라미터 → PNG | 400/404 |
-| POST | `/close-kiosk` | `{status:"closed"\|"no_process"\|"error"}` | 403 (원격 제어 꺼짐 + 비루프백) |
+| POST | `/close-kiosk` | `{status:"closed"\|"no_process"\|"error"}` | 403 (원격 제어 꺼짐 + 비루프백, 또는 원격 제어 꺼짐 + 웹 페이지 — `Origin` 이 있는데 `X-Kogongjang: 1` 이 없음, 1.0.2) |
 | POST | `/shutdown` | 5초 뒤 Windows 종료 | 403 (동일) |
 
 응답 형식을 바꾸면 공개 repo의 `dev/printer_mock.py`도 같이 고칩니다 (맥 개발자용 계약).
@@ -444,6 +444,10 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 ## 7. 보안·제한 사항 (의도된 설계)
 
 - **인증 없음.** 토큰 인증은 스코프 제외로 합의됨. 대신 `/shutdown`·`/close-kiosk`는 기본적으로 루프백 요청만 허용
+- **같은 PC 의 웹 페이지도 `/shutdown`·`/close-kiosk` 를 못 부른다 (1.0.2).** 원격 제어가 꺼져 있으면(기본) `Origin` 헤더가 있는 요청
+  (브라우저는 POST 에 늘 붙인다 — 출처를 숨기면 `null`)은 `X-Kogongjang: 1` 헤더가 있어야 받는다. 이 두 주소의 CORS 사전 요청(OPTIONS)은
+  CORS 보다 바깥(`api.GuardPreflight`)에서 403 이라 브라우저 페이지는 그 헤더를 붙일 수 없다. curl · 스크립트처럼 `Origin` 없이 보내는
+  같은 PC 의 프로그램은 그대로 된다. 키오스크 사이트(아이마음 · 장난감)는 이 두 주소를 부르지 않는다. 원격 제어를 켜면 예전처럼 다 받는다
 - **CORS `*`.** 키오스크 웹앱이 어떤 오리진에서든 호출할 수 있어야 함
 - **원격 이미지 URL의 사설 IP 차단 없음.** 행사장 LAN의 이미지 서버가 정상 사용처. 크기 상한(20MB)만 둠
 - 상한: 업로드 50MB, 대기열 20건, 미리보기 300dpi
@@ -463,6 +467,7 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 |---|---|
 | `test_config.py` | 기본값·영속화·손상 파일·포트 검증·원자 저장 · 외부 접속 기본 끔(1.0.2) |
 | `test_updater.py` · `test_swap_script.py` | 새 판 확인 · 받기 · 지문 · 켤 때 교체 판단 · 밤 시간대(자정 넘김 · 빈 값 끔 · 조건 · 기록) · `/status` update 칸 · 1시간 확인 · [지금 바꾸기] · 교체 스크립트 |
+| `test_api_guard.py` | `/shutdown` · `/close-kiosk` — 웹 페이지(`Origin`) 거절 · 사전 요청 거절 · 프로그램은 그대로 (ASGI 로 바로 부름) |
 | `test_print_answers.py` | 받지 않은 장(400)도 실패로 세기 · `last_reject` · by-key 지금 상태 · 다시 켠 뒤 `duplicate` |
 | `test_gui_update.py` | 화면의 [업데이트 확인] · [지금 바꾸기] (창은 띄우지 않음) |
 | `test_jobs.py` | 상태 전이·임시 파일 삭제·완료 작업 trim·워커 스레드·대기열 상한·drain·작업별 드라이버 설정 전달 |

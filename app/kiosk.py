@@ -6,6 +6,7 @@ Chrome은 같은 --user-data-dir로 두 번째 실행되면 기존 인스턴스�
 terminate해도 실제 창은 남는다. 실행 전 기존 인스턴스를 먼저 닫고, 종료 시에는 핸들과
 무관하게 전용 프로필 디렉토리를 명령줄에 가진 프로세스를 전부 정리한다.
 """
+import json
 import logging
 import os
 import signal
@@ -137,6 +138,59 @@ def profile_dir():
     )
 
 
+def _site_origin(url):
+    """키오스크 주소 → 크롬 권한 표의 열쇠("https://host:443,*"). 쓸 수 없는 주소면 None."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(str(url or "").strip())
+    except ValueError:
+        return None
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return None
+    port = u.port or (443 if u.scheme == "https" else 80)
+    return f"{u.scheme}://{u.hostname}:{port},*"
+
+
+def allow_camera(url, profile=None):
+    """키오스크 크롬 전용 프로필에 '이 키오스크 주소는 카메라를 묻지 않고 허용'을 적는다 (2026-11-30).
+
+    예전엔 설치본이 크롬 정책(VideoCaptureAllowedUrls, 관리자 권한)으로 넣었다 — 이제 이 프로그램이 크롬을 여니
+    설치본 없이 USB 의 exe 만으로 끝나게 여기서 넣는다. 정책 대신 이 프로그램만 쓰는 프로필의 설정 파일
+    (ChromeData\\Default\\Preferences 의 카메라 허용 표)에 적는다: 관리자 권한이 필요 없고, 다른 크롬 · 다른 사이트에는
+    아무 영향이 없다. 크롬이 꺼져 있을 때만 부른다(open_kiosk 가 먼저 닫는다) — 켜져 있으면 크롬이 덮어쓴다.
+    바꿨으면 True. 실패해도 크롬은 열린다(처음 한 번 허용 창이 뜰 뿐)."""
+    key = _site_origin(url)
+    if not key:
+        return False
+    path = os.path.join(profile or profile_dir(), "Default", "Preferences")
+    try:
+        with open(path, encoding="utf-8") as f:
+            prefs = json.load(f)
+        if not isinstance(prefs, dict):
+            prefs = {}
+    except FileNotFoundError:
+        prefs = {}
+    except (OSError, ValueError) as e:
+        logger.warning("키오스크 크롬 설정을 읽지 못해 카메라 허용을 넣지 않습니다: %s", e)
+        return False
+    table = (prefs.setdefault("profile", {}).setdefault("content_settings", {})
+             .setdefault("exceptions", {}).setdefault("media_stream_camera", {}))
+    if isinstance(table.get(key), dict) and table[key].get("setting") == 1:
+        return False
+    table[key] = {"setting": 1}   # 1 = 허용
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("키오스크 크롬 카메라 허용을 적지 못했습니다: %s", e)
+        return False
+    logger.info("키오스크 크롬 카메라 허용: %s", key)
+    return True
+
+
 def _no_window_flags():
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -223,6 +277,7 @@ def open_kiosk(url, zoom=100, extra_args=""):
     extra, disabled = merged_disable_features(with_default_args(extra))
     _terminate_handle()
     _kill_by_profile_dir()
+    allow_camera(url)   # 처음 켤 때 손님 화면에 "카메라 허용?" 이 뜨지 않게 (설치본 없이)
     try:
         _kiosk_process = subprocess.Popen([
             chrome,

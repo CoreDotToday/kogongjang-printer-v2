@@ -5,7 +5,8 @@
 
 판단: 기본 경로(0.0.0.0/0) 가운데 윈도우가 실제로 쓰는 것(경로 + 인터페이스 지표가 가장 작은 것)의 어댑터를 보고,
 그 어댑터의 물리 매체(PhysicalMediaType)가 802.11 이면 Wi-Fi, 802.3 이면 유선 LAN 이다. 기본 경로가 없으면 끊김.
-PowerShell 을 한 번 부르는 데 1초 남짓 걸리므로 결과를 잠시 기억한다 (CACHE_SECONDS).
+윈도우에서는 이 값을 WMI(root\\StandardCimv2)로 프로그램 안에서 읽는다 — PowerShell 을 띄우지 않는다(_read_wmi, 2026-11-30).
+읽는 데 시간이 조금 걸리므로 결과를 잠시 기억한다 (CACHE_SECONDS).
 """
 import json
 import logging
@@ -24,6 +25,7 @@ TIMEOUT_SECONDS = 15.0
 WIFI, LAN, OTHER, OFFLINE, UNKNOWN = "wifi", "lan", "other", "offline", "unknown"
 LABELS = {WIFI: "Wi-Fi", LAN: "유선 LAN", OTHER: "기타 연결", OFFLINE: "연결 없음", UNKNOWN: "알 수 없음"}
 
+# 예전(2026-11-27~30) PowerShell 판 — 지금은 쓰지 않고 같은 값을 _read_wmi 가 읽는다. 무엇을 보는지 적어 두려고 남긴다.
 # 출력은 UTF-8 JSON 한 줄. 기본 경로가 없으면 {} 를 낸다
 PS_SCRIPT = r"""
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -112,7 +114,7 @@ def parse_mac(route_out, ports_out, ssid_out=""):
 def _read_mac():
     def run(*args):
         try:
-            return subprocess.run(list(args), capture_output=True, timeout=TIMEOUT_SECONDS).stdout.decode("utf-8", "replace")
+            return subprocess.run(list(args), capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT_SECONDS).stdout.decode("utf-8", "replace")
         except Exception:
             return ""
     route = run("route", "-n", "get", "default")
@@ -122,15 +124,80 @@ def _read_mac():
     return parse_mac(route, ports, summary)
 
 
-def _run_powershell():
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT],
-                          capture_output=True, timeout=TIMEOUT_SECONDS, creationflags=flags)
-    return done.stdout.decode("utf-8", errors="replace")
+# MSFT_NetAdapter.NdisPhysicalMedium → PowerShell 의 PhysicalMediaType 글자 (classify 가 이 글자를 본다)
+NDIS_MEDIUM = {0: "Unspecified", 1: "Wireless LAN", 2: "Cable Modem", 3: "Phone Line", 4: "Power Line", 5: "DSL",
+               6: "Fibre Channel", 7: "1394", 8: "Wireless WAN", 9: "Native 802.11", 10: "BPLC", 11: "UWB",
+               12: "WiMax", 13: "802.16", 14: "802.3", 15: "802.5", 16: "Irda", 17: "Wired WAN", 18: "Wired Connection Oriented WAN",
+               19: "Other"}
+# MSFT_NetConnectionProfile.IPv4Connectivity → PowerShell 글자
+IPV4_CONNECTIVITY = {0: "Disconnected", 1: "NoTraffic", 2: "Subnet", 3: "LocalNetwork", 4: "Internet"}
+
+
+def pick(routes, interfaces, adapters, profiles):
+    """WMI 에서 읽은 줄들 → PS_SCRIPT 와 같은 모양의 dict. 기본 경로가 없으면 {}.
+    routes: [{InterfaceIndex, RouteMetric}] (0.0.0.0/0 만), interfaces: [{InterfaceIndex, InterfaceMetric, ConnectionState}] (IPv4 만),
+    adapters: [{InterfaceIndex, Name, InterfaceDescription, NdisPhysicalMedium}], profiles: [{InterfaceIndex, Name, IPv4Connectivity}]."""
+    by_if = {int(i.get("InterfaceIndex") or -1): i for i in interfaces}
+    best, best_metric = None, None
+    for r in routes:
+        idx = int(r.get("InterfaceIndex") or -1)
+        itf = by_if.get(idx)
+        if not itf or int(itf.get("ConnectionState") or 0) != 1:   # 1 = Connected
+            continue
+        metric = int(r.get("RouteMetric") or 0) + int(itf.get("InterfaceMetric") or 0)
+        if best_metric is None or metric < best_metric:
+            best, best_metric = idx, metric
+    if best is None:
+        return {}
+    a = next((x for x in adapters if int(x.get("InterfaceIndex") or -1) == best), {})
+    p = next((x for x in profiles if int(x.get("InterfaceIndex") or -1) == best), {})
+    medium = a.get("NdisPhysicalMedium")
+    return {
+        "adapter": str(a.get("Name") or ""),
+        "media": NDIS_MEDIUM.get(int(medium), "") if medium is not None else "",
+        "description": str(a.get("InterfaceDescription") or ""),
+        "profile": str(p.get("Name") or ""),
+        "connectivity": IPV4_CONNECTIVITY.get(int(p.get("IPv4Connectivity") or 0), "") if p else "",
+    }
+
+
+def _read_wmi():
+    """윈도우 관리 정보(WMI, root\\StandardCimv2)를 이 프로그램 안에서 읽는다 — PowerShell 을 띄우지 않는다 (2026-11-30).
+
+    예전엔 PowerShell 을 숨겨 띄웠는데, ① 콘솔 없이 빌드된 앱(--windows-console-mode=attach)을 바탕화면에서 켜면
+    표준 입력 핸들이 없어 띄우는 순간 "[WinError 6] 핸들이 잘못되었습니다" 로 늘 실패했고(현장 시험 2026-11-30),
+    ② 서명 없는 프로그램이 숨긴 PowerShell 을 몇 분마다 띄우는 것은 디펜더가 의심한다(kiosk.py 크롬 찾기와 같은 까닭).
+    읽는 값은 PS_SCRIPT 와 같다(Get-NetRoute · Get-NetIPInterface · Get-NetAdapter · Get-NetConnectionProfile 이 보는 같은 클래스)."""
+    import pythoncom
+    import win32com.client
+
+    def rows(svc, query, fields):
+        out = []
+        for o in svc.ExecQuery(query):
+            out.append({f: getattr(o, f, None) for f in fields})
+        return out
+
+    pythoncom.CoInitialize()   # 이 함수는 /status 를 받은 스레드에서 돈다 — 스레드마다 COM 을 연다
+    try:
+        svc = win32com.client.GetObject("winmgmts:root\\StandardCimv2")
+        try:
+            routes = rows(svc, "SELECT InterfaceIndex, RouteMetric FROM MSFT_NetRoute WHERE DestinationPrefix = '0.0.0.0/0'",
+                          ("InterfaceIndex", "RouteMetric"))
+            interfaces = rows(svc, "SELECT InterfaceIndex, InterfaceMetric, ConnectionState FROM MSFT_NetIPInterface WHERE AddressFamily = 2",
+                              ("InterfaceIndex", "InterfaceMetric", "ConnectionState"))
+            adapters = rows(svc, "SELECT InterfaceIndex, Name, InterfaceDescription, NdisPhysicalMedium FROM MSFT_NetAdapter",
+                            ("InterfaceIndex", "Name", "InterfaceDescription", "NdisPhysicalMedium"))
+            profiles = rows(svc, "SELECT InterfaceIndex, Name, IPv4Connectivity FROM MSFT_NetConnectionProfile",
+                            ("InterfaceIndex", "Name", "IPv4Connectivity"))
+            return json.dumps(pick(routes, interfaces, adapters, profiles), ensure_ascii=False)
+        finally:
+            del svc   # COM 객체를 CoUninitialize 전에 놓는다 (kiosk.py 와 같이)
+    finally:
+        pythoncom.CoUninitialize()
 
 
 class Network:
-    def __init__(self, run=_run_powershell, clock=time.monotonic, windows=None, read_mac=_read_mac, mac=None):
+    def __init__(self, run=_read_wmi, clock=time.monotonic, windows=None, read_mac=_read_mac, mac=None):
         self._run = run
         self._clock = clock
         self._windows = (os.name == "nt") if windows is None else windows

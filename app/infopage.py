@@ -10,7 +10,7 @@ lines() 는 순수 로직, render() 는 PIL 로 그린다 (win32 없이 시험�
 """
 import os
 
-from . import aliases, routing
+from . import APP_NAME, aliases, routing
 
 DPI = 300
 FALLBACK_PAPER_MM = (105.0, 148.0)   # 용지를 모를 때 (A6)
@@ -139,6 +139,6 @@ def render(info):
             y += int(unit * 1.3)
         y += int(unit * 0.4)
 
-    footer = f"프린터 줄 시험 · CoreDotPrinter {info.get('version', '')} · {info.get('time', '')}".strip()
+    footer = f"프린터 줄 시험 · {APP_NAME} {info.get('version', '')} · {info.get('time', '')}".strip()
     draw.text((margin, footer_top + int(w * 0.012)), footer, fill="#999999", font=footer_font)
     return img

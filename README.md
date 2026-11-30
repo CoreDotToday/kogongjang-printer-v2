@@ -1,17 +1,44 @@
-# 코어닷투데이 프린터 API 서버 — 소스
+# 코끼리공장 프린터 (Kogongjang Printer) — 소스
 
-Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 소스 저장소입니다.
-customtkinter GUI 런처와 FastAPI 서버를 Nuitka로 단일 `프린터서버.exe`에 묶어 배포합니다.
+Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 소스 저장소입니다 — 아이마음 · 장난감 키오스크 사이트가
+같은 PC 의 `http://localhost:8000` 으로 인쇄를 보낸다. customtkinter GUI 런처와 FastAPI 서버를 Nuitka로 단일
+`KogongjangPrinter-<판>.exe`에 묶어 배포합니다. 코어닷프린터 2.10.15 에서 갈라진 코끼리공장 전용판입니다 (판 번호는 1.0.0 부터).
 
 - **플랫폼:** Windows 10/11 전용 (`win32print`, `winreg` 사용 — Linux/WSL에서는 실행 불가, 순수 로직 테스트만 가능)
 - **언어:** 한국어 (UI·문서·파일명·주석)
-- **배포:** [공개 저장소 Releases](https://github.com/CoreDotToday/coredot-printer-v2/releases)에 `CoreDotPrinter-<태그>.exe` 하나만 올림 (대상 PC에 Python 불필요)
+- **배포:** [이 저장소의 Releases](https://github.com/CoreDotToday/kogongjang-printer-v2/releases)에 `KogongjangPrinter-<판>.exe`
+  (대상 PC에 Python 불필요). `v<판>` 태그를 올리면 CI 가 릴리스를 만든다 (아래 [9. 릴리스 절차](#9-릴리스-절차))
 - **현재 버전:** `app/__init__.py`의 `VERSION` (릴리스 노트는 `app/changelog.py`)
+- **도움말:** 앱 화면 아래 [도움말] 은 이 README 로 온다 (`app/__init__.py` `HELP_URL`)
 
-> 이 저장소는 비공개입니다. 사용자 문서(help.md·CHANGELOG.md), 설계/계획 문서(`docs/superpowers/`),
-> 스모크 테스트 체크리스트, 맥·리눅스용 모의 서버(`dev/printer_mock.py`)는
-> 공개 저장소 [coredot-printer-v2](https://github.com/CoreDotToday/coredot-printer-v2)에 있고,
-> 이 저장소는 그 공개 저장소의 `src/` 폴더에 체크아웃되어 쓰입니다 (공개 repo는 `src/`를 gitignore).
+> 아래 2.x 시절 설명(중앙제어 · 보낼 줄 등)은 코어닷프린터에서 가져온 기록입니다 — 1.0.0 에서 중앙제어는 뺐습니다.
+
+### 1.0.2 — 이름 · 폴더가 바뀌었습니다 (코어닷프린터 → 코끼리공장 프린터)
+
+새 PC 에는 이 프로그램만 깝니다. 1.0.2 부터 이름 · 폴더 · 등록 이름이 원래 코어닷프린터와 겹치지 않습니다.
+
+| | 1.0.1 까지 | 1.0.2 부터 |
+|---|---|---|
+| 화면 · 창 제목 · 시작 화면 | 코어닷투데이 프린터 API 서버 | **코끼리공장 프린터 (Kogongjang Printer)** — 아이마음 관리자 화면 디자인 (`app/theme.py`) |
+| exe · 릴리스 자산 | `CoreDotPrinter-<판>.exe` | `KogongjangPrinter-<판>.exe` (릴리스에는 옛 이름 사본도 — 아래) |
+| 설정 · 인쇄 기록 · 로그 · 풀어 둔 판 | `%LOCALAPPDATA%\CoreDotPrinter` | `%LOCALAPPDATA%\KogongjangPrinter` |
+| Windows 자동 실행 이름 | `코어닷투데이 프린터서버` | `코끼리공장 프린터` |
+| 키오스크 크롬 전용 프로필 | `%LOCALAPPDATA%\CoreDotKiosk` | `%LOCALAPPDATA%\KogongjangKiosk` |
+| `/health` · `/status` 의 `app` | `coredot-printer` | `kogongjang-printer` (키오스크 사이트는 이 칸을 보지 않는다) |
+| 한 PC 에 하나 (뮤텍스) | `Local\CoreDotPrinter` | `Local\KogongjangPrinter` |
+
+- **옮겨 오기 (처음 한 번, `app/migrate.py`)**: 새 폴더에 `config.json` 이 없고 옛 폴더(`CoreDotPrinter`)에 있으면 `config.json` 과
+  인쇄 기록(`printed\` — 열쇠 기록 · 날짜별 장수)을 **복사**해 온다. 기기 ID · 지점 이름 · 키오스크 URL · 프린터 줄이 그대로 이어진다.
+  옛 폴더는 지우지도 고치지도 않는다 (같은 PC 의 원래 코어닷프린터가 쓴다). 복사한 뒤로는 새 폴더만 쓴다 — 그래서 원래 코어닷프린터와
+  설정을 같이 쓰던 문제(기기 ID 가 섞임)도 없어진다. 로그 · 풀어 둔 판은 옮기지 않는다. 로그 창에 한 줄 남긴다.
+- **자동 실행**: 옛 이름 등록은 그 경로가 지금 이 exe 일 때만 새 이름으로 옮기고 지운다 (`autostart.adopt_legacy`). 다른 exe 의 등록은 그대로.
+- **옛 판 폴더 정리**: `CoreDotPrinter` 안에서는 이 프로그램이 풀어 둔 판(0.0.9 · 1.0.0 · 1.0.1)만 지운다 — 2.x(원래 코어닷프린터)는 그대로.
+- **키오스크 창**: 1.0.1 → 1.0.2 업데이트로 다시 켜지면 옛 프로필(`CoreDotKiosk`)의 키오스크 창을 한 번 닫고 새 프로필로 연다
+  (새 프로필이라 그 크롬의 사이트 저장값 · 쿠키는 새로 시작한다. 카메라 허용은 열 때 다시 적는다).
+- **두 번째 실행 알아보기**: `/health` 의 `app` 이 새 이름이든 옛 이름이든 '이미 켜짐' 으로 본다.
+- **자동 업데이트 잇기**: 새 판은 자산 `KogongjangPrinter*.exe` 를 먼저, 없으면 `CoreDotPrinter*.exe` 를 고른다. 이미 깔린 0.0.9 ~ 1.0.1 은
+  `CoreDotPrinter*.exe` 만 찾으므로 1.0.2 이후 릴리스에는 같은 exe 를 두 이름으로 붙인다(CI). 교체는 지금 실행 중인 exe 자리 · 이름
+  그대로라, 옛 이름(`CoreDotPrinter-1.0.1.exe`)으로 깔린 PC 는 파일 이름이 그대로여도 안은 새 판이다.
 
 ---
 
@@ -26,11 +53,11 @@ pip install -r requirements.txt
 python printer_server.py
 ```
 
-- **설정(`config.json`)과 보낼 줄(`outbox/`)은 `%LOCALAPPDATA%\CoreDotPrinter`** 에 둡니다 — exe 를 어디에 두든, 옮기든, 새 판을
+- **설정(`config.json`)과 인쇄 기록(`printed/`)은 `%LOCALAPPDATA%\KogongjangPrinter`** 에 둡니다 (1.0.1 까지 `CoreDotPrinter` — 위 표) — exe 를 어디에 두든, 옮기든, 새 판을
   다른 폴더에서 켜든 같은 설정을 씁니다 (2.10.10, `app/config.py` `fixed_config_path`). 처음 켤 때는 예전 판이 exe 옆에 둔
   `config.json`(없으면 자동 실행에 등록된 exe 의 폴더 · 바탕 화면 · 다운로드 가운데 가장 나중 것)을 이어받고, exe 옆의 옛
   보낼 줄도 옮겨 옵니다. 그 자리에 쓸 수 없는 PC 만 예전처럼 exe 옆. 경로를 정해 준 시험 도구(`Config(path)`)도 예전처럼.
-- **로그(`startup.log` · `error.log` · `server.log`)도 `%LOCALAPPDATA%\CoreDotPrinter\logs`** (2.10.11 을 10-28 다시 낸 판 — 바탕 화면의 exe 옆에
+- **로그(`startup.log` · `error.log` · `server.log`)도 `%LOCALAPPDATA%\KogongjangPrinter\logs`** (2.10.11 을 10-28 다시 낸 판 — 바탕 화면의 exe 옆에
   쌓이지 않게). 예전 판이 exe 옆에 남긴 로그는 처음 켤 때 그리로 옮깁니다(같은 이름이 있으면 `exe옆-` 을 붙여서). 거기 쓸 수
   없는 PC 만 exe 옆.
 - '이 PC 를 중앙으로' 를 켜면 exe 옆에 **`중앙제어` 폴더 하나**가 생기고 `central.exe` · `central.exe.json` · `데이터`(중앙의 큐 ·
@@ -38,7 +65,7 @@ python printer_server.py
   중앙이 돌고 있지 않을 때 그 폴더로 옮깁니다 — 못 옮긴 동안은 예전 자리를 그대로 써 데이터가 둘로 갈리지 않습니다.
   자리가 바뀌므로 윈도우 방화벽 창이 한 번 더 뜹니다 (central.exe 의 [허용]).
 - `data/`(틀 · 배경 · 글꼴을 직접 넣을 때)는 실행 파일 옆입니다.
-- exe 가 풀어 두는 프로그램 파일은 `%LOCALAPPDATA%\CoreDotPrinter\<판>` (두 번째 실행부터 빠른 까닭) — 켜진 지 20초 뒤 옛 판의
+- exe 가 풀어 두는 프로그램 파일은 `%LOCALAPPDATA%\KogongjangPrinter\<판>` (두 번째 실행부터 빠른 까닭) — 켜진 지 20초 뒤 옛 판의
   폴더(판마다 120~130MB)를 지웁니다. 지금 켜진 판 · 다른 프로그램이 쥔 폴더는 두고, 이름을 바꾼 뒤 지워 반쯤 지운 폴더가 남지 않게
   (`app/cleanup.py`, 개발 실행에서는 안 함).
 - 프로젝트 루트에서 `python src/printer_server.py`로 실행해도 경로가 `src/` 기준으로 잡힙니다 (`_normalize_argv0`).
@@ -60,11 +87,12 @@ FastAPI·PIL·pywin32가 있어야 해 Windows에서 돌립니다 — WSL·Linux
 python build_release.py
 ```
 
-- 결과: `dist/프린터서버.exe` → `release/프린터서버.exe`, `release/CoreDotPrinter-<버전>.exe` 복사 (예: `CoreDotPrinter-2.10.3.exe`)
+- 결과: `dist/KogongjangPrinter.exe` → `release/KogongjangPrinter-<판>.exe` (예: `KogongjangPrinter-1.0.2.exe`). 옛 이름 사본은 CI 가 만든다
 - Nuitka `--mode=onefile`, `--enable-plugin=tk-inter`, 번들 자산 `assets/` 포함. 첫 빌드는 수 분 소요
 - 콘솔 모드 `attach`: 더블클릭이면 콘솔 없음, cmd에서 실행하면 그 창에 출력이 붙음
-- 압축 해제 폴더 고정 `%LOCALAPPDATA%\CoreDotPrinter\<버전>`: 한 번만 풀고 재사용 (두 번째 실행부터 즉시 기동)
-- 빌드 시 PIL로 `dist/splash.png`를 생성해 onefile 스플래시로 사용 (창 생성 시 `app.diag`가 내림)
+- 압축 해제 폴더 고정 `%LOCALAPPDATA%\KogongjangPrinter\<버전>`: 한 번만 풀고 재사용 (두 번째 실행부터 즉시 기동)
+- 빌드 시 PIL로 `dist/splash.png`(시작 화면 — 하늘색 바탕 흰 카드에 '코끼리공장 프린터' · 판, 맑은 고딕. 빌드 PC 에 없으면 나눔)를
+  생성해 onefile 스플래시로 사용 (창 생성 시 `app.diag`가 내림)
 - **`--zig`는 쓰지 않습니다.** zig 링커가 `.pdb`를 만들어 onefile 빌드가 FATAL로 실패합니다
   (공개 repo `docs/nuitka-customtkinter-guide.md`)
 - 새 패키지를 추가하면 보통 `build_release.py`의 `--include-package` 목록에도 넣어야 합니다
@@ -136,7 +164,8 @@ requirements.txt       고정 버전 의존성 (런타임 + 빌드)
 
 1. `sys.argv[0]` 절대 경로화 → exe 폴더로 `chdir` → `startup.log`에 "start" + 환경 정보 기록
 2. 이전 `error.log`를 `error.log.1`로 보존하고 stderr를 새 `error.log`로 (콘솔이 있으면 양쪽에, 라인 버퍼링)
-3. `config.port`로 `GET /health` 프로브 → 응답에 `"coredot-printer"`가 있으면 "이미 실행 중" 경고 후 종료
+3. 이름 있는 뮤텍스 `Local\KogongjangPrinter` · `config.port`로 `GET /health` 프로브 → 응답의 `app` 이 `"kogongjang-printer"` 또는 옛 이름
+   `"coredot-printer"` 면 "이미 켜져 있습니다" 경고 후 종료
    (남의 서비스가 포트를 쓰는 경우엔 GUI를 띄워 포트를 바꿀 수 있게 함)
 3-1. **켤 때 교체** (1.0.2, `updater.apply_on_boot`) — 지난번에 받아 둔 확인된 새 판이 있으면 GUI · 키오스크 크롬을 열기 전에
    교체 스크립트를 띄우고 끝낸다 (새 판이 `--after-update` 로 켜진다). 받아 둔 게 없으면 기다리지 않고 다음 단계로
@@ -300,12 +329,12 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
   실어 중앙이 그 보고의 대기열로만 '나왔다'를 판단하게 한다
 - **기능 목록**: 중앙의 `GET /session` 의 `caps` 로 보낼 것 · 부를 것을 가린다 (용지 목록 줄이기 · 그림 들고 있기 · 정리하고 끄기 ·
   비상용 줄 · 직접 뽑은 장 빼기). 아직 못 물었으면 부를 것은 불러 보고, 줄이는 것은 줄이지 않는다
-- **한 PC 에 하나**: 코어닷프린트는 한 PC 에 하나만 켜진다 (이름 있는 뮤텍스) — 같은 PC 이름의 신호가 번갈아 덮이지 않게,
+- **한 PC 에 하나**: 프린터 앱은 한 PC 에 하나만 켜진다 (이름 있는 뮤텍스) — 같은 PC 이름의 신호가 번갈아 덮이지 않게,
   자동 찾기 포트(UDP 38000)도 하나만 받는다
 
 ### 키오스크
 
-- Chrome을 `--kiosk` + 전용 `--user-data-dir=%LOCALAPPDATA%\CoreDotKiosk\ChromeData`로 실행
+- Chrome을 `--kiosk` + 전용 `--user-data-dir=%LOCALAPPDATA%\KogongjangKiosk\ChromeData`로 실행 (1.0.1 까지 `CoreDotKiosk`)
 - GUI "시작 옵션" 칸(`kiosk_args`)에 적은 Chrome 옵션을 덧붙임 — 다음에 키오스크를 열 때 적용.
   기본 1칸, `+`로 최대 5칸까지 추가·`−`로 제거 (칸 수만큼 창 높이가 늘어남, 화면에 안 들어가면 추가를 막음). 칸마다 저장된 옵션 선택·저장·삭제.
   프로필 경로·확대율처럼 앱이 관리하는 옵션은 덮어쓸 수 없음 (종료 시 프로필 경로로 창을 찾기 때문)
@@ -325,7 +354,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 | 메서드 | 경로 | 설명 | 주요 오류 |
 |---|---|---|---|
-| GET | `/health` | `{"status":"ok","app":"coredot-printer","version":"2.10.11","outbox":0,"central":{"enabled","connected","role"}}` — `outbox`=보낼 줄에서 기다리는 장 수, `central`=지금 누가 정하나 (켜져 연결돼 있으면 중앙) | |
+| GET | `/health` | `{"status":"ok","app":"kogongjang-printer","version":"1.0.2"}` — `app` 은 1.0.1 까지 `"coredot-printer"` | |
 | GET | `/printers` | `{"printers":[{name,is_default}],"default","count","default_printer":{name,alias,connected,custom_settings,paper},"aliases":{줄 이름:{printer,custom_settings,paper}}}` — `default`는 Windows 시스템 기본 프린터 이름, `default_printer`는 `printer` 없는 요청에 실제로 쓰이는 프린터(GUI 첫 줄, 없으면 `null`). `aliases`의 키는 그대로 `printer` 값으로 쓸 수 있는 줄 이름(별칭, 별칭을 비운 줄은 프린터 이름). `paper`=`{name,width_mm,height_mm,width_px,height_px,landscape,dpi}` | |
 | POST | `/print-image` | multipart `file`(필수) `printer`(선택, 프린터 이름 또는 별칭) `kind`·`name`·`ref` · 사이트 꼬리표 `width_mm`·`height_mm`·`paper`·`job_key`·`code`·`kiosk`·`replaces`(선택) → `{status:"queued",file,printer,job_id,chosen_by}`. 프린터는 `printer` > **용지 크기**와 같은 용지로 정해 둔 줄(겹치면 `kind` 이름) > 첫 줄 (`app/routing.py`, 중앙과 같은 시험표 `tests/kind_rules.json`). 같은 `job_key` 는 한 번만(두 번째는 `duplicate:true` — 처음 답 그대로에 지금 진행 상태 `progress` 를 더한다. 다시 켠 뒤에도 하루 동안 `{status:"queued",job_id:"pending-<열쇠>",duplicate:true,progress:"unknown"}` 처럼 분명히 1.0.2); 중앙제어로 넘어가면 `printer:"중앙"`, `job_id:"central-<번호>"`, `print_no`, `kind`, `central:true`. `replaces` = 사이트의 [다시 인쇄]가 대신하는 앞 장(`central-<번호>` 또는 앞 장의 `job_key`) — 중앙으로 넘길 때만 싣고(64자), 중앙이 앞 장에 적어 아직 안 넘긴 앞 장은 큐에서 빼고 대시보드의 재출력을 막는다 (두 장 막기). 단독일 때는 쓰지 않는다. `back`(선택) = 뒷면 그림 — 앞 · 뒤를 한 작업 두 쪽으로 양면 (`duplex:true`). 중앙제어면 두 쪽짜리 TIFF 그대로 중앙으로 넘기고(2.10.13), 지시를 받은 PC 는 그 프린터가 양면을 못 하면 찍지 않고 실패로 돌려준다. `file` 은 PDF 도 된다 (2026-11-10) — 쪽마다 300dpi 그림으로, 두 쪽이면 1쪽 앞 · 2쪽 뒤의 양면 카드 (`back` 과 같다) | 400 프린터 없음/이미지 아님 · 양면 못 함(`X-Print-Reason: no-duplex`) · PDF 세 쪽 이상 · PDF 와 `back` 을 함께 · 413 >50MB · 503 대기열 20건 · 중앙이 거절하면 그 코드(400/409/413) 또는 502 |
 <!-- 프린터 줄의 [시험]: app/infopage.py — 그 줄의 속성(용지)으로 줄 이름 · 윈도우 프린터 이름 · 별칭 · 용지 · 포트 · PC 를 찍은 한 장 -->
@@ -344,7 +373,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 ## 5. 설정 (`config.json`)
 
-자리: `%LOCALAPPDATA%\CoreDotPrinter\config.json` (2.10.10 — exe 위치와 상관없이. 위 '실행' 참고). 옛 판(≤2.10.9)은 exe 옆.
+자리: `%LOCALAPPDATA%\KogongjangPrinter\config.json` (exe 위치와 상관없이. 1.0.1 까지 `%LOCALAPPDATA%\CoreDotPrinter` — 처음 켤 때 복사해 온다). 옛 판(≤2.10.9)은 exe 옆.
 
 | 키 | 타입 | 기본 | 설명 |
 |---|---|---|---|
@@ -385,7 +414,7 @@ GUI 테스트 인쇄 ─ compose.render ──────┴──────�
 
 ## 6. 로그와 진단
 
-`%LOCALAPPDATA%\CoreDotPrinter\logs\` 에 기록된다 (2.10.11 을 10-28 다시 낸 판 — 그 전엔 exe 옆). 거기 쓸 수 없으면 exe 옆.
+`%LOCALAPPDATA%\KogongjangPrinter\logs\` 에 기록된다 (1.0.1 까지 `CoreDotPrinter\logs`, 2.10.11 전엔 exe 옆). 거기 쓸 수 없으면 exe 옆.
 기동이 실패하면 오류 창에 그 폴더가 적힌다.
 
 | 파일 (`logs\`) | 내용 |
@@ -432,8 +461,11 @@ FastAPI·PIL·pywin32가 있어야 해 WSL·Linux에서는 import에서 멈춥�
 | `test_touch.py` | 마우스 메시지가 터치에서 왔는지 판정(터치·펜·마우스 구분), 비Windows에서 무동작 |
 | `test_usbport.py` | USB 포트 이름 규칙, 미연결 판정(가상·네트워크 포트 제외, 풀링, 조회 실패 시 판단 보류) |
 | `test_netutil.py` | 내부 IP 폴백 |
-| `test_entry.py` | argv0 정규화, error.log 회전, 중복 실행 감지 |
-| `test_diag.py` | 기동 진단 — 로그 폴더(`%LOCALAPPDATA%\CoreDotPrinter\logs`, 못 쓰면 exe 옆) · exe 옆 옛 로그 옮기기, startup.log 단계·회전, error.log 회전·stderr Tee, 스플래시 내리기, 8.3 짧은 이름의 Tcl/Tk 경로 |
+| `test_entry.py` | argv0 정규화, error.log 회전, 중복 실행 감지 (새 이름 · 옛 이름 둘 다) |
+| `test_migrate.py` | 1.0.2 옮겨 오기 — 옛 폴더 `CoreDotPrinter` 의 설정 · 인쇄 기록을 처음 한 번 복사, 옛 폴더는 그대로 |
+| `test_autostart.py` | 자동 실행 새 이름 · 옛 이름 등록은 이 exe 일 때만 옮기고 지움 |
+| `test_build_release.py` | exe · 자산 이름, 시작 화면 그림, 릴리스 설명 |
+| `test_diag.py` | 기동 진단 — 로그 폴더(`%LOCALAPPDATA%\KogongjangPrinter\logs`, 못 쓰면 exe 옆) · exe 옆 옛 로그 옮기기, startup.log 단계·회전, error.log 회전·stderr Tee, 스플래시 내리기, 8.3 짧은 이름의 Tcl/Tk 경로 |
 | `test_changelog.py` | 릴리스 노트 파서·형태 |
 | `test_routing.py` † | 요청 → 프린터 줄 (용지 크기 먼저, 겹치면 이름, 엇갈리면 이름 + 경고) — `kind_rules.json`, 줄 별칭의 다른 이름 |
 | `test_infopage.py` | 프린터 줄 [시험] 한 장의 내용 |
@@ -469,18 +501,23 @@ win32·PIL 경로(`printing`의 실제 인쇄, `autostart`, `compose`, `gui`)는
 ### CI (`.github/workflows/ci.yml`)
 
 - `main` push·PR: `windows-latest`에서 unittest + `app.api`/`app.gui`/`app.printing`/`app.autostart` 전체 import
-- `v*` 태그 push 또는 수동 실행: Nuitka 빌드 후 `release/*.exe` 아티팩트 업로드
+- `v*` 태그 push 또는 수동 실행: Nuitka 빌드 후 `KogongjangPrinter-<판>.exe` · 옛 이름 사본 `CoreDotPrinter-<판>.exe` 아티팩트 업로드
+- `v*` 태그면 이어서 **GitHub 릴리스**(그 태그, Latest)를 만들고 두 exe 를 붙인다 — 이미 있으면 자산만 덮어쓴다. 자산 지문(digest)이 없으면 실패
 
 ---
 
 ## 9. 릴리스 절차
 
 1. `app/__init__.py`의 `VERSION`과 `app/changelog.py`의 `CHANGELOG` 맨 위 항목 갱신 (`[추가]`/`[수정]`/`[개선]`/`[변경]` 태그는 GUI에서 색상으로 표시됨)
-2. 공개 repo `CHANGELOG.md`에 같은 내용을 `## v<버전> (날짜)` 섹션으로 추가 — 게시 스크립트가 이 섹션을 릴리스 노트로 씀
-3. Windows에서 스모크 테스트 → `python build_release.py`
-4. 이 저장소와 공개 repo를 모두 커밋·푸시
-5. 공개 repo에서 `scripts/publish_release.sh --dry-run` 확인 후 `scripts/publish_release.sh`
-   (태그는 판 번호 그대로 `2.10.3` — 2.10.3 부터, 그 전은 두 자리 `2.10` 이었음. 자산은 `CoreDotPrinter-<태그>.exe` — 한글 자산명은 GitHub이 `default.exe`로 바꿈)
+2. 커밋 · `main` 푸시
+3. **태그만 올리면 된다**: `git tag -a v<판> -m "…" && git push origin v<판>` — CI(`.github/workflows/ci.yml`)가 시험 → Nuitka 빌드 →
+   GitHub 릴리스 `v<판>`(제목 "코끼리공장 프린터 <판>", Latest)를 만들고 `KogongjangPrinter-<판>.exe` 와 같은 파일의
+   `CoreDotPrinter-<판>.exe`(0.0.9 ~ 1.0.1 의 자동 업데이트가 찾는 이름)를 붙인다. 설명은 `app/changelog.py` 의 그 판, 없으면 태그 메시지
+   - 태그와 `VERSION` 이 다르면 릴리스를 만들지 않고 실패한다
+   - 그 태그의 릴리스가 이미 있으면 자산만 덮어쓴다 (`--clobber`)
+   - 업데이터는 자산 지문(SHA256 digest)이 있어야 받는다 — CI 가 릴리스 뒤 digest 가 붙었는지 확인한다
+   - 자산은 ASCII 이름이어야 한다 (한글 자산명은 GitHub이 `default.exe`로 바꿈)
+4. 키오스크 PC 는 1시간 안에 받아 두고, 다음에 켤 때(또는 화면의 [지금 바꾸기]) 바뀐다
 
 ---
 
@@ -500,10 +537,10 @@ win32·PIL 경로(`printing`의 실제 인쇄, `autostart`, `compose`, `gui`)는
 | WSL에서 `python3 printer_server.py` 실패 | Windows 전용. 테스트만 가능 |
 | 빌드가 `.pdb` FATAL로 실패 | `--zig` 사용 흔적. MSVC 또는 MinGW64(자동 다운로드) 사용 |
 | `config.json`이 `src\src\config.json`에 생김 | 옛 버그. `_normalize_argv0`로 해결됨 (`test_entry.py` 회귀 테스트) |
-| 실행 즉시 "이미 실행 중" | 같은 포트의 다른 인스턴스. 작업 관리자에서 `프린터서버.exe` 확인 |
-| 디펜더가 막아 안 켜짐 / '윈도우 설정 변경' 경고 | 관리자 권한으로 방화벽 · 크롬 정책을 바꾸던 옛 판(2026-10-24 전). 지금 판은 설정을 바꾸지 않는다 — Windows 보안 → 보호 기록에서 그 항목을 [복원] 하고 `%LOCALAPPDATA%\CoreDotPrinter\<버전>` 을 지운 뒤 새 exe 로 |
+| 실행 즉시 "이미 켜져 있습니다" | 같은 포트의 다른 프린터 앱(이 프로그램 · 원래 코어닷프린터). 작업 관리자에서 `KogongjangPrinter*.exe` · `CoreDotPrinter*.exe` 확인 |
+| 디펜더가 막아 안 켜짐 / '윈도우 설정 변경' 경고 | 관리자 권한으로 방화벽 · 크롬 정책을 바꾸던 옛 판(2026-10-24 전). 지금 판은 설정을 바꾸지 않는다 — Windows 보안 → 보호 기록에서 그 항목을 [복원] 하고 `%LOCALAPPDATA%\KogongjangPrinter\<버전>` 을 지운 뒤 새 exe 로 |
 | 다른 PC 가 이 PC(중앙)에 못 붙음 | 처음 켤 때 뜬 방화벽 창에서 [허용] 을 안 눌렀거나 네트워크 종류가 다름 (공용 네트워크면 공용도 체크). 중앙제어 탭의 방화벽 줄 → [방화벽 설정 열기] 에서 central.exe · 프린터서버.exe 체크 |
-| 더블클릭해도 아무것도 안 뜸 | `startup.log`가 없으면 Python 시작 전 실패(백신·AppLocker·압축 해제). cmd에서 exe를 실행하면 부트스트랩 오류가 콘솔에 보임. `%LOCALAPPDATA%\CoreDotPrinter\<버전>` 폴더를 지우면 다시 풀어 씀 |
+| 더블클릭해도 아무것도 안 뜸 | `startup.log`가 없으면 Python 시작 전 실패(백신·AppLocker·압축 해제). cmd에서 exe를 실행하면 부트스트랩 오류가 콘솔에 보임. `%LOCALAPPDATA%\KogongjangPrinter\<버전>` 폴더를 지우면 다시 풀어 씀 |
 | `/close-kiosk`가 `no_process`인데 창이 남음 | v2.8.0 이전 동작. 프로필 경로로 찾아 정리해 해결됨 (지금은 WMI) |
 | `키오스크 프로세스 정리 실패: [WinError 6] 핸들이 잘못되었습니다` | v2.9.0 버그. 콘솔 없는 exe에서 `subprocess.run`에 `stdin`을 생략해 무효 핸들을 복제하다 실패. 출력만 캡처하는 호출에는 `stdin=subprocess.DEVNULL`을 함께 지정할 것 |
 | 터치로 입력 칸을 눌러도 화면 키보드가 안 뜸 / 길게 눌러도 반응 없음 | v2.9.0 이전 동작. Tk는 터치를 마우스 클릭으로만 받아 Windows가 입력 칸으로 인식하지 못한다. `touch` 모듈이 터치일 때 직접 터치 키보드를 띄우고(입력 칸 밖을 터치하면 내림), 오른쪽 클릭에 편집 메뉴를 단다 |

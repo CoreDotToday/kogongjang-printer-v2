@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
-"""옛 판이 풀어 둔 프로그램 폴더 정리 — %LOCALAPPDATA%\\CoreDotPrinter\\<판> (예: 2.10.8.0).
+"""옛 판이 풀어 둔 프로그램 폴더 정리 — %LOCALAPPDATA%\\KogongjangPrinter\\<판> (예: 1.0.2.0).
 
 exe 는 켤 때 그 판의 파일을 이 폴더에 풀어 두고 다음부터 다시 쓴다 (두 번째 실행이 빠른 까닭 — build_release.py 의
 --onefile-tempdir-spec). 판을 바꿔도 옛 폴더는 남아 판마다 120~130MB 씩 쌓였다 (개발 PC 에 12개 1.5GB, 2026-10-27).
-같은 CoreDotPrinter 폴더 안의 설정 · 보낼 줄 · 기록은 이름이 판 번호가 아니라 건드리지 않는다 — 판 번호 이름의 폴더만.
+같은 KogongjangPrinter 폴더 안의 설정 · 인쇄 기록 · 로그는 이름이 판 번호가 아니라 건드리지 않는다 — 판 번호 이름의 폴더만.
+
+1.0.1 까지는 원래 코어닷프린터와 같은 %LOCALAPPDATA%\\CoreDotPrinter 에 풀었다. 그 폴더는 남의 것(원래 코어닷프린터 2.x)이기도
+해서 판 번호 폴더를 다 지우지 않는다 — 이 프로그램이 풀어 둔 판(LEGACY_OWN_VERSIONS: 0.0.9 · 1.0.0 · 1.0.1)의 폴더만 지운다.
 
 지우지 않는 것: 지금 켜진 판의 폴더, 그리고 이름이 바뀌지 않는 폴더(다른 프로그램이 그 안의 파일을 쥐고 있음). 이름을 먼저
 바꾼 뒤 지우므로 지우다 멈춰도 그 판의 폴더는 이미 없다 — 그 판을 다시 켜면 처음처럼 새로 푼다 (반쯤 지운 폴더로 켜지지 않는다).
@@ -17,7 +20,7 @@ import sys
 import threading
 import uuid
 
-from . import VERSION
+from . import APP_DIR_NAME, LEGACY_APP_DIR_NAME, VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -25,11 +28,26 @@ logger = logging.getLogger(__name__)
 VERSION_DIR = re.compile(r"^\d+(\.\d+){2,3}$")
 #: 이름을 바꿔 둔 '지우는 중' 폴더
 TRASH = ".deleting-"
+#: 이 프로그램(코끼리공장 프린터)이 1.0.1 까지 %LOCALAPPDATA%\\CoreDotPrinter 에 풀어 둔 판 — 거기서는 이것만 지운다
+LEGACY_OWN_VERSIONS = ("0.0.9", "1.0.0", "1.0.1")
 
 
 def root():
     base = os.environ.get("LOCALAPPDATA")
-    return os.path.join(base, "CoreDotPrinter") if base else None
+    return os.path.join(base, APP_DIR_NAME) if base else None
+
+
+def legacy_root():
+    """1.0.1 까지 풀던 폴더 (원래 코어닷프린터와 같이 쓴다)."""
+    base = os.environ.get("LOCALAPPDATA")
+    return os.path.join(base, LEGACY_APP_DIR_NAME) if base else None
+
+
+def legacy_own_names():
+    """옛 폴더에서 지워도 되는 이름 — 이 프로그램의 옛 판 (2.10.x 처럼 원래 코어닷프린터의 판은 들지 않는다)."""
+    names = set(LEGACY_OWN_VERSIONS)
+    names.update(".".join((v.split(".") + ["0", "0", "0"])[:4]) for v in LEGACY_OWN_VERSIONS)
+    return names
 
 
 def current_names():
@@ -62,8 +80,9 @@ def size_of(folder):
     return total
 
 
-def clean(base=None, keep=None):
-    """옛 판 폴더를 지운다. (지운 판 이름 목록, 지운 바이트) — 실패한 것은 조용히 다음 번으로."""
+def clean(base=None, keep=None, only=None):
+    """옛 판 폴더를 지운다. (지운 판 이름 목록, 지운 바이트) — 실패한 것은 조용히 다음 번으로.
+    only: 주면 이 이름들만 지운다 (옛 폴더 CoreDotPrinter — 남의 판은 두고 이 프로그램의 옛 판만)."""
     base = base or root()
     keep = set(keep if keep is not None else current_names())
     removed, freed = [], 0
@@ -78,9 +97,10 @@ def clean(base=None, keep=None):
         if not os.path.isdir(path) or os.path.islink(path):
             continue
         if name.startswith(TRASH):
-            shutil.rmtree(path, ignore_errors=True)   # 지난번에 지우다 남은 것
+            if only is None or name[len(TRASH):].rsplit("-", 1)[0] in only:
+                shutil.rmtree(path, ignore_errors=True)   # 지난번에 지우다 남은 것
             continue
-        if not VERSION_DIR.match(name) or name in keep:
+        if not VERSION_DIR.match(name) or name in keep or (only is not None and name not in only):
             continue
         size = size_of(path)
         trash = os.path.join(base, f"{TRASH}{name}-{uuid.uuid4().hex[:6]}")
@@ -103,6 +123,10 @@ def start(on_done=None):
     def work():
         try:
             removed, freed = clean()
+            legacy = legacy_root()
+            if legacy and os.path.isdir(legacy):   # 1.0.1 까지 풀어 둔 이 프로그램의 판 — 남의 판(원래 코어닷프린터)은 그대로
+                more, more_freed = clean(legacy, keep=set(), only=legacy_own_names())
+                removed, freed = removed + more, freed + more_freed
         except Exception:
             logger.exception("옛 판 폴더 정리 실패")
             return

@@ -7,7 +7,7 @@ import re
 import sys
 import threading
 
-from . import DEFAULT_PORT, PORT_MIN, PORT_MAX
+from . import APP_DIR_NAME, DEFAULT_PORT, PORT_MIN, PORT_MAX
 from . import safefile
 
 logger = logging.getLogger(__name__)
@@ -40,14 +40,15 @@ def default_config_path():
 
 
 def fixed_config_path():
-    """설정을 두는 고정 자리 — %LOCALAPPDATA%\\CoreDotPrinter\\config.json (LOCALAPPDATA 가 없으면 None).
+    """설정을 두는 고정 자리 — %LOCALAPPDATA%\\KogongjangPrinter\\config.json (LOCALAPPDATA 가 없으면 None).
+    1.0.1 까지는 %LOCALAPPDATA%\\CoreDotPrinter — 처음 켤 때 app/migrate.py 가 그 설정을 여기로 복사해 온다.
 
     2.10.10 부터 설정은 exe 가 어디 있든 여기에 둔다. 예전(≤2.10.9)엔 exe 옆 config.json 이라, 다운로드 폴더에서 켠 exe 를
     바탕 화면으로 옮기거나 새 판을 다른 폴더에서 켜면 빈 설정으로 시작했다 — 주소 · 자동 실행 · 프린터 줄이 풀렸다
     (현장 2026-10-27). 사용자 폴더라 관리자 권한도, 디펜더의 '제어된 폴더
-    액세스'(바탕 화면 · 문서) 보호도 걸리지 않는다 — exe 를 푼 폴더(…\\CoreDotPrinter\\<판>)와 같은 곳이다."""
+    액세스'(바탕 화면 · 문서) 보호도 걸리지 않는다 — exe 를 푼 폴더(…\\KogongjangPrinter\\<판>)와 같은 곳이다."""
     base = os.environ.get("LOCALAPPDATA")
-    return os.path.join(base, "CoreDotPrinter", "config.json") if base else None
+    return os.path.join(base, APP_DIR_NAME, "config.json") if base else None
 
 
 def earlier_config_paths():
@@ -94,12 +95,17 @@ def _same(a, b):
 
 
 class Config:
-    """설정 하나. 실제로 읽고 쓰는 파일은 `file` — 보통은 고정 자리(%LOCALAPPDATA%\\CoreDotPrinter\\config.json),
+    """설정 하나. 실제로 읽고 쓰는 파일은 `file` — 보통은 고정 자리(%LOCALAPPDATA%\\KogongjangPrinter\\config.json),
     경로를 정해 준 시험 · 고정 자리에 쓸 수 없는 PC 는 exe 옆. `path` 는 exe 옆 config.json 자리 그대로 — 옛 판(≤2.10.9)의
     설정이 여기 남아 있다."""
 
     def __init__(self, path=None, fixed=None, earlier=None):
+        #: 1.0.1 까지의 폴더(%LOCALAPPDATA%\\CoreDotPrinter)에서 이번에 설정을 복사해 왔으면 그 폴더 (화면 로그에 한 줄)
+        self.migrated_from = None
         if path is None:
+            from . import migrate
+
+            self.migrated_from = migrate.run()   # 처음 한 번 — 새 폴더에 설정이 없고 옛 폴더에 있으면 복사 (옛 폴더는 그대로)
             path, fixed = default_config_path(), fixed_config_path()
             earlier = earlier_config_paths if earlier is None else earlier
         self.path = path
@@ -199,7 +205,7 @@ class Config:
         try:
             folder = os.path.dirname(target) or "."
             if not _same(target, self.path):
-                os.makedirs(folder, exist_ok=True)   # 고정 자리(LOCALAPPDATA\CoreDotPrinter)는 처음엔 없을 수 있다
+                os.makedirs(folder, exist_ok=True)   # 고정 자리(LOCALAPPDATA\KogongjangPrinter)는 처음엔 없을 수 있다
             fd, tmp_path = safefile.new_temp(folder, "config.")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self._data, f, ensure_ascii=False, indent=2)

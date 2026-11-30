@@ -61,6 +61,31 @@ class PickAssetTest(unittest.TestCase):
             self.assertIsNone(updater.pick_asset(release("v3.0.1", b"exe", digest=False)))
         self.assertIsNone(updater.pick_asset(release("v3.0.1", b"exe", name="Other.exe")))
 
+    def test_the_new_name_comes_first_and_the_old_name_is_the_fallback(self):
+        """1.0.2 의 릴리스는 같은 exe 를 두 이름으로 붙인다 — 새 판은 KogongjangPrinter 를, 옛 이름만 있는 릴리스면 그것을."""
+        both = release("v3.0.1", b"new", name="CoreDotPrinter-3.0.1.exe")
+        both["assets"].append({"name": "KogongjangPrinter-3.0.1.exe", "browser_download_url": "https://example/new",
+                               "size": 3, "digest": "sha256:" + hashlib.sha256(b"new").hexdigest()})
+        self.assertEqual(updater.pick_asset(both)["name"], "KogongjangPrinter-3.0.1.exe")   # 옛 이름이 앞에 있어도
+        self.assertEqual(updater.pick_asset(release("v3.0.1", b"x", name="KogongjangPrinter-3.0.1.exe"))["name"],
+                         "KogongjangPrinter-3.0.1.exe")
+        self.assertEqual(updater.pick_asset(release("v1.0.1", b"x"))["name"], "CoreDotPrinter-3.0.1.exe")
+
+    def test_a_new_name_without_a_digest_is_refused(self):
+        rel = release("v3.0.1", b"x", digest=False, name="KogongjangPrinter-3.0.1.exe")
+        rel["assets"].append({"name": "CoreDotPrinter-3.0.1.exe", "browser_download_url": "https://example/old",
+                              "size": 1, "digest": "sha256:" + hashlib.sha256(b"x").hexdigest()})
+        with self.assertLogs("app.updater", "WARNING"):
+            self.assertIsNone(updater.pick_asset(rel))   # 지문 없는 새 이름을 두고 옛 이름으로 돌아가지 않는다
+
+    def test_the_swap_files_have_the_new_name(self):
+        with mock.patch.object(updater.subprocess, "Popen") as popen, \
+                mock.patch.object(updater, "swap_script", return_value=""):
+            script = updater.launch_swap(os.path.join(tempfile.gettempdir(), "x.exe"), "y")
+        self.assertIn("KogongjangPrinter-update-", os.path.basename(script))
+        popen.assert_called_once()
+        os.remove(script)
+
 
 class CheckAndApplyTest(unittest.TestCase):
     def setUp(self):

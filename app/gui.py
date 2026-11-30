@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""customtkinter GUI 런처."""
+"""customtkinter GUI 런처 — 코끼리공장 프린터 창. 색 · 글꼴 · 버튼 모양은 app/theme.py (아이마음 관리자 화면처럼, 1.0.2)."""
 import copy
 import ctypes
 import logging
@@ -19,9 +19,9 @@ from tkinter import messagebox
 import customtkinter as ctk
 from PIL import ImageDraw   # 가이드 박스 오버레이용 (compose가 이미 PIL 의존)
 
-from . import APP_COPYRIGHT, APP_NAME, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
+from . import APP_COPYRIGHT, APP_DIR_NAME, APP_NAME, APP_NAME_EN, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import aliases, autostart, cleanup, devmode, diag, infopage, network, place, updater
-from . import kiosk, touch
+from . import kiosk, theme, touch
 from . import compose
 from . import template as tpl
 from .api import jobs, print_idle, set_selected_printer, start_monitors, watch
@@ -35,7 +35,7 @@ from .usbport import usb_port_presence
 logger = logging.getLogger(__name__)
 
 # 프린터 연결 표시 — 연결 여부만 보여 준다 (True 연결됨 / False 미연결 / None 아직 모름)
-LAMP_COLORS = {True: "#4CAF50", False: "#f44336", None: "gray"}
+LAMP_COLORS = theme.LAMP
 CONNECTION_TEXT = {True: "연결됨", False: "미연결", None: ""}
 STATUS_SEP = "  ·  "          # 프린터 선택 목록의 "프린터 이름  ·  연결됨" 구분자
 
@@ -53,8 +53,8 @@ SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
 
 MAX_KIOSK_ARG_ROWS = 5        # 키오스크 시작 옵션 입력 칸 최대 수
 DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안의 열기 요청은 무시 (다시 눌러 닫기)
-WINDOW_WIDTH = 680
-WINDOW_HEIGHT = 840           # 처음 열 때의 창 높이
+WINDOW_WIDTH = 720            # 1.0.2: 680 → 720 — 카드 둘레 여백 (아이마음 디자인)
+WINDOW_HEIGHT = 870           # 처음 열 때의 창 높이 (1.0.2: 840 → 870 — 머리줄 · 정보 카드)
 WINDOW_MIN_HEIGHT = 720       # 이 높이에서도 시작 버튼과 하단 정보 줄이 보인다 (로그 창만 줄어든다)
 MAX_PRINTER_ROWS = aliases.MAX_ROWS   # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
@@ -85,7 +85,7 @@ class Tooltip:
         self._tip = tip = tk.Toplevel(self._widget)
         tip.wm_overrideredirect(True)
         tip.attributes("-topmost", True)
-        tk.Label(tip, text=text, bg="gray20", fg="white", font=("맑은 고딕", 9), padx=8, pady=4,
+        tk.Label(tip, text=text, bg=theme.NAVY, fg="white", font=(theme.FONT, 9), padx=10, pady=6,
                  wraplength=440, justify='left').pack()
         tip.wm_geometry(f"+{self._widget.winfo_rootx() + 18}+{self._widget.winfo_rooty() + 22}")
 
@@ -120,24 +120,23 @@ def make_dropdowns_toggle():
     DropdownMenu._toggle_patched = True
 
 
-def create_labeled_frame(parent, title):
-    """LabelFrame 대체 헬퍼 — CTkFrame + 상단 타이틀 라벨"""
-    frame = ctk.CTkFrame(parent, border_width=1, border_color="gray40")
-    label = ctk.CTkLabel(frame, text=title, font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"))
-    label.pack(anchor='w', padx=10, pady=(8, 4))
+def create_labeled_frame(parent, title, card=False):
+    """LabelFrame 대체 헬퍼 — 둥근 묶음(카드 안) 또는 흰 카드(하늘색 바탕 위) + 보라 제목"""
+    frame = theme.card(ctk, parent) if card else theme.section(ctk, parent)
+    label = ctk.CTkLabel(frame, text=title, font=theme.font(ctk, 14, "bold"), text_color=theme.PURPLE)
+    label.pack(anchor='w', padx=14, pady=(10, 4))
     return frame
 
 
 class PrinterAPILauncher:
     def __init__(self):
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("blue")
+        theme.apply(ctk)   # 밝은 바탕 · 흰 카드 · 아이마음 색 · 맑은 고딕
 
         self.config = get_config()
 
         diag.fix_tcl_paths()   # 짧은 이름이 겹치는 PC 에서 Tcl 이 init.tcl 을 못 찾지 않게 — Tk 를 만들기 바로 전에
         self.root = ctk.CTk()
-        self.root.title(f"{APP_NAME}  v{VERSION}")
+        self.root.title(f"{APP_NAME} ({APP_NAME_EN})  v{VERSION}")
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.root.resizable(False, True)   # 세로만 조절 가능 — 1366×768 등 낮은 화면에서 하단이 잘리지 않게
         self.root.minsize(WINDOW_WIDTH, WINDOW_MIN_HEIGHT)
@@ -361,31 +360,40 @@ class PrinterAPILauncher:
         self.load_printers()
 
     def setup_ui(self):
-        # 상태 표시 프레임
-        status_frame = ctk.CTkFrame(self.root, fg_color="gray20", corner_radius=8)
-        status_frame.pack(fill='x', padx=10, pady=10)
+        f = lambda size=12, weight="normal", **kw: theme.font(ctk, size, weight, **kw)   # noqa: E731 — 맑은 고딕
 
-        self.status_indicator = ctk.CTkLabel(status_frame, text="●", font=ctk.CTkFont(size=28), text_color="red")
-        self.status_indicator.pack(side='left', padx=10, pady=10)
+        # ── 머리줄 (하늘색 바탕) — 코끼리공장 프린터 · 판 · 서버 상태 ──
+        header = ctk.CTkFrame(self.root, fg_color="transparent")
+        header.pack(fill='x', padx=16, pady=(10, 6))
+        brand = ctk.CTkFrame(header, fg_color="transparent")
+        brand.pack(side='left')
+        ctk.CTkLabel(brand, text=APP_NAME, font=f(20, "bold"), text_color=theme.NAVY).pack(side='left')
+        version_pill = ctk.CTkLabel(brand, text=f"v{VERSION}", font=f(12, "bold"), text_color="#ffffff",
+                                    fg_color=theme.ORANGE, corner_radius=11, height=22, width=58, cursor="hand2")
+        version_pill.pack(side='left', padx=(10, 0))
+        version_pill.bind("<Button-1>", lambda e: self._show_changelog())
+        ctk.CTkLabel(brand, text=APP_NAME_EN, font=f(11), text_color=theme.NAVY).pack(side='left', padx=(10, 0))
 
-        self.status_label = ctk.CTkLabel(status_frame, text="서버 중지됨", font=ctk.CTkFont(family="맑은 고딕", size=16, weight="bold"))
-        self.status_label.pack(side='left', padx=10)
+        # 서버 상태 — 흰 알약 안에 점 · 글자 (실행 중 초록 / 중지 빨강)
+        status_frame = ctk.CTkFrame(header, fg_color=theme.CARD, corner_radius=18, height=36)
+        status_frame.pack(side='right')
+        self.status_indicator = ctk.CTkLabel(status_frame, text="●", font=f(16), text_color=theme.BAD, width=16)
+        self.status_indicator.pack(side='left', padx=(14, 4), pady=4)
+        self.status_label = ctk.CTkLabel(status_frame, text="서버 중지됨", font=f(13, "bold"), text_color=theme.INK)
+        self.status_label.pack(side='left', padx=(0, 16), pady=4)
 
-        # 이 PC 의 상태 — 인터넷 연결 종류 · 인쇄 막힘 (GET /status 와 같은 값). 어느 탭에 있든 보이게 상태 줄 오른쪽에
-        self.health_label = ctk.CTkLabel(
-            status_frame, text="", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"), text_color="gray")
-        self.health_label.pack(side='right', padx=12)
+        # ── 서버 정보 카드 — 주소 · 판(업데이트) · 이 PC 의 상태 ──
+        info_card = theme.card(ctk, self.root)
+        info_card.pack(fill='x', padx=16, pady=(0, 8))
+        info_frame = ctk.CTkFrame(info_card, fg_color="transparent")
+        info_frame.pack(fill='x', padx=16, pady=(8, 2))
 
-        # 서버 정보
-        info_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        info_frame.pack(fill='x', padx=10, pady=5)
-
-        ctk.CTkLabel(info_frame, text="서버 주소:", font=ctk.CTkFont(family="맑은 고딕", size=12)).pack(side='left', padx=5)
+        ctk.CTkLabel(info_frame, text="서버 주소", font=f(12), text_color=theme.MUTE).pack(side='left', padx=(0, 6))
         self.url_label = ctk.CTkLabel(
             info_frame,
             text=f"http://localhost:{DEFAULT_PORT}",
-            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            text_color="#5599FF"
+            font=f(12, "bold"),
+            text_color=theme.PURPLE
         )
         self.url_label.pack(side='left')
 
@@ -393,8 +401,8 @@ class PrinterAPILauncher:
         self.version_inline = ctk.CTkLabel(
             info_frame,
             text=f"  ·  v{VERSION}",
-            font=ctk.CTkFont(family="맑은 고딕", size=12, underline=True),
-            text_color="#5599FF",
+            font=f(12, underline=True),
+            text_color=theme.PURPLE,
             cursor="hand2"
         )
         self.version_inline.pack(side='left')
@@ -406,92 +414,91 @@ class PrinterAPILauncher:
         update_frame.pack(side='right')
         self.update_check_button = ctk.CTkButton(
             update_frame, text="업데이트 확인", command=self._on_check_update,
-            font=ctk.CTkFont(family="맑은 고딕", size=11), fg_color="gray30", hover_color="gray40",
-            width=90, height=24, corner_radius=6)
+            font=f(11, "bold"), width=96, height=28, **theme.SECONDARY)
         self.update_check_button.pack(side='left', padx=(0, 4))
         self.update_apply_button = ctk.CTkButton(
             update_frame, text="지금 바꾸기", command=self._on_apply_update,
-            font=ctk.CTkFont(family="맑은 고딕", size=11, weight="bold"), fg_color="#FF9800", hover_color="#FFB74D",
-            text_color="black", width=130, height=24, corner_radius=6)
+            font=f(11, "bold"), width=140, height=28, **theme.PRIMARY)
         self._update_apply_shown = False   # 받아 둔 판이 있을 때만 보인다
 
+        # 이 PC 의 상태 — 인터넷 연결 종류 · 인쇄 막힘 (GET /status 와 같은 값). 어느 탭에 있든 보이게 정보 카드 아래 줄에
+        health_row = ctk.CTkFrame(info_card, fg_color="transparent")
+        health_row.pack(fill='x', padx=16, pady=(2, 8))
+        self.health_label = ctk.CTkLabel(
+            health_row, text="", font=f(12, "bold"), text_color=theme.MUTE, fg_color=theme.NONE_BG,
+            corner_radius=12, height=24, anchor='w', justify='left', wraplength=600)
+        self.health_label.pack(side='left')
+
         # ── 탭 ── [기본] = 서버+키오스크 한 화면 (운영 시 한눈에), [템플릿] = 조판 기능 분리
-        self.tabview = ctk.CTkTabview(self.root, height=460)
-        self.tabview.pack(fill='x', padx=10, pady=(0, 4))
+        self.tabview = ctk.CTkTabview(self.root, height=460, fg_color=theme.CARD, corner_radius=theme.CARD_RADIUS)
+        self.tabview.pack(fill='x', padx=16, pady=(0, 4))
+        try:
+            self.tabview._segmented_button.configure(font=f(13, "bold"), height=32)
+        except Exception:   # customtkinter 안쪽 이름이 바뀌면 기본 글꼴 그대로
+            pass
         tab_basic = self.tabview.add("기본")
         self._build_server_tab(tab_basic)
         self._build_kiosk_tab(tab_basic)
         self._build_template_tab(self.tabview.add("템플릿"))
 
-        # 제어 버튼
+        # 제어 버튼 — [▶ 시작] 주황, [■ 중지] 빨간 테두리, [↻ 재시작] 보라 테두리
         button_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        button_frame.pack(fill='x', padx=10, pady=10)
+        button_frame.pack(fill='x', padx=16, pady=8)
 
         self.start_button = ctk.CTkButton(
             button_frame,
             text="▶ 시작",
             command=self.start_server,
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
-            text_color="white",
-            font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
-            width=180,
-            height=45,
-            corner_radius=8
+            font=f(15, "bold"),
+            width=214,
+            height=46,
+            **theme.PRIMARY
         )
-        self.start_button.pack(side='left', padx=5)
+        self.start_button.pack(side='left', padx=(0, 8))
 
         self.stop_button = ctk.CTkButton(
             button_frame,
             text="■ 중지",
             command=self.stop_server,
-            fg_color="#f44336",
-            hover_color="#EF5350",
-            text_color="white",
-            font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
-            width=180,
-            height=45,
-            corner_radius=8,
-            state='disabled'
+            font=f(15, "bold"),
+            width=214,
+            height=46,
+            state='disabled',
+            **theme.DANGER
         )
-        self.stop_button.pack(side='left', padx=5)
+        self.stop_button.pack(side='left', padx=8)
 
         self.restart_button = ctk.CTkButton(
             button_frame,
             text="↻ 재시작",
             command=self.restart_server,
-            fg_color="#2196F3",
-            hover_color="#42A5F5",
-            text_color="white",
-            font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
-            width=180,
-            height=45,
-            corner_radius=8,
-            state='disabled'
+            font=f(15, "bold"),
+            width=214,
+            height=46,
+            state='disabled',
+            **theme.SECONDARY
         )
-        self.restart_button.pack(side='left', padx=5)
+        self.restart_button.pack(side='left', padx=(8, 0))
 
-        # 로그 출력 창
-        log_frame = create_labeled_frame(self.root, "서버 로그")
-        log_frame.pack(fill='both', expand=True, padx=10, pady=10)
+        # 로그 출력 창 — 흰 카드
+        log_frame = create_labeled_frame(self.root, "서버 로그", card=True)
+        log_frame.pack(fill='both', expand=True, padx=16, pady=(4, 6))
 
         self.log_text = ctk.CTkTextbox(
             log_frame,
             wrap=tk.WORD,
             height=200,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="gray10",
-            text_color="white"
+            font=f(12),
         )
-        self.log_text.pack(fill='both', expand=True, padx=5, pady=5)
+        self.log_text.pack(fill='both', expand=True, padx=12, pady=(0, 12))
 
         # 하단 정보 (상태 문구·고객지원·버전) — 로그 창보다 먼저 자리를 받게 한다.
         # pack은 배치 순서대로 공간을 나눠 주는데, 로그 창은 원하는 높이가 커서 남은 공간을 전부 가져간다.
         # 뒤에 배치하면 창이 넉넉하지 않을 때 이 줄이 아예 그려지지 않는다 (창을 아래로 늘려야만 보였다).
         bottom_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        bottom_frame.pack(side='bottom', fill='x', padx=10, pady=5, before=log_frame)
+        bottom_frame.pack(side='bottom', fill='x', padx=18, pady=(0, 8), before=log_frame)
 
-        self.info_label = ctk.CTkLabel(bottom_frame, text="준비됨", font=ctk.CTkFont(family="맑은 고딕", size=12), text_color="gray")
+        self.info_label = ctk.CTkLabel(bottom_frame, text="준비됨", font=f(12), text_color=theme.NAVY)
         self.info_label.pack(side='left')
 
         # 오른쪽 하단: 버전 및 고객지원 링크
@@ -500,19 +507,19 @@ class PrinterAPILauncher:
 
         help_link = ctk.CTkLabel(
             right_frame,
-            text="고객지원",
-            font=ctk.CTkFont(family="맑은 고딕", size=12, underline=True),
-            text_color="#5599FF",
+            text="도움말",
+            font=f(12, "bold", underline=True),
+            text_color=theme.NAVY,
             cursor="hand2"
         )
-        help_link.pack(side='left', padx=(0, 10))
+        help_link.pack(side='left', padx=(0, 12))
         help_link.bind("<Button-1>", lambda e: webbrowser.open(HELP_URL))
 
         version_label = ctk.CTkLabel(
             right_frame,
             text=f"v{VERSION}",
-            font=ctk.CTkFont(family="맑은 고딕", size=12, underline=True),
-            text_color="#5599FF",
+            font=f(12, "bold", underline=True),
+            text_color=theme.NAVY,
             cursor="hand2"
         )
         version_label.pack(side='left')
@@ -537,10 +544,8 @@ class PrinterAPILauncher:
             text="저장",
             command=self._save_port,
             font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
             width=60,
-            corner_radius=6
+            **theme.SECONDARY
         ).pack(side='left', padx=2)
 
         # 지점 이름(예: 동탄 1호점) — 관리자 화면에 이 이름으로 뜨고 "동탄" 지역으로 묶인다 (키오스크 사이트가 GET /status 로 읽는다)
@@ -551,31 +556,28 @@ class PrinterAPILauncher:
         self.site_entry.pack(side='left', padx=2)
         ctk.CTkButton(
             port_frame, text="저장", command=self._save_site,
-            font=ctk.CTkFont(family="맑은 고딕", size=12), fg_color="#4CAF50", hover_color="#66BB6A",
-            width=60, corner_radius=6
+            font=ctk.CTkFont(family="맑은 고딕", size=12), width=60,
+            **theme.SECONDARY
         ).pack(side='left', padx=2)
 
         # 프린터 설정 — 제목 옆에 새로고침(전체 프린터 목록·상태), 그 아래 프린터 줄
-        printer_frame = ctk.CTkFrame(parent, border_width=1, border_color="gray40")
+        printer_frame = theme.section(ctk, parent)
         printer_frame.pack(fill='x', padx=10, pady=5)
 
         printer_header = ctk.CTkFrame(printer_frame, fg_color="transparent")
         printer_header.pack(fill='x', padx=10, pady=(8, 4))
         ctk.CTkLabel(
             printer_header, text="프린터 설정",
-            font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold")
+            font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"), text_color=theme.PURPLE
         ).pack(side='left')
         ctk.CTkButton(
             printer_header,
             text="새로고침",
             command=self.refresh_printers,
             font=ctk.CTkFont(family="맑은 고딕", size=11),
-            fg_color="#FFC107",
-            text_color="black",
-            hover_color="#FFD54F",
             width=70,
             height=24,
-            corner_radius=6
+            **theme.SECONDARY
         ).pack(side='left', padx=(10, 0))
 
         # 프린터 줄 — 첫 줄이 기본 프린터(끝에 +), +로 추가한 줄은 끝에 −
@@ -588,7 +590,7 @@ class PrinterAPILauncher:
             text="※ 첫 줄 = 기본 프린터. 사이트가 용지 크기를 보내면 [속성]에서 그 용지로 정해 둔 줄로 갑니다. "
                  "별칭 뒤에 쉼표로 사이트가 보내는 이름을 더 적으면(예: 포토카드, card) 같은 크기 줄을 그 이름으로 가릅니다.",
             font=ctk.CTkFont(family="맑은 고딕", size=11),
-            text_color="gray",
+            text_color=theme.MUTE,
             wraplength=580,
             justify='left'
         ).pack(padx=10, pady=(0, 4), anchor='w')
@@ -610,7 +612,7 @@ class PrinterAPILauncher:
             auto_start_frame,
             text="",
             font=ctk.CTkFont(family="맑은 고딕", size=11),
-            text_color="gray"
+            text_color=theme.MUTE
         )
         self.auto_start_info.pack(side='left', padx=5)
 
@@ -643,7 +645,7 @@ class PrinterAPILauncher:
         # 크롬 142 부터 공개(HTTPS) 사이트가 이 PC(localhost)를 부르면 크롬이 '로컬 네트워크' 허용을 한 번 묻는다 — 화면에서 [허용].
         # 예전 [크롬 허용 미리 하기] 버튼(관리자로 크롬 정책 기록)은 다른 PC 의 디펜더가 막아 뺐다 (2026-10-24, 사용자 결정)
         ctk.CTkLabel(
-            kiosk_frame, text=CHROME_LOCAL_NETWORK_HINT, font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray",
+            kiosk_frame, text=CHROME_LOCAL_NETWORK_HINT, font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.MUTE,
             wraplength=600, justify='left').pack(fill='x', padx=15, pady=(6, 0), anchor='w')
 
         kiosk_url_frame = ctk.CTkFrame(kiosk_frame, fg_color="transparent")
@@ -677,10 +679,8 @@ class PrinterAPILauncher:
             text="저장",
             command=self._save_kiosk_url,
             font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
             width=60,
-            corner_radius=6
+            **theme.SECONDARY
         ).pack(side='left', padx=2)
 
         ctk.CTkButton(
@@ -688,10 +688,8 @@ class PrinterAPILauncher:
             text="삭제",
             command=self._delete_kiosk_url,
             font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#f44336",
-            hover_color="#EF5350",
             width=60,
-            corner_radius=6
+            **theme.DANGER
         ).pack(side='left', padx=2)
 
         # 확대율 + 자동 열기를 한 줄에 — 시작 옵션 칸이 들어갈 세로 공간 확보 (탭이 길어지면 로그 창이 줄어든다)
@@ -715,10 +713,8 @@ class PrinterAPILauncher:
             text="저장",
             command=self._save_kiosk_zoom,
             font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
             width=60,
-            corner_radius=6
+            **theme.SECONDARY
         ).pack(side='left', padx=(10, 2))
 
         ctk.CTkCheckBox(
@@ -772,10 +768,8 @@ class PrinterAPILauncher:
             text="저장",
             command=lambda r=row: self._save_kiosk_arg(r),
             font=font,
-            fg_color="#4CAF50",
-            hover_color="#66BB6A",
             width=60,
-            corner_radius=6
+            **theme.SECONDARY
         ).pack(side='left', padx=2)
 
         ctk.CTkButton(
@@ -783,10 +777,8 @@ class PrinterAPILauncher:
             text="삭제",
             command=lambda r=row: self._delete_kiosk_arg(r),
             font=font,
-            fg_color="#f44336",
-            hover_color="#EF5350",
             width=60,
-            corner_radius=6
+            **theme.DANGER
         ).pack(side='left', padx=2)
 
         ctk.CTkButton(
@@ -794,10 +786,8 @@ class PrinterAPILauncher:
             text="+" if first else "−",
             command=self._on_add_kiosk_arg_row if first else (lambda r=row: self._remove_kiosk_arg_row(r)),
             font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
-            fg_color="#2196F3" if first else "gray40",
-            hover_color="#42A5F5" if first else "gray50",
             width=30,
-            corner_radius=6
+            **(theme.SECONDARY if first else theme.QUIET)
         ).pack(side='left', padx=2)
 
         self._kiosk_arg_rows.append(row)
@@ -818,8 +808,8 @@ class PrinterAPILauncher:
         ctk.CTkButton(
             select_row, text="새로고침", command=self._refresh_templates,
             font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="#FFC107", text_color="black", hover_color="#FFD54F",
-            width=80, corner_radius=6
+            width=80,
+            **theme.SECONDARY
         ).pack(side='left', padx=5)
 
         body = ctk.CTkFrame(parent, fg_color="transparent")
@@ -878,11 +868,11 @@ class PrinterAPILauncher:
                         command=self._schedule_live_preview, font=f11).pack(side='left', padx=2)
         ctk.CTkButton(opt_row, text="레이아웃 저장", command=self._save_layout,
                       font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-                      fg_color="#4CAF50", hover_color="#66BB6A",
-                      width=110, corner_radius=6).pack(side='right', padx=2)
+                      width=110,
+                      **theme.SECONDARY).pack(side='right', padx=2)
 
         ctk.CTkLabel(left, text="─ 인쇄 파라미터 (미리보기 샘플값 겸용) ─",
-                     font=f11, text_color="gray").pack(pady=(8, 0))
+                     font=f11, text_color=theme.MUTE).pack(pady=(8, 0))
         self.template_params_frame = ctk.CTkFrame(left, fg_color="transparent")
         self.template_params_frame.pack(fill='x', pady=2)
 
@@ -891,13 +881,13 @@ class PrinterAPILauncher:
         self.template_preview_button = ctk.CTkButton(
             action_row, text="크게 보기", command=self._template_preview,
             font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            fg_color="#2196F3", hover_color="#42A5F5", width=100, corner_radius=6
+            width=100, **theme.SECONDARY
         )
         self.template_preview_button.pack(side='left', padx=3)
         self.template_print_button = ctk.CTkButton(
             action_row, text="테스트 인쇄", command=self._template_test_print,
             font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
-            fg_color="#4CAF50", hover_color="#66BB6A", width=100, corner_radius=6
+            width=100, **theme.SECONDARY
         )
         self.template_print_button.pack(side='left', padx=3)
 
@@ -906,18 +896,18 @@ class PrinterAPILauncher:
         for label, kind in (("템플릿 폴더", "templates"), ("배경 폴더", "backgrounds"), ("폰트 폴더", "fonts")):
             ctk.CTkButton(folder_row, text=label,
                           command=lambda k=kind: self._open_data_folder(k),
-                          font=f11, fg_color="gray25", hover_color="gray35",
-                          width=85, corner_radius=6).pack(side='left', padx=3)
+                          font=f11, width=85,
+                          **theme.QUIET).pack(side='left', padx=3)
 
         # ── 우열: 내장 미리보기 ──
-        right = ctk.CTkFrame(body, fg_color="gray17", corner_radius=8)
+        right = ctk.CTkFrame(body, fg_color=theme.LAV_SOFT, corner_radius=theme.SECTION_RADIUS)
         right.pack(side='left', fill='y', padx=(8, 0))
-        ctk.CTkLabel(right, text="미리보기", font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold")).pack(pady=(8, 2))
+        ctk.CTkLabel(right, text="미리보기", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"), text_color=theme.PURPLE).pack(pady=(8, 2))
         self.preview_label = ctk.CTkLabel(right, text="(템플릿 없음)", width=PREVIEW_MAX_W,
-                                          height=PREVIEW_MAX_H, font=f11, text_color="gray")
+                                          height=PREVIEW_MAX_H, font=f11, text_color=theme.MUTE)
         self.preview_label.pack(padx=10, pady=4)
         self.preview_status = ctk.CTkLabel(right, text="", font=ctk.CTkFont(family="맑은 고딕", size=10),
-                                           text_color="gray", wraplength=PREVIEW_MAX_W)
+                                           text_color=theme.MUTE, wraplength=PREVIEW_MAX_W)
         self.preview_status.pack(pady=(0, 8))
 
         self._refresh_templates()
@@ -958,6 +948,9 @@ class PrinterAPILauncher:
                     # 업데이트로 다시 켜졌다 — 키오스크 창은 그대로 떠 있다. 다시 열면 손님 화면이 처음으로 돌아간다
                     self._append_log("키오스크 창이 이미 떠 있어 그대로 둡니다\n")
                 else:
+                    if updater.AFTER_UPDATE_ARG in sys.argv and kiosk.close_legacy_kiosk():
+                        # 1.0.1 → 1.0.2: 옛 판이 연 창(예전 프로필 CoreDotKiosk)은 새 판이 닫을 수 없다 — 한 번 닫고 새 프로필로 연다
+                        self._append_log("예전 판이 연 키오스크 창을 닫고 새로 엽니다 (키오스크 크롬 프로필 이름이 바뀌었습니다)\n")
                     self.root.after(500, self._open_kiosk_chrome)
             return
         if self.server.is_alive() and attempts < SERVER_POLL_MAX:
@@ -1011,14 +1004,14 @@ class PrinterAPILauncher:
     def update_ui_state(self, running):
         """UI 상태 업데이트"""
         if running:
-            self.status_indicator.configure(text_color="lime")
+            self.status_indicator.configure(text_color=theme.OK_DOT)
             self.status_label.configure(text="서버 실행 중")
             self.start_button.configure(state='disabled')
             self.stop_button.configure(state='normal')
             self.restart_button.configure(state='normal')
             self.info_label.configure(text=f"서버가 실행 중입니다 - {self._server_url()}")
         else:
-            self.status_indicator.configure(text_color="red")
+            self.status_indicator.configure(text_color=theme.BAD)
             self.status_label.configure(text="서버 중지됨")
             self.start_button.configure(state='normal')
             self.stop_button.configure(state='disabled')
@@ -1045,22 +1038,26 @@ class PrinterAPILauncher:
 
     def _apply_saved_settings(self):
         """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
-        # 설정은 exe 가 어디 있든 %LOCALAPPDATA%\CoreDotPrinter 에 (app/config.py fixed_config_path) — 이번에 예전 자리에서
+        # 설정은 exe 가 어디 있든 %LOCALAPPDATA%\KogongjangPrinter 에 (app/config.py fixed_config_path) — 이번에 예전 자리에서
         # 이어받았으면, 또는 그 자리에 쓸 수 없어 exe 옆에 두면 로그 창에 한 줄
+        migrated = getattr(self.config, "migrated_from", None)
+        if isinstance(migrated, str):
+            self._append_log(f"1.0.1 까지 쓰던 설정 · 인쇄 기록({migrated})을 복사해 왔습니다 — 기기 ID · 지점 이름 · 키오스크 주소 · "
+                             f"프린터 줄이 그대로입니다. 이제 %LOCALAPPDATA%\\{APP_DIR_NAME} 만 씁니다 (옛 폴더는 그대로 둡니다)\n")
         imported = getattr(self.config, "imported", None)
         config_file = getattr(self.config, "file", None)
         if isinstance(imported, str) and isinstance(config_file, str):
             self._append_log(f"예전 설정({imported})을 이어받았습니다 — 이제 설정은 exe 가 어디 있든 "
                              f"{os.path.dirname(config_file)} 에 저장됩니다\n")
         if getattr(self.config, "beside_exe", False) is True:
-            self._append_log("설정 자리(%LOCALAPPDATA%\\CoreDotPrinter)에 쓸 수 없어 이 프로그램 폴더에 저장합니다 — "
+            self._append_log(f"설정 자리(%LOCALAPPDATA%\\{APP_DIR_NAME})에 쓸 수 없어 이 프로그램 폴더에 저장합니다 — "
                              "exe 를 옮기면 설정이 따라가지 않습니다\n")
         # 지점 이름 복원 · 기기 ID 는 처음 켤 때 만든다
         self.site_var.set(place.site_name(self.config))
         place.device_id(self.config)
         if place.device_id_unsaved():
             self._append_log("⚠ 기기 ID 를 설정에 저장하지 못했습니다 — 다음에 켤 때 새 ID 가 생겨 관리자 화면에 다른 PC 로 "
-                             "보일 수 있습니다. 설정 폴더(%LOCALAPPDATA%\\CoreDotPrinter)에 쓸 수 있는지 확인하세요\n")
+                             f"보일 수 있습니다. 설정 폴더(%LOCALAPPDATA%\\{APP_DIR_NAME})에 쓸 수 있는지 확인하세요\n")
 
         # 저장된 포트 복원 + URL 라벨 갱신
         self.port_var.set(str(self.config.port))
@@ -1119,6 +1116,11 @@ class PrinterAPILauncher:
 
         # 자동 실행 상태 반영. exe 를 옮겼거나 이름이 바뀌어 등록된 경로가 이 exe 가 아니면 — 묻고 바꾼다. 예전엔 켤 때 말없이
         # 고쳐 썼다 (윈도우 시작 프로그램을 몰래 바꾸는 모양 — 2026-10-24 디펜더 일과 함께 정리)
+        try:
+            if autostart.adopt_legacy() is True:   # 1.0.1 까지의 이름('코어닷투데이 프린터서버')으로 이 exe 가 등록돼 있었다
+                self._append_log("Windows 자동 실행 등록을 새 이름('코끼리공장 프린터')으로 옮겼습니다\n")
+        except Exception as e:
+            logger.warning("자동 실행 옛 등록 확인 실패: %s", e)
         self.auto_start_var.set(auto_start and autostart.is_auto_start_enabled())
         if self.auto_start_var.get():
             current, wanted = autostart.registered_command(), autostart.expected_command()
@@ -1280,7 +1282,7 @@ class PrinterAPILauncher:
                "saved": {"alias": "", "printer": "", "devmode": None, "paper": None} if first else None}
 
         # 연결 표시등 — 초록 연결됨 / 빨강 미연결. 마우스를 올리면 글자로도 보여 준다
-        row["lamp"] = ctk.CTkLabel(frame, text="●", font=font, width=14, text_color="gray")
+        row["lamp"] = ctk.CTkLabel(frame, text="●", font=font, width=14, text_color=theme.MUTE)
         row["lamp"].pack(side='left', padx=(4, 2))
         Tooltip(row["lamp"], lambda r=row: self._row_status_tip(r))
 
@@ -1300,24 +1302,23 @@ class PrinterAPILauncher:
         # 용지 크기·종류·방향 등 (드라이버 설정 창). 이 프로그램의 인쇄에만 적용된다
         ctk.CTkButton(
             frame, text="속성", command=lambda r=row: self._edit_row_properties(r),
-            font=font, fg_color="#2196F3", hover_color="#42A5F5", width=48, corner_radius=6
+            font=font, width=48, **theme.SECONDARY
         ).pack(side='left', padx=2)
         # 이 줄의 프린터 · 별칭 · 용지를 찍은 한 장 — 같은 기종 여러 대 중 어느 것인지 종이로 확인한다
         ctk.CTkButton(
             frame, text="시험", command=lambda r=row: self._test_print_row(r),
-            font=font, fg_color="gray35", hover_color="gray45", width=40, corner_radius=6
+            font=font, width=40, **theme.QUIET
         ).pack(side='left', padx=2)
         ctk.CTkButton(
             frame, text="저장", command=lambda r=row: self._save_printer_row(r),
-            font=font, fg_color="#4CAF50", hover_color="#66BB6A", width=48, corner_radius=6
+            font=font, width=48, **theme.SECONDARY
         ).pack(side='left', padx=2)
         ctk.CTkButton(
             frame, text="+" if first else "−",
             command=self._on_add_printer_row if first else (lambda r=row: self._remove_printer_row(r)),
             font=ctk.CTkFont(family="맑은 고딕", size=14, weight="bold"),
-            fg_color="#2196F3" if first else "gray40",
-            hover_color="#42A5F5" if first else "gray50",
-            width=30, corner_radius=6
+            width=30,
+            **(theme.SECONDARY if first else theme.QUIET)
         ).pack(side='left', padx=2)
 
         # 이 줄로 인쇄될 용지 크기 — 파란색 ✔ 는 속성을 지정한 것, 회색은 Windows 기본 설정
@@ -1359,10 +1360,10 @@ class PrinterAPILauncher:
         """이 줄로 인쇄될 용지 크기 표시."""
         if row["devmode"]:
             text = f"✔ {self._paper_size_text(row['paper']) or '속성 지정됨'}"
-            color = "#5599FF"
+            color = theme.PURPLE
         else:
             text = self._paper_size_text(self._default_paper(row["combo"].get().strip()))
-            color = "gray"
+            color = theme.MUTE
         row["summary"].configure(text=text, text_color=color)
 
     def _refresh_row_status(self, row, announce=False):
@@ -1739,11 +1740,14 @@ class PrinterAPILauncher:
         if bad:
             first = bad[0]
             parts.append(f"인쇄 문제: {first['printer']} — {first['problem']}" + (f" 외 {len(bad) - 1}대" if len(bad) > 1 else ""))
-            color = "#f44336"
+            color, back = theme.BAD, theme.BAD_BG
         else:
             parts.append("인쇄 정상" if report else "")
-            color = "#4CAF50" if report else "gray"
-        self.health_label.configure(text=STATUS_SEP.join(p for p in parts if p), text_color=color)
+            color, back = (theme.OK, theme.OK_BG) if report else (theme.MUTE, theme.NONE_BG)
+        text = STATUS_SEP.join(p for p in parts if p)
+        # 정상 초록 · 문제 빨강 알약 — 글이 없으면 바탕도 지운다
+        self.health_label.configure(text=f"  ●  {text}  " if text else "", text_color=color,
+                                    fg_color=back if text else "transparent")
         self.root.after(5000, self._refresh_health)
 
     # ── 업데이트 (1.0.2) ──────────────────────────────
@@ -1770,7 +1774,7 @@ class PrinterAPILauncher:
         if u is not None:
             snap = u.snapshot()
             self.version_inline.configure(text=f"  ·  {updater.summary(snap, u.enabled())}",
-                                          text_color="#FF9800" if snap["ready"] else "#5599FF")
+                                          text_color=theme.WARN if snap["ready"] else theme.PURPLE)
             want = bool(snap["ready"]) and not snap["downloading"]
             if want:
                 self.update_apply_button.configure(text=f"지금 {snap['ready']} 로 바꾸기")
@@ -1949,17 +1953,17 @@ class PrinterAPILauncher:
                         row, text="파일 선택",
                         command=lambda v=path_var: self._pick_image_file(v),
                         font=ctk.CTkFont(family="맑은 고딕", size=11),
-                        fg_color="gray25", hover_color="gray35", width=75, corner_radius=6
+                        width=75, **theme.QUIET
                     ).pack(side='left', padx=2)
                     ctk.CTkButton(
                         row, text="지우기",
                         command=lambda v=path_var: v.set(""),
                         font=ctk.CTkFont(family="맑은 고딕", size=11),
-                        fg_color="gray25", hover_color="gray35", width=50, corner_radius=6
+                        width=50, **theme.QUIET
                     ).pack(side='left', padx=2)
                     ctk.CTkLabel(
                         row, textvariable=path_var, anchor='w',
-                        font=ctk.CTkFont(family="맑은 고딕", size=11), text_color="gray"
+                        font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.MUTE
                     ).pack(side='left', padx=5, fill='x', expand=True)
                     self._template_param_widgets[el["param"]] = {"type": "image", "path_var": path_var}
                 else:
@@ -2070,7 +2074,7 @@ class PrinterAPILauncher:
         self._working_template = copy.deepcopy(saved)
         self._template_dirty = False
         self._append_log(f"템플릿 레이아웃 저장됨: data/templates/{saved['id']}.json\n")
-        self.preview_status.configure(text="저장됨", text_color="#4CAF50")
+        self.preview_status.configure(text="저장됨", text_color=theme.OK)
 
     def _schedule_live_preview(self):
         """디바운싱 — 연속 변경은 마지막 한 번만 렌더."""
@@ -2090,13 +2094,13 @@ class PrinterAPILauncher:
         try:
             template = self._apply_fields_to_working()
         except ValueError as e:
-            self.preview_status.configure(text=f"입력값 확인 필요: {e}", text_color="#FFB454")
+            self.preview_status.configure(text=f"입력값 확인 필요: {e}", text_color=theme.WARN)
             return   # 직전 미리보기 유지
 
         try:
             params = self._collect_template_params()
         except OSError as e:
-            self.preview_status.configure(text=f"이미지 파일 오류: {e}", text_color="#FFB454")
+            self.preview_status.configure(text=f"이미지 파일 오류: {e}", text_color=theme.WARN)
             return
         # 필수 text/qr 파라미터가 비어 있으면 샘플값으로 미리보기 (인쇄에는 적용 안 됨)
         for el in template["elements"]:
@@ -2104,7 +2108,7 @@ class PrinterAPILauncher:
                 if el["type"] == "text":
                     params[el["param"]] = "홍길동"
                 elif el["type"] == "qr":
-                    params[el["param"]] = "https://core.today"
+                    params[el["param"]] = "https://example.com"
 
         self._live_generation += 1
         gen = self._live_generation
@@ -2136,14 +2140,14 @@ class PrinterAPILauncher:
         if gen != self._live_generation:
             return   # 더 새로운 렌더가 예약/완료됨
         if error:
-            self.preview_status.configure(text=f"입력값 확인 필요: {error}", text_color="#FFB454")
+            self.preview_status.configure(text=f"입력값 확인 필요: {error}", text_color=theme.WARN)
             return
         scale = min(PREVIEW_MAX_W / img.width, PREVIEW_MAX_H / img.height)
         size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
         self._preview_ctk_image = ctk.CTkImage(light_image=img, dark_image=img, size=size)
         self.preview_label.configure(image=self._preview_ctk_image, text="")
         self.preview_status.configure(
-            text="실제 인쇄와 동일 렌더러 · 저해상도 표시", text_color="gray")
+            text="실제 인쇄와 동일 렌더러 · 저해상도 표시", text_color=theme.MUTE)
 
     def _pick_image_file(self, path_var):
         path = filedialog.askopenfilename(
@@ -2284,12 +2288,12 @@ class PrinterAPILauncher:
 
     # 변경 태그 → 색상 (릴리스 노트 창에서 사용)
     _CHANGELOG_TAG_COLORS = {
-        "추가": "#4CAF50",
-        "신규": "#4CAF50",
-        "수정": "#FFC107",
-        "버그": "#FFC107",
-        "개선": "#5599FF",
-        "변경": "#BA68C8",
+        "추가": theme.OK,
+        "신규": theme.OK,
+        "수정": theme.WARN,
+        "버그": theme.WARN,
+        "개선": theme.NAVY,
+        "변경": theme.PURPLE,
     }
 
     def _show_changelog(self):
@@ -2302,41 +2306,41 @@ class PrinterAPILauncher:
         win.grab_set()
 
         # 헤더 (앱명 · 버전 · 저작권)
-        header = ctk.CTkFrame(win, fg_color="gray17", corner_radius=0, height=84)
+        header = ctk.CTkFrame(win, fg_color="transparent", corner_radius=0, height=100)
         header.pack(fill='x')
         header.pack_propagate(False)
 
         ctk.CTkLabel(
-            header, text=APP_NAME,
-            font=ctk.CTkFont(family="맑은 고딕", size=16, weight="bold"),
-            anchor='w'
+            header, text=f"{APP_NAME}  ·  {APP_NAME_EN}",
+            font=ctk.CTkFont(family="맑은 고딕", size=17, weight="bold"),
+            text_color=theme.NAVY, anchor='w'
         ).pack(fill='x', padx=18, pady=(14, 0))
 
         ctk.CTkLabel(
             header, text=f"Version {VERSION}",
-            font=ctk.CTkFont(family="맑은 고딕", size=13),
-            text_color="#5599FF", anchor='w'
+            font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"),
+            text_color=theme.PURPLE, anchor='w'
         ).pack(fill='x', padx=18, pady=(2, 0))
 
         ctk.CTkLabel(
             header, text=APP_COPYRIGHT,
             font=ctk.CTkFont(family="맑은 고딕", size=10),
-            text_color="gray60", anchor='w'
+            text_color=theme.NAVY, anchor='w'
         ).pack(fill='x', padx=18, pady=(0, 12))
 
-        # 본문 — 색상 태그 적용된 Textbox
+        # 본문 — 색상 태그 적용된 Textbox (흰 카드)
         text = ctk.CTkTextbox(
             win, wrap=tk.WORD,
             font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="gray10", text_color="white",
+            fg_color=theme.CARD, text_color=theme.INK, corner_radius=theme.CARD_RADIUS, border_width=0,
             activate_scrollbars=True
         )
-        text.pack(fill='both', expand=True, padx=10, pady=(10, 6))
+        text.pack(fill='both', expand=True, padx=14, pady=(4, 8))
 
         # tkinter Text 태그 설정 (CTkTextbox가 내부 Text에 위임)
-        text.tag_config("version", foreground="#5599FF", spacing1=12, spacing3=4)
-        text.tag_config("date", foreground="gray55")
-        text.tag_config("bullet", foreground="gray70")
+        text.tag_config("version", foreground=theme.PURPLE, spacing1=12, spacing3=4)
+        text.tag_config("date", foreground=theme.MUTE)
+        text.tag_config("bullet", foreground=theme.INK)
         for tag, color in self._CHANGELOG_TAG_COLORS.items():
             text.tag_config(f"t_{tag}", foreground=color)
 
@@ -2363,17 +2367,17 @@ class PrinterAPILauncher:
         footer.pack(fill='x', padx=10, pady=(0, 12))
 
         ctk.CTkButton(
-            footer, text="고객지원",
+            footer, text="도움말",
             command=lambda: webbrowser.open(HELP_URL),
             font=ctk.CTkFont(family="맑은 고딕", size=12),
-            fg_color="gray25", hover_color="gray35",
-            width=100, corner_radius=6
+            width=100,
+            **theme.QUIET
         ).pack(side='left')
 
         ctk.CTkButton(
             footer, text="닫기", command=win.destroy,
-            font=ctk.CTkFont(family="맑은 고딕", size=12),
-            width=100, corner_radius=6
+            font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"),
+            width=100, **theme.PRIMARY
         ).pack(side='right')
 
     def on_closing(self):

@@ -20,7 +20,7 @@ Image.MAX_IMAGE_PIXELS = 60_000_000
 __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION, aliases, compose, devmode, duplex, kiosk, network, pdfpages, place, printcount, printed, printwatch
+from . import APP_ID, VERSION, aliases, compose, devmode, duplex, kiosk, network, pdfpages, place, printcount, printed, printwatch
 from . import printing
 from . import routing
 from . import template as tpl
@@ -164,7 +164,7 @@ def _route_card(printer, kind, width_mm, height_mm, image_size):
     logger.warning("인쇄를 받지 않았습니다 — %s", choice.error)
     raise HTTPException(status_code=400, detail=choice.error)
 
-api = FastAPI(title="프린터 API 서버")
+api = FastAPI(title="코끼리공장 프린터 API")
 
 api.add_middleware(
     CORSMiddleware,
@@ -606,7 +606,7 @@ def status():
     인쇄가 실제로 나왔는지는 알 수 없다 — 막힘은 대기열 맨 앞 장이 2분 넘게 넘어가지 않거나 프린터가 문제를 알릴 때다.
     """
     printers = watch.report()
-    return {"app": "coredot-printer", "version": VERSION, "site": place.describe(get_config()),
+    return {"app": APP_ID, "version": VERSION, "site": place.describe(get_config()),
             "network": network.network.read(), "printers": printers, "prints": _get_counter().days(90),
             "update": _update_status(), "last_reject": _last_reject,
             "ok": all(p["ok"] for p in printers), "checked_at": int(time.time())}
@@ -615,7 +615,7 @@ def status():
 @api.get("/health")
 async def health_check():
     """서버 상태 확인 — app 식별자·버전 포함 (중복 실행 감지, 키오스크 앱의 버전 확인용)"""
-    return {"status": "ok", "app": "coredot-printer", "version": VERSION}
+    return {"status": "ok", "app": APP_ID, "version": VERSION}   # "kogongjang-printer" (1.0.1 까지 "coredot-printer")
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")

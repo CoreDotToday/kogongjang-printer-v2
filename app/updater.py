@@ -4,7 +4,9 @@
 1.0.2 부터 낮에는 저절로 바꾸지 않는다 — 손님이 있을 때 프로그램이 꺼졌다 켜지면 안 된다 (2026-11-30).
 
 1. 확인: 켜고 FIRST_CHECK 뒤 한 번, 그 뒤로 CHECK_EVERY(1시간) 마다 `GET api.github.com/repos/<저장소>/releases/latest`.
-   이름이 'CoreDotPrinter' 로 시작하는 .exe 자산 하나를 고른다. 판 번호(태그)가 지금(VERSION)보다 높을 때만.
+   이름이 'KogongjangPrinter' 로 시작하는 .exe 자산을 고르고, 없으면 'CoreDotPrinter' 로 시작하는 것 (1.0.1 까지의 이름).
+   판 번호(태그)가 지금(VERSION)보다 높을 때만. 1.0.1 까지의 판은 'CoreDotPrinter' 만 찾으므로, 릴리스에는 같은 exe 를
+   두 이름으로 붙인다 (.github/workflows/ci.yml).
    앱 화면의 [업데이트 확인] 은 기다리지 않고 바로 확인한다 (check_now).
 2. 받기: 실행 중인 exe 옆에 `.download` 로 받고 크기 · SHA256 이 GitHub 이 준 값(digest)과 같은지 본다. 다르면 버린다.
    지문이 없는 자산은 받지 않는다. 확인을 마친 판은 옆의 `.download.json`(태그 · 지문 · 크기)에 적어 두고 `ready` 로 든다.
@@ -16,10 +18,12 @@
    - 앱 화면의 [지금 v… 로 바꾸기] (apply_now): 인쇄 대기열이 비어 있을 때만.
 4. 바꾸기: 작은 교체 스크립트(.cmd, 1.0.1 의 것 그대로)를 숨긴 콘솔로 띄우고 이 프로그램을 끈다. 스크립트는 이 프로그램(과
    onefile 바깥 exe)이 끝나기를 기다렸다가 exe → .bak, .download → exe 로 바꾸고 `--after-update` 로 다시 켠다.
-   못 바꾸면 .bak 을 되돌리고 옛 판을 켠다. 같은 자리 · 같은 이름이라 윈도우 자동 실행 등록이 그대로다.
+   못 바꾸면 .bak 을 되돌리고 옛 판을 켠다. 같은 자리 · 같은 이름이라 윈도우 자동 실행 등록이 그대로다
+   (옛 이름 CoreDotPrinter-1.0.1.exe 로 깔린 PC 는 파일 이름도 그대로 — 안은 새 판이다).
 
-바꾸지 않는 것: 설정(%LOCALAPPDATA%\\CoreDotPrinter\\config.json — 프린터 줄 · 지점 이름 · 기기 ID 등)과 인쇄 기록 · 장수
+바꾸지 않는 것: 설정(%LOCALAPPDATA%\\KogongjangPrinter\\config.json — 프린터 줄 · 지점 이름 · 기기 ID 등)과 인쇄 기록 · 장수
 (같은 폴더의 printed\\) 는 exe 와 따로 있어 그대로다. 그래서 관리자 화면에서도 같은 지점 · 같은 통계로 이어진다.
+1.0.1 까지의 폴더(CoreDotPrinter)에 있던 것은 1.0.2 가 처음 켤 때 복사해 온다 (app/migrate.py).
 
 소스(.py)로 실행 중이면 아무것도 하지 않는다. 저장소는 설정 `update_repo` > UPDATE_REPO. 둘 다 비어 있으면 꺼짐.
 설정 `auto_update` 가 false 면 꺼짐.
@@ -45,7 +49,10 @@ logger = logging.getLogger(__name__)
 UPDATE_REPO = "CoreDotToday/kogongjang-printer-v2"
 KEY_REPO = "update_repo"
 KEY_ENABLED = "auto_update"
-ASSET_PREFIX = "CoreDotPrinter"
+#: 릴리스 자산 이름 — 앞의 것부터 찾는다. 1.0.2 부터 KogongjangPrinter-<판>.exe, 1.0.1 까지 CoreDotPrinter-<판>.exe
+ASSET_PREFIXES = ("KogongjangPrinter", "CoreDotPrinter")
+ASSET_PREFIX = ASSET_PREFIXES[0]
+USER_AGENT = "KogongjangPrinter-updater"
 FIRST_CHECK = 120.0
 CHECK_EVERY = 3600.0       # 1.0.2: 3시간 → 1시간 (받아만 둔다 — 바꾸는 건 켤 때 · 화면 버튼)
 BOOT_TRIES = 2             # 켤 때 같은 판으로 바꾸기를 이만큼 하고도 옛 판이면 그만둔다
@@ -74,13 +81,24 @@ def exe_path():
     return os.path.abspath(sys.argv[0])
 
 
+def _asset_for(assets, prefix):
+    for a in assets:
+        name = (a.get("name") or "").lower()
+        if name.startswith(prefix.lower()) and name.endswith(".exe"):
+            return a
+    return None
+
+
 def pick_asset(release):
-    """릴리스 JSON → {tag, url, size, sha256, name, notes} 또는 None (쓸 exe 가 없거나 지문이 없음)."""
+    """릴리스 JSON → {tag, url, size, sha256, name, notes} 또는 None (쓸 exe 가 없거나 지문이 없음).
+    새 이름(KogongjangPrinter*.exe)을 먼저, 없으면 옛 이름(CoreDotPrinter*.exe)."""
     tag = release.get("tag_name") or ""
-    for a in release.get("assets") or []:
-        name = a.get("name") or ""
-        if not (name.lower().startswith(ASSET_PREFIX.lower()) and name.lower().endswith(".exe")):
+    assets = release.get("assets") or []
+    for prefix in ASSET_PREFIXES:
+        a = _asset_for(assets, prefix)
+        if a is None:
             continue
+        name = a.get("name") or ""
         digest = a.get("digest") or ""
         if not digest.lower().startswith("sha256:"):
             logger.warning("[업데이트] %s 의 %s 에 지문(SHA256)이 없어 받지 않습니다", tag, name)
@@ -92,7 +110,7 @@ def pick_asset(release):
 
 def fetch_latest(repo, opener=urllib.request.urlopen):
     req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
-                                 headers={"User-Agent": "CoreDotPrinter-updater", "Accept": "application/vnd.github+json"})
+                                 headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
     with opener(req, timeout=HTTP_TIMEOUT) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -114,7 +132,7 @@ def download(asset, dest, opener=urllib.request.urlopen):
     if matches(dest, asset["size"], asset["sha256"]):
         return dest
     part = dest + ".part"
-    req = urllib.request.Request(asset["url"], headers={"User-Agent": "CoreDotPrinter-updater"})
+    req = urllib.request.Request(asset["url"], headers={"User-Agent": USER_AGENT})
     with opener(req, timeout=HTTP_TIMEOUT) as resp, open(part, "wb") as f:
         while True:
             chunk = resp.read(1024 * 1024)
@@ -275,8 +293,8 @@ def launch_swap(exe, downloaded):
     parent = os.environ.get("NUITKA_ONEFILE_PARENT")
     if parent and parent.isdigit():
         pids.append(int(parent))   # onefile 바깥 exe 도 끝나야 exe 를 바꿀 수 있다
-    log_path = os.path.join(tempfile.gettempdir(), "CoreDotPrinter-update.log")
-    script = os.path.join(tempfile.gettempdir(), f"CoreDotPrinter-update-{os.getpid()}.cmd")
+    log_path = os.path.join(tempfile.gettempdir(), "KogongjangPrinter-update.log")
+    script = os.path.join(tempfile.gettempdir(), f"KogongjangPrinter-update-{os.getpid()}.cmd")
     with open(script, "w", encoding="utf-8", newline="") as f:
         f.write(swap_script(exe, downloaded, pids, log_path))
     # 숨긴 콘솔 하나에서 돈다 — DETACHED_PROCESS 를 같이 주면 CREATE_NO_WINDOW 가 무시되어 콘솔이 없고,

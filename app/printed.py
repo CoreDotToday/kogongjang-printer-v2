@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from . import safefile
+from . import APP_DIR_NAME, safefile
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ def candidates(config_path):
     """기록 폴더 후보 — 설정 옆 → LOCALAPPDATA → 임시 폴더."""
     places = [os.path.dirname(config_path)] if isinstance(config_path, str) and config_path else []
     if os.environ.get("LOCALAPPDATA"):
-        places.append(os.path.join(os.environ["LOCALAPPDATA"], "CoreDotPrinter"))
+        places.append(os.path.join(os.environ["LOCALAPPDATA"], APP_DIR_NAME))
     places.append(tempfile.gettempdir())
     folders = []
     for base in places:

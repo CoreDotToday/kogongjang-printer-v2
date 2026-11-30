@@ -15,7 +15,9 @@ import tempfile
 
 logger = logging.getLogger(__name__)
 
-PROFILE_DIR_NAME = "CoreDotKiosk"      # %LOCALAPPDATA%\CoreDotKiosk\ChromeData — 종료 시 식별자로도 쓴다
+PROFILE_DIR_NAME = "KogongjangKiosk"   # %LOCALAPPDATA%\KogongjangKiosk\ChromeData — 종료 시 식별자로도 쓴다 (1.0.2)
+#: 1.0.1 까지의 키오스크 크롬 전용 프로필 — 원래 코어닷프린터도 같은 이름을 쓴다. 업데이트로 다시 켜졌을 때만 그 창을 닫는다
+LEGACY_PROFILE_DIR_NAME = "CoreDotKiosk"
 PROCESS_WAIT_SEC = 3.0
 # 앱이 직접 관리하는 옵션 — 사용자 시작 옵션으로 덮어쓰면 창 종료(프로필 기준 정리)·확대율 설정이 깨진다
 RESERVED_SWITCHES = ("--user-data-dir", "--force-device-scale-factor")
@@ -298,14 +300,36 @@ def open_kiosk(url, zoom=100, extra_args=""):
         return False, str(e)
 
 
-def kiosk_running():
-    """이 프로그램이 연 키오스크 크롬(전용 프로필)이 떠 있는지. 윈도우가 아니거나 못 보면 False."""
+def kiosk_running(marker=None):
+    """이 프로그램이 연 키오스크 크롬(전용 프로필)이 떠 있는지. 윈도우가 아니거나 못 보면 False.
+    marker: 다른 프로필 이름으로 볼 때 (LEGACY_PROFILE_DIR_NAME — 1.0.1 까지의 창)."""
     if os.name != "nt":
         return False
     try:
-        return bool(_kiosk_chrome_pids())
+        return bool(_kiosk_chrome_pids(marker))
     except Exception:
         return False
+
+
+def close_legacy_kiosk():
+    """1.0.1 까지의 프로필(CoreDotKiosk)로 열린 키오스크 크롬을 닫는다 — 1.0.1 → 1.0.2 업데이트로 다시 켜졌을 때만 부른다.
+    그 창은 옛 판이 연 것인데 새 판은 새 프로필로 열므로, 그대로 두면 키오스크 창이 둘이 되고 [닫기] 로도 닫히지 않는다.
+    (닫은 프로세스 수) — 윈도우가 아니거나 실패하면 0."""
+    if os.name != "nt":
+        return 0
+    try:
+        pids = _kiosk_chrome_pids(LEGACY_PROFILE_DIR_NAME)
+    except Exception as e:
+        logger.warning("예전 키오스크 창 확인 실패: %s", e)
+        return 0
+    closed = 0
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            closed += 1
+        except OSError:
+            pass
+    return closed
 
 
 def close_kiosk():

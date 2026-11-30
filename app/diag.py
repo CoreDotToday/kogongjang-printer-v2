@@ -4,7 +4,7 @@
 표준 라이브러리만 사용한다 (진입점이 다른 어떤 것보다 먼저 import하므로).
 
 - startup.log : 기동 단계(stage)를 시각과 함께 기록. 어느 단계에서 죽었는지 바로 보인다.
-- 로그 폴더   : %LOCALAPPDATA%\\CoreDotPrinter\\logs — 설정과 같은 자리라 exe 가 바탕 화면이든 다운로드든 그 옆에 아무것도 남기지
+- 로그 폴더   : %LOCALAPPDATA%\\KogongjangPrinter\\logs (1.0.1 까지 CoreDotPrinter) — 설정과 같은 자리라 exe 가 바탕 화면이든 다운로드든 그 옆에 아무것도 남기지
                 않는다 (2.10.11 을 10-28 다시 낸 판, 사용자 결정 2026-10-28). 거기 쓸 수 없으면 exe 옆. 예전 판이 exe 옆에 남긴 로그는 처음 켤 때 옮긴다.
 - Tee        : cmd에서 실행했을 때(콘솔 attach) stderr를 콘솔과 error.log 양쪽에 쓴다.
 - 스플래시    : Nuitka onefile 스플래시를 창 생성 직후 내린다.
@@ -14,7 +14,8 @@ import sys
 import tempfile
 import time
 
-APP_DIR_NAME = "CoreDotPrinter"
+from . import APP_DIR_NAME   # "KogongjangPrinter" (app/__init__ 은 표준 라이브러리만 — 여기서 먼저 읽어도 된다)
+
 LOG_DIR_NAME = "logs"
 STARTUP_LOG_NAME = "startup.log"
 ERROR_LOG_NAME = "error.log"
@@ -32,13 +33,13 @@ def base_dir():
 
 
 def fallback_dir():
-    """이 프로그램의 사용자 폴더 — %LOCALAPPDATA%\\CoreDotPrinter (설정 · 맡긴 장도 여기)."""
+    """이 프로그램의 사용자 폴더 — %LOCALAPPDATA%\\KogongjangPrinter (설정 · 인쇄 기록도 여기)."""
     root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     return os.path.join(root, APP_DIR_NAME)
 
 
 def fixed_log_dir():
-    """로그를 두는 자리 — %LOCALAPPDATA%\\CoreDotPrinter\\logs."""
+    """로그를 두는 자리 — %LOCALAPPDATA%\\KogongjangPrinter\\logs."""
     return os.path.join(fallback_dir(), LOG_DIR_NAME)
 
 
@@ -113,7 +114,7 @@ def is_writable_dir(path):
 
 
 def log_dir():
-    """로그 폴더 (1회 판정 후 캐시). %LOCALAPPDATA%\\CoreDotPrinter\\logs → exe 옆 → (둘 다 못 쓰면) 그 logs (쓰기 실패는 무시)."""
+    """로그 폴더 (1회 판정 후 캐시). %LOCALAPPDATA%\\KogongjangPrinter\\logs → exe 옆 → (둘 다 못 쓰면) 그 logs (쓰기 실패는 무시)."""
     global _log_dir_cache
     if _log_dir_cache is None:
         fixed = fixed_log_dir()

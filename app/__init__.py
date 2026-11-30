@@ -2,9 +2,19 @@
 """앱 전역 상수. 외부 의존성 없이 어디서든 import 가능해야 한다."""
 
 VERSION = "1.0.2"   # 1.0.2: 낮에 저절로 바꾸지 않음 — 1시간마다 받아 두고 켤 때 · [지금 바꾸기] 로 교체, 외부 접속 기본 끔, 인쇄 거절도 실패로 셈 (2026-11-30) · 1.0.1: 키오스크 크롬 카메라 자동 허용 · 교체 스크립트 멈춤 고침 · 코끼리공장 전용판은 1.0.0 부터 따로 센다 (코어닷프린터 2.10.15 에서 갈라짐, 2026-11-27)
-APP_NAME = "코어닷투데이 프린터 API 서버"
-APP_COPYRIGHT = "© 2026 CoreDot Today"
-HELP_URL = "https://github.com/CoreDotToday/coredot-printer-v2/blob/main/help.md"
+APP_NAME = "코끼리공장 프린터"            # 창 제목 · 알림 창 · 시작 화면 (1.0.2 — 예전 이름 '코어닷투데이 프린터 API 서버')
+APP_NAME_EN = "Kogongjang Printer"         # 영문 이름 — exe 속성 · 시험 인쇄 바닥글
+APP_COPYRIGHT = "© 2026 코끼리공장"
+HELP_URL = "https://github.com/CoreDotToday/kogongjang-printer-v2#readme"
+
+#: /health · /status 의 app — 두 번째 실행 알아보기에 쓴다. 키오스크 사이트는 이 칸을 보지 않는다
+APP_ID = "kogongjang-printer"
+#: 예전 이름 (1.0.1 까지 · 원래 코어닷프린터) — 이 이름으로 답하는 서버도 '이미 켜진 프린터 앱' 으로 본다
+LEGACY_APP_IDS = ("coredot-printer",)
+#: %LOCALAPPDATA% 아래 이 프로그램의 폴더 — 설정 · 인쇄 기록 · 로그 · 풀어 둔 프로그램 파일 (1.0.2 부터)
+APP_DIR_NAME = "KogongjangPrinter"
+#: 1.0.1 까지 쓰던 폴더 — 원래 코어닷프린터도 같은 폴더를 쓴다. 처음 한 번 설정을 복사해 오고 지우지 않는다 (app/migrate.py)
+LEGACY_APP_DIR_NAME = "CoreDotPrinter"
 
 DEFAULT_PORT = 8000
 PORT_MIN = 1024

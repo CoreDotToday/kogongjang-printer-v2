@@ -83,5 +83,48 @@ class CleanTest(unittest.TestCase):
         clean.assert_not_called()
 
 
+class LegacyFolderTest(unittest.TestCase):
+    """1.0.2 — 판 폴더는 %LOCALAPPDATA%\\KogongjangPrinter 에. 1.0.1 까지 풀던 CoreDotPrinter 는 원래 코어닷프린터와 같이 쓰는
+    폴더라, 거기서는 이 프로그램의 옛 판(0.0.9 · 1.0.0 · 1.0.1)만 지운다."""
+
+    def setUp(self):
+        self.lad = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.lad, True)
+        self.new = os.path.join(self.lad, "KogongjangPrinter")
+        self.old = os.path.join(self.lad, "CoreDotPrinter")
+        for name in ("0.0.9.0", "1.0.0.0", "1.0.1.0", "2.10.14.0", "2.10.15.0"):
+            write(os.path.join(self.old, name, "KogongjangPrinter.exe"))
+        write(os.path.join(self.old, "config.json"), b"{}")
+        write(os.path.join(self.old, "printed", "k.json"), b"{}")
+        write(os.path.join(self.new, "1.0.2.0", "KogongjangPrinter.exe"))
+        write(os.path.join(self.new, "1.0.3.0", "KogongjangPrinter.exe"))
+
+    def run_cleanup(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": self.lad}), \
+                mock.patch.object(cleanup, "frozen", return_value=True), \
+                mock.patch.object(cleanup, "current_names", return_value={"1.0.3.0", "1.0.3"}):
+            thread = cleanup.start()
+            thread.join(10)
+
+    def test_roots(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": self.lad}):
+            self.assertEqual(cleanup.root(), self.new)
+            self.assertEqual(cleanup.legacy_root(), self.old)
+
+    def test_only_this_programs_old_versions_go_from_the_shared_folder(self):
+        self.run_cleanup()
+        self.assertEqual(sorted(os.listdir(self.old)), ["2.10.14.0", "2.10.15.0", "config.json", "printed"])
+        self.assertEqual(sorted(os.listdir(self.new)), ["1.0.3.0"])
+
+    def test_someone_elses_half_deleted_folder_is_not_finished(self):
+        theirs = os.path.join(self.old, cleanup.TRASH + "2.10.13.0-abc123")
+        ours = os.path.join(self.old, cleanup.TRASH + "1.0.0.0-def456")
+        write(os.path.join(theirs, "x.dll"))
+        write(os.path.join(ours, "x.dll"))
+        cleanup.clean(self.old, keep=set(), only=cleanup.legacy_own_names())
+        self.assertTrue(os.path.exists(theirs))
+        self.assertFalse(os.path.exists(ours))
+
+
 if __name__ == "__main__":
     unittest.main()

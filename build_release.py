@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-프린터 서버 Release 버전 빌드 스크립트
+코끼리공장 프린터 (Kogongjang Printer) Release 빌드 스크립트
 Nuitka를 사용하여 단일 실행 파일(.exe) 생성
 Python 설치 없이 어떤 Windows에서든 실행 가능
 """
@@ -10,33 +10,95 @@ import os
 import shutil
 
 SPLASH_PATH = os.path.join("dist", "splash.png")
+#: dist 에 만드는 exe · 릴리스 자산 이름 (ASCII — 한글 자산명은 GitHub 이 'default.exe' 로 바꾼다)
+EXE_NAME = "KogongjangPrinter.exe"
+ASSET_PREFIX = "KogongjangPrinter"
+#: 1.0.1 까지의 자산 이름 — 이미 깔린 0.0.9 ~ 1.0.1 은 이 이름만 찾는다. CI 가 같은 exe 를 이 이름으로도 붙인다
+LEGACY_ASSET_PREFIX = "CoreDotPrinter"
 
 
-def make_splash(version):
-    """onefile 압축 해제 동안 보여줄 스플래시 이미지 생성 (PIL + 번들 나눔 폰트).
+#: 시작 화면 · 앱 화면이 같이 쓰는 아이마음 관리자 화면 색 (app/theme.py 와 같은 값)
+SPLASH_SKY = (0x99, 0xD6, 0xEA)
+SPLASH_PURPLE = (0x7D, 0x55, 0xC7)
+SPLASH_ORANGE = (0xFF, 0x9E, 0x1B)
+SPLASH_INK = (0x1F, 0x23, 0x28)
+SPLASH_MUTE = (0x5B, 0x64, 0x70)
+SPLASH_LINE = (0xDC, 0xD3, 0xEE)
 
-    "더블클릭했는데 아무것도 안 뜸" 오해를 막는 것이 목적. 생성 실패 시 None (스플래시 없이 빌드).
+
+def _splash_fonts():
+    """(보통, 굵게) 글꼴 파일 — 윈도우의 맑은 고딕, 없으면(빌드 PC 에 없을 때) 저장소의 나눔 글꼴."""
+    windir = os.environ.get("WINDIR", r"C:\Windows")
+    regular, bold = os.path.join(windir, "Fonts", "malgun.ttf"), os.path.join(windir, "Fonts", "malgunbd.ttf")
+    nanum = os.path.join("assets", "fonts", "nanum.ttf")
+    if os.path.isfile(regular):
+        return regular, (bold if os.path.isfile(bold) else regular)
+    return nanum, nanum
+
+
+def make_splash(version, path=None):
+    """onefile 압축 해제 동안 보여줄 시작 화면 그림 — 하늘색 바탕에 흰 카드 (아이마음 관리자 화면과 같은 색 · 맑은 고딕).
+
+    "더블클릭했는데 아무것도 안 뜸" 오해를 막는 것이 목적. 생성 실패 시 None (시작 화면 없이 빌드).
     """
+    path = path or SPLASH_PATH
     try:
         from PIL import Image, ImageDraw, ImageFont
-        font_path = os.path.join("assets", "fonts", "nanum.ttf")
-        w, h = 460, 200
-        img = Image.new("RGB", (w, h), (28, 30, 36))
+        regular, bold = _splash_fonts()
+        scale = 2   # 크게 그려 줄인다 — 둥근 모서리 · 글자 가장자리가 매끈하게
+        w, h = 480, 220
+        img = Image.new("RGB", (w * scale, h * scale), SPLASH_SKY)
         draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, w - 1, h - 1], outline=(70, 110, 190), width=3)
-        title = ImageFont.truetype(font_path, 26)
-        body = ImageFont.truetype(font_path, 16)
-        small = ImageFont.truetype(font_path, 13)
-        draw.text((30, 44), "코어닷투데이 프린터 서버", font=title, fill=(235, 235, 240))
-        draw.text((30, 96), "시작하는 중입니다… 잠시만 기다려 주세요.", font=body, fill=(180, 190, 210))
-        draw.text((30, 124), "처음 실행은 파일을 준비하느라 더 걸릴 수 있습니다.", font=small, fill=(130, 140, 160))
-        draw.text((30, 160), f"v{version}", font=small, fill=(90, 150, 255))
-        os.makedirs(os.path.dirname(SPLASH_PATH), exist_ok=True)
-        img.save(SPLASH_PATH, "PNG")
-        return SPLASH_PATH
+
+        def px(*values):
+            return [v * scale for v in values]
+
+        def font(file, size):
+            return ImageFont.truetype(file, size * scale)
+
+        draw.rounded_rectangle(px(16, 16, w - 16, h - 16), radius=22 * scale, fill=(255, 255, 255),
+                               outline=SPLASH_LINE, width=scale)
+        title, sub, body, small, pill = font(bold, 26), font(regular, 12), font(regular, 15), font(regular, 12), font(bold, 13)
+        draw.text(px(40, 40), "코끼리공장 프린터", font=title, fill=SPLASH_PURPLE)
+        draw.text(px(42, 78), "Kogongjang Printer", font=sub, fill=SPLASH_MUTE)
+        tag = f"v{version}"
+        tw = draw.textlength(tag, font=pill) / scale
+        draw.rounded_rectangle(px(w - 40 - tw - 24, 42, w - 40, 68), radius=13 * scale, fill=SPLASH_ORANGE)
+        draw.text(px(w - 40 - tw - 12, 46), tag, font=pill, fill=(255, 255, 255))
+        draw.line(px(40, 110, w - 40, 110), fill=SPLASH_LINE, width=scale)
+        draw.text(px(40, 126), "시작하는 중입니다. 잠시만 기다려 주세요.", font=body, fill=SPLASH_INK)
+        draw.text(px(40, 154), "처음 실행은 파일을 준비하느라 더 걸릴 수 있습니다.", font=small, fill=SPLASH_MUTE)
+        img = img.resize((w, h), Image.LANCZOS)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        img.save(path, "PNG")
+        return path
     except Exception as e:
-        print(f"[경고] 스플래시 이미지 생성 실패 ({e}) — 스플래시 없이 빌드합니다.")
+        print(f"[경고] 시작 화면 그림 생성 실패 ({e}) — 시작 화면 없이 빌드합니다.")
         return None
+
+
+def release_notes(version):
+    """릴리스 설명 — app/changelog.py 의 그 판 내용. 그 판이 없으면 None (CI 는 태그 메시지로 대신한다)."""
+    from app.changelog import CHANGELOG
+    for ver, date, changes in CHANGELOG:
+        if ver == version:
+            lines = [f"코끼리공장 프린터 {version} ({date})", ""]
+            lines += [f"- {change}" for change in changes]
+            lines += ["", f"- 받을 파일: {ASSET_PREFIX}-{version}.exe. {LEGACY_ASSET_PREFIX}-{version}.exe 는 같은 파일로, "
+                          "1.0.1 이하가 자동 업데이트로 받는 이름입니다."]
+            return "\n".join(lines) + "\n"
+    return None
+
+
+def write_release_notes(version, path):
+    """release_notes 를 파일로 (CI 의 릴리스 설명). 그 판이 changelog 에 없으면 쓰지 않고 False."""
+    notes = release_notes(version)
+    if notes is None:
+        return False
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(notes)
+    return True
 
 
 def check_nuitka():
@@ -56,7 +118,7 @@ def check_nuitka():
 def build_exe():
     """실행 파일 빌드"""
     print("\n" + "=" * 60)
-    print("프린터 서버 Release 빌드 시작 (Nuitka 단일 파일 버전)")
+    print("코끼리공장 프린터 Release 빌드 시작 (Nuitka 단일 파일 버전)")
     print("=" * 60 + "\n")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -96,16 +158,17 @@ def build_exe():
         "--windows-console-mode=attach",
         # 압축 해제 폴더를 고정 — 한 번만 풀고 재사용(두 번째 실행부터 즉시 기동),
         # %TEMP% 정리 정책·AppLocker의 TEMP 실행 차단 영향 축소, 폴더를 열어 상태 확인 가능
-        "--onefile-tempdir-spec={CACHE_DIR}\\CoreDotPrinter\\{VERSION}",
+        # 1.0.2 부터 KogongjangPrinter (1.0.1 까지 CoreDotPrinter — 원래 코어닷프린터와 같은 폴더였다)
+        "--onefile-tempdir-spec={CACHE_DIR}\\KogongjangPrinter\\{VERSION}",
         # Windows 버전 리소스 (exe 속성에 표시, {VERSION} 치환에도 사용)
-        "--company-name=CoreDot Today",
-        "--product-name=CoreDotPrinter",
+        "--company-name=Kogongjang",
+        "--product-name=Kogongjang Printer",
         f"--product-version={version4}",
         f"--file-version={version4}",
-        "--file-description=CoreDot Today Printer API Server",
+        "--file-description=Kogongjang Printer",
         # CI 등 비대화형 환경에서 Dependency Walker·MinGW 자동 다운로드 프롬프트에 멈추지 않도록
         "--assume-yes-for-downloads",
-        "--output-filename=프린터서버.exe",
+        f"--output-filename={EXE_NAME}",
         "--output-dir=dist",
         # 패키지 포함
         "--include-package=fastapi",
@@ -172,7 +235,7 @@ def build_exe():
     print("[SUCCESS] 빌드 성공!")
     print("=" * 60)
 
-    exe_path = os.path.join(script_dir, "dist", "프린터서버.exe")
+    exe_path = os.path.join(script_dir, "dist", EXE_NAME)
 
     if os.path.exists(exe_path):
         size_mb = os.path.getsize(exe_path) / 1024 / 1024
@@ -189,28 +252,23 @@ def build_exe():
                     os.remove(target)
         os.makedirs(release_dir, exist_ok=True)
 
-        release_exe = os.path.join(release_dir, "프린터서버.exe")
-        shutil.copy2(exe_path, release_exe)
-        print(f"\n[OK] Release 폴더에 복사됨: {release_exe}")
-
-        # GitHub 릴리스 자산용 ASCII 파일명 사본
-        # (한글 자산명은 GitHub이 'default.exe'로 바꿔버리므로 ASCII 이름이 필요)
-        release_tag = VERSION   # 태그·자산 이름은 판 번호 그대로 (2.10.3 부터 — 앞 두 자리면 2.10.x 를 이어 올릴 수 없다)
-        asset_exe = os.path.join(release_dir, f"CoreDotPrinter-{release_tag}.exe")
+        # GitHub 릴리스 자산 — ASCII 이름 (한글 자산명은 GitHub이 'default.exe'로 바꿔버린다). 태그 · 자산 이름은 판 번호 그대로
+        release_tag = VERSION
+        asset_exe = os.path.join(release_dir, f"{ASSET_PREFIX}-{release_tag}.exe")
         shutil.copy2(exe_path, asset_exe)
-        print(f"[OK] 릴리스 자산 사본 생성됨: {asset_exe}")
-        print("     GitHub 게시는 WSL에서 scripts/publish_release.sh 실행")
+        print(f"\n[OK] 릴리스 자산 생성됨: {asset_exe}")
+        print("     GitHub 게시는 v<판> 태그를 올리면 CI 가 한다 (.github/workflows/ci.yml — 옛 이름 사본도 함께 붙인다)")
 
         readme_path = os.path.join(release_dir, "README.txt")
         with open(readme_path, "w", encoding="utf-8") as f:
-            f.write("프린터 서버 - 단일 실행 파일 버전\n")
+            f.write("코끼리공장 프린터 (Kogongjang Printer) - 단일 실행 파일 버전\n")
             f.write("=" * 50 + "\n\n")
             f.write("특징:\n")
             f.write("- Python 설치 불필요\n")
             f.write("- 단일 exe 파일로 실행\n")
             f.write("- 어떤 Windows PC에서든 실행 가능\n\n")
             f.write("실행 방법:\n")
-            f.write("1. '프린터서버.exe'를 더블클릭하여 실행 (설정·로그는 %LOCALAPPDATA%\\CoreDotPrinter 에 — exe 옆엔 남지 않습니다)\n")
+            f.write(f"1. '{ASSET_PREFIX}-{release_tag}.exe'를 더블클릭하여 실행 (설정·로그는 %LOCALAPPDATA%\\KogongjangPrinter 에 — exe 옆엔 남지 않습니다)\n")
             f.write("2. GUI에서 프린터 선택\n")
             f.write("3. '시작' 버튼 클릭 (기본 포트 8000)\n\n")
             f.write("API 엔드포인트 (자세한 것은 /docs):\n")
@@ -224,14 +282,14 @@ def build_exe():
         print(f"Release 폴더: {release_dir}")
         print("=" * 60)
         print("\n[INFO] 배포 준비 완료!")
-        print("프린터서버.exe 파일 하나만 배포하면 됩니다.\n")
+        print(f"{ASSET_PREFIX}-{release_tag}.exe 파일 하나만 배포하면 됩니다.\n")
 
     return True
 
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("    프린터 서버 Release 빌드 도구 (Nuitka)")
+    print("    코끼리공장 프린터 Release 빌드 도구 (Nuitka)")
     print("=" * 60)
 
     success = build_exe()
@@ -240,7 +298,7 @@ if __name__ == "__main__":
         print("\n[SUCCESS] 모든 작업이 완료되었습니다!")
         print("\n사용 방법:")
         print("1. release 폴더로 이동")
-        print("2. '프린터서버.exe' 더블클릭 (Python 설치 불필요)")
+        print(f"2. '{ASSET_PREFIX}-<판>.exe' 더블클릭 (Python 설치 불필요)")
     else:
         print("\n[ERROR] 빌드 실패")
         sys.exit(1)

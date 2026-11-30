@@ -62,8 +62,32 @@ class AlreadyRunningTest(unittest.TestCase):
 
     def test_our_server_detected_by_app_id(self):
         with mock.patch("urllib.request.urlopen", return_value=self._respond(
+                '{"status":"ok","app":"kogongjang-printer","version":"1.0.2"}')):
+            self.assertTrue(printer_server._already_running(8000))
+
+    def test_the_old_name_is_also_a_printer_app(self):
+        """1.0.1 까지 · 원래 코어닷프린터는 "coredot-printer" 로 답한다 — 그 서버가 포트를 쥐고 있어도 '이미 켜짐'."""
+        with mock.patch("urllib.request.urlopen", return_value=self._respond(
                 '{"status":"ok","app":"coredot-printer","version":"2.8.0"}')):
             self.assertTrue(printer_server._already_running(8000))
+
+    def test_the_health_body_check_knows_both_names_only(self):
+        self.assertTrue(printer_server.is_printer_app_health('{"app":"kogongjang-printer"}'))
+        self.assertTrue(printer_server.is_printer_app_health('{"app":"coredot-printer"}'))
+        self.assertFalse(printer_server.is_printer_app_health('{"app":"something-else"}'))
+        self.assertFalse(printer_server.is_printer_app_health(""))
+
+    def test_the_health_answer_uses_the_new_name(self):
+        import asyncio
+
+        from app import APP_ID, api
+
+        body = asyncio.run(api.health_check())
+        self.assertEqual(body["app"], APP_ID)
+        self.assertTrue(printer_server.is_printer_app_health(__import__("json").dumps(body)))
+
+    def test_the_single_instance_mutex_has_the_new_name(self):
+        self.assertEqual(printer_server.INSTANCE_MUTEX_NAME, "Local\\KogongjangPrinter")
 
     def test_other_service_with_status_ok_is_not_ours(self):
         with mock.patch("urllib.request.urlopen", return_value=self._respond('{"status":"ok"}')):

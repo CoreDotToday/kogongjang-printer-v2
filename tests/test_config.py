@@ -131,12 +131,12 @@ class SaveResultTest(unittest.TestCase):
 
 
 class FixedPlaceTest(unittest.TestCase):
-    """설정은 exe 가 어디 있든 고정 자리(%LOCALAPPDATA%\\CoreDotPrinter)에 — 현장 2026-10-27: 다운로드 폴더에서 켠 exe 를 바탕 화면으로
+    """설정은 exe 가 어디 있든 고정 자리(%LOCALAPPDATA%\\KogongjangPrinter, 1.0.1 까지 CoreDotPrinter)에 — 현장 2026-10-27: 다운로드 폴더에서 켠 exe 를 바탕 화면으로
     옮기자 주소 · 자동 실행 · 프린터 줄이 풀렸다 (설정은 다운로드 폴더의 config.json 에 남아 있었다)."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp()
-        self.fixed = os.path.join(self.root, "localappdata", "CoreDotPrinter", "config.json")
+        self.fixed = os.path.join(self.root, "localappdata", "KogongjangPrinter", "config.json")
         self.blocked = set()
         real = config_mod._writable
         p = mock.patch.object(config_mod, "_writable",
@@ -248,7 +248,7 @@ class FixedPlaceTest(unittest.TestCase):
 
     def test_default_fixed_place_is_localappdata(self):
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": self.root}):
-            self.assertEqual(config_mod.fixed_config_path(), os.path.join(self.root, "CoreDotPrinter", "config.json"))
+            self.assertEqual(config_mod.fixed_config_path(), os.path.join(self.root, "KogongjangPrinter", "config.json"))
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
             self.assertIsNone(config_mod.fixed_config_path())
 

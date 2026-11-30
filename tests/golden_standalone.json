@@ -1,6 +1,6 @@
 {
   "/health": {
-    "app": "coredot-printer",
+    "app": "kogongjang-printer",
     "status": "ok",
     "version": "<판>"
   },

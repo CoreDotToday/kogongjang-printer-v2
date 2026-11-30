@@ -164,13 +164,50 @@ class ExtraArgsTest(unittest.TestCase):
             ["--User-Data-Dir=C:\\x", "--force-device-scale-factor=2", "--user-data-dir"])
 
 
+class LegacyProfileTest(unittest.TestCase):
+    """1.0.2 — 키오스크 크롬 프로필 이름이 CoreDotKiosk → KogongjangKiosk. 옛 프로필 창은 업데이트 직후에만 닫는다
+    (원래 코어닷프린터도 CoreDotKiosk 를 쓴다 — 늘 닫으면 그 프로그램의 키오스크 창을 닫는다)."""
+
+    COMMANDS = {11: r'chrome.exe --user-data-dir="C:\x\KogongjangKiosk\ChromeData" https://kiosk',
+                12: r'chrome.exe --user-data-dir="C:\x\CoreDotKiosk\ChromeData" https://kiosk',
+                13: "chrome.exe --profile-directory=Default"}
+
+    def pids(self, marker=None):
+        marker = (marker or kiosk.PROFILE_DIR_NAME).lower()
+        return [pid for pid, cmd in self.COMMANDS.items() if marker in cmd.lower()]
+
+    def run_on_windows(self, fn):
+        with mock.patch.object(kiosk, "_kiosk_chrome_pids", self.pids), \
+                mock.patch.object(kiosk.os, "name", "nt"), \
+                mock.patch.object(kiosk.os, "kill") as kill:
+            got = fn()
+        return got, sorted(c.args[0] for c in kill.call_args_list)
+
+    def test_the_names(self):
+        self.assertEqual(kiosk.PROFILE_DIR_NAME, "KogongjangKiosk")
+        self.assertEqual(kiosk.LEGACY_PROFILE_DIR_NAME, "CoreDotKiosk")
+        self.assertIn("KogongjangKiosk", kiosk.profile_dir())
+
+    def test_closing_the_kiosk_leaves_the_old_profiles_window(self):
+        self.assertEqual(self.run_on_windows(kiosk._kill_by_profile_dir), (1, [11]))
+
+    def test_after_an_update_only_the_old_profiles_window_is_closed(self):
+        self.assertEqual(self.run_on_windows(kiosk.close_legacy_kiosk), (1, [12]))
+
+    def test_running_looks_at_the_new_profile_unless_told(self):
+        with mock.patch.object(kiosk, "_kiosk_chrome_pids", self.pids), mock.patch.object(kiosk.os, "name", "nt"):
+            self.COMMANDS = {12: self.COMMANDS[12]}
+            self.assertFalse(kiosk.kiosk_running())
+            self.assertTrue(kiosk.kiosk_running(kiosk.LEGACY_PROFILE_DIR_NAME))
+
+
 @unittest.skipUnless(os.name == "nt", "Windows 전용 — WMI")
 class KillByProfileDirTest(unittest.TestCase):
     """키오스크 크롬 정리 — 윈도우 관리 정보(WMI)를 이 프로그램 안에서 읽고 끈다. PowerShell 은 띄우지 않는다
     (서명 없는 프로그램의 숨긴 PowerShell 은 디펜더가 의심한다 — 2026-10-24)."""
 
     def test_only_the_kiosk_profiles_chrome_is_stopped(self):
-        rows = [SimpleNamespace(ProcessId=11, CommandLine=r'chrome.exe --user-data-dir="C:\x\coredotkiosk\ChromeData"'),
+        rows = [SimpleNamespace(ProcessId=11, CommandLine=r'chrome.exe --user-data-dir="C:\x\kogongjangkiosk\ChromeData"'),
                 SimpleNamespace(ProcessId=12, CommandLine="chrome.exe --profile-directory=Default"),   # 사람이 쓰는 크롬
                 SimpleNamespace(ProcessId=13, CommandLine=None)]
         wmi = mock.MagicMock()

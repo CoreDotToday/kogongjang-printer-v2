@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-프린터 API 서버 - 진입점
+코끼리공장 프린터 (Kogongjang Printer) — 진입점
 본체는 app/ 패키지에 있다. Nuitka onefile 빌드 대상.
 
 기동 단계는 startup.log(app.diag.mark)에 기록되어, 어느 단계에서 멈췄는지 추적할 수 있다.
@@ -27,7 +27,7 @@ def _base_dir():
 
 def _emergency_log(message):
     """app.diag조차 import되지 않을 때(onefile 손상 등)의 최후 기록. 실패는 무시."""
-    for folder in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "CoreDotPrinter", "logs"), _base_dir()):
+    for folder in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "KogongjangPrinter", "logs"), _base_dir()):
         try:
             os.makedirs(folder, exist_ok=True)
             with open(os.path.join(folder, "startup.log"), "a", encoding="utf-8") as f:
@@ -61,6 +61,8 @@ def show_startup_error(title, message):
 
 
 _INSTANCE_MUTEX = None
+#: 한 PC 에 하나만 — 1.0.1 까지는 Local\\CoreDotPrinter (원래 코어닷프린터와 같은 이름이라 둘이 서로를 막았다)
+INSTANCE_MUTEX_NAME = "Local\\KogongjangPrinter"
 
 
 def _single_instance():
@@ -73,7 +75,7 @@ def _single_instance():
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
-        _INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, "Local\\CoreDotPrinter")
+        _INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, INSTANCE_MUTEX_NAME)
         return kernel32.GetLastError() != 183   # ERROR_ALREADY_EXISTS
     except Exception:
         return True
@@ -91,8 +93,14 @@ def _keep_awake():
         pass
 
 
+def is_printer_app_health(body):
+    """/health 답이 프린터 앱(이 프로그램 · 1.0.1 까지의 이름 · 원래 코어닷프린터)의 것인지 — app 칸의 이름으로 본다."""
+    from app import APP_ID, LEGACY_APP_IDS
+    return any(f'"{name}"' in (body or "") for name in (APP_ID, *LEGACY_APP_IDS))
+
+
 def _already_running(port):
-    """중복 실행 감지 — /health 응답의 app 식별자로 '우리 서버'인지 판정.
+    """중복 실행 감지 — /health 응답의 app 식별자로 '프린터 앱 서버'인지 판정 (새 이름 kogongjang-printer · 옛 이름 coredot-printer).
 
     포트를 쓰는 게 남의 프로세스면 False (GUI를 띄워 포트 변경 가능하게).
     """
@@ -100,7 +108,7 @@ def _already_running(port):
     try:
         with urllib.request.urlopen(f"http://localhost:{port}/health", timeout=1) as resp:
             body = resp.read().decode("utf-8", errors="replace")
-        return '"coredot-printer"' in body
+        return is_printer_app_health(body)
     except Exception:
         return False
 
@@ -136,7 +144,7 @@ if __name__ == "__main__":
             handler.setLevel(logging.WARNING)
 
         from tkinter import messagebox
-        from app import VERSION
+        from app import APP_NAME, VERSION
         from app.config import get_config
         from app.gui import PrinterAPILauncher
         diag.fix_tcl_paths()   # '이미 실행 중' 알림 창도 Tk 를 쓴다
@@ -144,12 +152,14 @@ if __name__ == "__main__":
 
         port = get_config().port
         diag.mark("config ok", f"port={port}")
+        if get_config().migrated_from:
+            diag.mark("settings copied", f"{get_config().migrated_from} → {os.path.dirname(get_config().file)}")
         if not _single_instance() or _already_running(port):
             diag.mark("already running → exit")
             diag.dismiss_onefile_splash()
             messagebox.showwarning(
-                "경고",
-                f"프린터 API 서버가 이미 실행 중입니다.\n(포트 {port})"
+                APP_NAME,
+                f"프린터 앱이 이미 켜져 있습니다.\n(포트 {port})"
             )
             sys.exit(0)
 
@@ -175,7 +185,7 @@ if __name__ == "__main__":
         diag.mark("FATAL", f"{type(e).__name__}: {e}")
         diag.dismiss_onefile_splash()
         show_startup_error(
-            "프린터 서버 실행 오류",
+            "코끼리공장 프린터 실행 오류",
             f"오류: {type(e).__name__}: {e}\n\n"
             f"상세:\n{traceback.format_exc()}\n\n"
             f"로그 폴더: {diag.log_dir()}\n"

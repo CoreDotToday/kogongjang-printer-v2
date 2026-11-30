@@ -254,6 +254,11 @@ def usb_port_status(ports=None, timeout=LPT_READ_TIMEOUT):
             _lpt_reading.release()
 
     worker = threading.Thread(target=work, daemon=True, name="usb-lpt-status")
-    worker.start()
+    try:
+        worker.start()
+    except RuntimeError as e:   # 스레드를 못 만들었다 — 잠금을 풀어 두지 않으면 다시는 묻지 못한다
+        _lpt_reading.release()
+        logger.debug("USB 프린터 상태 바이트 조회 스레드를 못 만들었습니다: %s", e)
+        return {}
     worker.join(timeout)
     return box.get("status", {})

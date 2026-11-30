@@ -199,6 +199,14 @@ class LptStatusTest(unittest.TestCase):
                     break
             self.assertEqual(usbport.usb_port_status(["USB001"], timeout=1), {"USB001": 0x18})
 
+    def test_a_thread_that_cannot_start_releases_the_lock(self):
+        """조회 스레드를 못 만들면 {} — 잠금이 묶여 그 뒤로 영영 묻지 못하는 일이 없게."""
+        with mock.patch.object(usbport.os, "name", "nt"), \
+             mock.patch.object(usbport.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            self.assertEqual(usbport.usb_port_status(["USB001"]), {})
+        self.assertTrue(usbport._lpt_reading.acquire(blocking=False))
+        usbport._lpt_reading.release()
+
 
 if __name__ == "__main__":
     unittest.main()

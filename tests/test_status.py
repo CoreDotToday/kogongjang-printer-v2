@@ -333,6 +333,53 @@ class UsbStatusTest(unittest.TestCase):
         self.assertTrue(usb_lines[1].endswith(
             "[USB 상태] EPSON L8050 Series (USB001): 0x18 → 0x38 (용지 없음 · 선택됨 · 오류 아님)"))
 
+    def test_one_missed_read_does_not_flap_the_problem(self):
+        """용지 없음을 알리던 프린터를 한두 번 못 읽어도(상태 창 · 스풀러가 잠깐 포트를 씀) 문제가 풀렸다 다시 생기지 않는다.
+        USB_MISS_LIMIT 번 잇달아 못 읽어야 '읽지 못함' 으로 — 로그 · 기록은 바뀔 때 한 줄씩만."""
+        from app import events
+        events.feed.clear()
+        self.first()                                          # 0x18 — 용지 있음을 봤다
+        self.usb["USB001"] = 0x38
+        self.assertEqual(self.first()["problem"], printwatch.USB_PAPER_TEXT)
+        with self.assertLogs("app.printwatch", "INFO") as logs:
+            self.usb["USB001"] = None                         # 열리지 않음
+            for _ in range(printwatch.USB_MISS_LIMIT - 1):
+                r = self.first()
+                self.assertEqual(r["problem"], printwatch.USB_PAPER_TEXT)
+                self.assertEqual(r["usb_status"], 0x38)
+            self.usb["USB001"] = 0x38                         # 다시 읽힘 — 세던 것은 처음부터
+            self.first()
+            self.usb["USB001"] = None
+            for _ in range(printwatch.USB_MISS_LIMIT - 1):
+                self.assertEqual(self.first()["problem"], printwatch.USB_PAPER_TEXT)
+            r = self.first()                                  # 잇달아 USB_MISS_LIMIT 번 — 이제 '읽지 못함'
+            self.assertIsNone(r["usb_status"])
+            self.assertTrue(r["ok"])
+            self.first()
+        usb_lines = [line for line in logs.output if "[USB 상태]" in line]
+        self.assertEqual(len(usb_lines), 1)
+        self.assertIn("0x38 → 읽지 못함", usb_lines[0])
+        problems = [line["text"] for line in events.feed.recent(50) if "용지" in line["text"]]
+        self.assertEqual(len(problems), 1)                    # 용지 없음은 한 번만 찍혔다
+
+    def test_a_reader_that_stops_answering_counts_as_a_miss(self):
+        """물었는데 답이 오지 않으면(멈춘 장치 — 조회가 {}) 지난 값을 끝없이 들고 있지 않는다."""
+        self.usb["USB001"] = 0x30
+        self.assertEqual(self.first()["problem"], printwatch.USB_PAPER_TEXT)
+        del self.usb["USB001"]
+        for _ in range(printwatch.USB_MISS_LIMIT - 1):
+            self.assertEqual(self.first()["usb_status"], 0x30)
+        r = self.first()
+        self.assertIsNone(r["usb_status"])
+        self.assertTrue(r["ok"])
+
+    def test_an_unreadable_queue_is_not_idle(self):
+        """윈도우 대기열을 못 읽었으면(None) 인쇄 중인지 모른다 — 포트를 열지 않는다."""
+        watch = printwatch.PrintWatch(lambda: ["P"], lambda: [], read_state=lambda n, p: USB_READY,
+                                      read_jobs=lambda n: None, presence=lambda: {},
+                                      usb_status=lambda ports: self.fail("열면 안 된다"))
+        self.assertTrue(watch.check_once()[0]["ok"])
+
     def test_status_endpoint_has_usb_fields(self):
         self.usb["USB001"] = 0x30
         self.first()

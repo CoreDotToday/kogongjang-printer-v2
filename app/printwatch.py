@@ -57,6 +57,9 @@ USB_PAPER_TEXT = "용지가 없습니다 (프린터가 USB 로 알림)"
 USB_HINT_TEXT = "용지 없음 신호(확인 필요)"
 USB_UNREAD_TEXT = "읽지 못함"
 USB_UNREAD_NOTE = "(스풀러가 쓰는 중이거나 이 기종이 답하지 않음)"
+#: 읽던 프린터가 이만큼 잇달아(CHECK_SECONDS 마다) 답하지 않아야 '읽지 못함' 으로 바꾼다 — 한두 번 못 연 것(상태 창 · 스풀러가 잠깐
+#: 포트를 씀)으로 '용지 없음 → 정상 → 용지 없음' 이 되풀이되어 기록 · 관리자 화면에 같은 문제가 거듭 찍히지 않게
+USB_MISS_LIMIT = 3
 
 
 def usb_judgement(byte, paper_seen):
@@ -148,6 +151,7 @@ class PrintWatch:
         self._alerted = {}     # 프린터 → 알린 문제 글 (같은 글은 다시 남기지 않는다)
         self._usb = {}         # 프린터 → 마지막으로 읽은 USB 상태 바이트 (None = 못 읽음. 없으면 아직 안 읽음 · USB 아님)
         self._usb_paper_seen = set()   # '용지 있음'(0x20 꺼짐)을 본 적이 있는 프린터 — usb_judgement
+        self._usb_miss = {}    # 프린터 → 읽던 바이트를 잇달아 못 읽은 횟수 (USB_MISS_LIMIT)
         self._thread = None
         self._stop = threading.Event()
 
@@ -216,14 +220,17 @@ class PrintWatch:
             except Exception as e:
                 state = {"state": "unknown", "detail": str(e)}
             jobs = self._read_jobs(name)
-            idle = not jobs and not busy.get(name) and state.get("state") not in ("disconnected", "missing")
+            # 대기열을 못 읽었으면(None) 쉬는지 모른다 — 포트를 열지 않는다
+            idle = jobs is not None and not jobs and not busy.get(name) \
+                and state.get("state") not in ("disconnected", "missing")
             rows.append((name, state, jobs, idle))
         # 한 프린터를 두 이름(드라이버)으로 쓰는 PC — 한쪽이 인쇄 중이면 같은 포트를 열지 않는다
         in_use = {p for name, state, jobs, idle in rows if not idle for p in _ports(state.get("port"))}
-        usb = self._read_usb({p for name, state, jobs, idle in rows if idle for p in _ports(state.get("port"))} - in_use)
+        asked = {p for name, state, jobs, idle in rows if idle for p in _ports(state.get("port"))} - in_use
+        usb = self._read_usb(asked)
         report = []
         for name, state, jobs, idle in rows:
-            usb_byte = self._update_usb(name, state, usb if idle else {})
+            usb_byte = self._update_usb(name, state, usb if idle else {}, asked if idle else ())
             with self._lock:
                 result = self.assess(name, state, jobs, busy.get(name, 0.0), usb_byte)
             report.append(result)
@@ -242,19 +249,35 @@ class PrintWatch:
             logger.debug("USB 상태 바이트 조회 실패: %s", e)
             return {}
 
-    def _update_usb(self, name, state, usb):
-        """이번에 읽은 바이트로 바꾸고(바뀌면 로그 한 줄) 지금 아는 값을 돌려준다. 이번에 못 물었으면 지난 값."""
+    def _update_usb(self, name, state, usb, asked=()):
+        """이번에 읽은 바이트로 바꾸고(바뀌면 로그 한 줄) 지금 아는 값을 돌려준다. 이번에 묻지 않았으면(인쇄 중) 지난 값.
+
+        asked: 이번에 물은 포트. 읽던 프린터의 포트를 물었는데 답이 없거나(멈춘 장치 · 조회 실패) 못 읽었으면(None),
+        USB_MISS_LIMIT 번 잇달아 그럴 때까지는 지난 값을 그대로 쓴다 — 한 번 못 읽은 것으로 문제가 풀렸다 다시 생기지 않게."""
         if state.get("state") in ("disconnected", "missing"):
             self._usb.pop(name, None)
+            self._usb_miss.pop(name, None)
             return None
-        ports = [p for p in _ports(state.get("port")) if p in usb]
+        mine = _ports(state.get("port"))
+        ports = [p for p in mine if p in usb]
         if ports:
             port = next((p for p in ports if usb[p] is not None), ports[0])
             byte = usb[port]
-            if name not in self._usb or self._usb[name] != byte:
-                self._log_usb(name, port, self._usb.get(name, "never"), byte)
-            self._usb[name] = byte
-        return self._usb.get(name)
+        elif name in self._usb and any(p in asked for p in mine):
+            port, byte = next(p for p in mine if p in asked), None   # 물었는데 답이 오지 않았다
+        else:
+            return self._usb.get(name)
+        if byte is None and self._usb.get(name) is not None:
+            misses = self._usb_miss.get(name, 0) + 1
+            self._usb_miss[name] = misses
+            if misses < USB_MISS_LIMIT:
+                return self._usb[name]
+        else:
+            self._usb_miss.pop(name, None)
+        if name not in self._usb or self._usb[name] != byte:
+            self._log_usb(name, port, self._usb.get(name, "never"), byte)
+        self._usb[name] = byte
+        return byte
 
     @staticmethod
     def _log_usb(name, port, before, after):

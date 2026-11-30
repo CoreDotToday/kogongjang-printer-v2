@@ -16,6 +16,7 @@
 를 CHECK_SECONDS 마다 보고, 막히기 시작할 때 · 풀릴 때 로그에 한 줄씩 남긴다. 결과는 `GET /status` 의 printers 칸.
 """
 import logging
+import re
 import threading
 import time
 
@@ -61,6 +62,9 @@ USB_UNREAD_NOTE = "(스풀러가 쓰는 중이거나 이 기종이 답하지 않
 #: 포트를 씀)으로 '용지 없음 → 정상 → 용지 없음' 이 되풀이되어 기록 · 관리자 화면에 같은 문제가 거듭 찍히지 않게
 USB_MISS_LIMIT = 3
 
+#: usbmon 이 만드는 포트 이름 (USB001…) — cfgmgr32 목록을 못 읽었을 때 USB 포트인지 가르는 데 쓴다
+_USB_PORT_RE = re.compile(r"^USB\d{3,}$")
+
 
 def usb_judgement(byte, paper_seen):
     """USB 상태 바이트 → (문제 글, 힌트 글). 둘 다 없으면 ("", "").
@@ -84,6 +88,32 @@ def _ports(port_names):
 
 def _hex(byte):
     return USB_UNREAD_TEXT if byte is None else f"0x{byte:02X}"
+
+
+def usb_diagnosis(name, ports, found, failure=""):
+    r"""[USB 진단] 한 줄 (1.0.3) — 서버를 켠 뒤 프린터마다 한 번. 용지 감지를 쓸 수 있는지 이 줄로 판단한다.
+
+    예: [USB 진단] EPSON L8050 Series (2 복사): 포트 USB006 · USB 장치 찾음(\\?\USB#VID_04B8&PID_1331#… · EPSON L8050 Series)
+        · 상태 0x18 (용지 있음 · 선택됨 · 오류 아님)
+    found: usbport.usb_port_diagnose 의 ports. failure: 조회 자체를 못 한 까닭."""
+    parts = []
+    for port in ports:
+        d = found.get(port)
+        if d is None:
+            tail = f"조회 실패 — {failure}" if failure else "USB 장치 못 찾음 (꽂힌 USB 인쇄 장치 가운데 이 포트가 없음)"
+            parts.append(f"포트 {port} · {tail}")
+            continue
+        where = usbport.short_path(d.get("path"))
+        if d.get("model"):
+            where += f" · {d['model']}"
+        seg = f"포트 {port} · USB 장치 찾음({where})"
+        byte = d.get("byte")
+        if byte is not None:
+            seg += f" · 상태 0x{byte:02X} ({usbport.describe_lpt_status(byte)})"
+        else:
+            seg += f" · {d.get('error') or '상태 읽기 실패'}"
+        parts.append(seg)
+    return f"[USB 진단] {name}: " + " / ".join(parts)
 
 
 def printer_state(name, presence=None):
@@ -135,8 +165,10 @@ class PrintWatch:
 
     def __init__(self, printers, local_busy, read_state=printer_state, read_jobs=windows_jobs,
                  presence=usbport.usb_port_presence, usb_status=usbport.usb_port_status,
-                 clock=time.monotonic, stuck_seconds=STUCK_SECONDS):
-        """printers() → 지켜볼 프린터 이름들. local_busy() → [(프린터, 지금 상태로 지낸 초)] — 이 프로그램 큐에서 넘기는 중인 장."""
+                 clock=time.monotonic, stuck_seconds=STUCK_SECONDS, usb_diagnose="auto"):
+        """printers() → 지켜볼 프린터 이름들. local_busy() → [(프린터, 지금 상태로 지낸 초)] — 이 프로그램 큐에서 넘기는 중인 장.
+        usb_diagnose: [USB 진단] 에 쓸 조회 (usbport.usb_port_diagnose 모양). "auto" 면 진짜 usb_status 일 때만 진짜 진단,
+        시험처럼 usb_status 를 바꿔 넣으면 진단하지 않는다 (None)."""
         self._printers = printers
         self._local_busy = local_busy
         self._read_state = read_state
@@ -152,6 +184,11 @@ class PrintWatch:
         self._usb = {}         # 프린터 → 마지막으로 읽은 USB 상태 바이트 (None = 못 읽음. 없으면 아직 안 읽음 · USB 아님)
         self._usb_paper_seen = set()   # '용지 있음'(0x20 꺼짐)을 본 적이 있는 프린터 — usb_judgement
         self._usb_miss = {}    # 프린터 → 읽던 바이트를 잇달아 못 읽은 횟수 (USB_MISS_LIMIT)
+        if usb_diagnose == "auto":
+            usb_diagnose = usbport.usb_port_diagnose if usb_status is usbport.usb_port_status else None
+        self._usb_diagnose = usb_diagnose
+        self._diagnosed = set()   # [USB 진단] 을 남긴 프린터 (이 프로세스에서 한 번)
+        self._diag_noted = {}     # 프린터 → 아직 묻지 못한 까닭으로 남긴 글 (같은 글은 다시 남기지 않는다)
         self._thread = None
         self._stop = threading.Event()
 
@@ -227,7 +264,15 @@ class PrintWatch:
         # 한 프린터를 두 이름(드라이버)으로 쓰는 PC — 한쪽이 인쇄 중이면 같은 포트를 열지 않는다
         in_use = {p for name, state, jobs, idle in rows if not idle for p in _ports(state.get("port"))}
         asked = {p for name, state, jobs, idle in rows if idle for p in _ports(state.get("port"))} - in_use
-        usb = self._read_usb(asked)
+        pending = self._diagnosis_pending(rows, asked, in_use, presence)
+        if pending and asked:
+            diag = self._read_diagnosis(asked)
+            usb = {p: d.get("byte") for p, d in diag["ports"].items()}
+            for name, ports in pending:
+                logger.info("%s", usb_diagnosis(name, ports, diag["ports"], diag.get("error", "")))
+                self._diagnosed.add(name)
+        else:
+            usb = self._read_usb(asked)
         report = []
         for name, state, jobs, idle in rows:
             usb_byte = self._update_usb(name, state, usb if idle else {}, asked if idle else ())
@@ -240,14 +285,66 @@ class PrintWatch:
         return report
 
     def _read_usb(self, ports):
-        """쉬고 있는 프린터의 포트만 묻는다 — 인쇄 중(대기열에 장이 있거나 넘기는 중)이면 스풀러가 포트를 쓰니 열지 않는다."""
+        """쉬고 있는 프린터의 포트만 묻는다 — 인쇄 중(대기열에 장이 있거나 넘기는 중)이면 스풀러가 포트를 쓰니 열지 않는다.
+        (장이 프린터 메모리로 다 넘어가 윈도우 대기열이 비면 '쉬는 중' 이다 — 용지가 없어 멈춘 엡손을 이때 읽는다)"""
         if not ports:
             return {}
         try:
             return self._usb_status(sorted(ports)) or {}
         except Exception as e:
-            logger.debug("USB 상태 바이트 조회 실패: %s", e)
+            usbport.warn_once(logger, ("watch-read", usbport._exc_text(e)), "USB 상태 바이트 조회 실패: %s",
+                              usbport._exc_text(e))
             return {}
+
+    def _read_diagnosis(self, ports):
+        try:
+            diag = self._usb_diagnose(sorted(ports)) or {}
+        except Exception as e:
+            usbport.warn_once(logger, ("watch-diag", usbport._exc_text(e)), "USB 진단 조회 실패: %s", usbport._exc_text(e))
+            diag = {"error": usbport._exc_text(e)}
+        return {"ports": diag.get("ports") or {}, "error": diag.get("error") or ""}
+
+    def _diagnosis_pending(self, rows, asked, in_use, presence):
+        """이번에 [USB 진단] 을 남길 [(프린터, USB 포트들)] — 쉬고 있고 그 포트를 이번에 묻는 프린터. 진단을 끈 시험이면 [].
+
+        USB 포트가 아니거나(네트워크 · 가상 프린터) 찾을 수 없는 프린터는 그 까닭을 한 번 남기고 끝낸다. 선이 빠졌거나 인쇄 중이면
+        까닭을 한 번 남기고, 쉬게 되면 그때 진단한다."""
+        if self._usb_diagnose is None:
+            return []
+        known = presence or {}
+        pending = []
+        for name, state, jobs, idle in rows:
+            if name in self._diagnosed:
+                continue
+            ports = _ports(state.get("port"))
+            usb_ports = [p for p in ports if p in known or _USB_PORT_RE.match(p)]
+            kind = state.get("state")
+            if kind == "unknown" and not ports:
+                continue   # 상태를 못 읽었다 — 다음에 다시
+            if kind == "missing":
+                self._diag_note(name, f"프린터를 찾을 수 없어 묻지 않음 ({state.get('detail', '')})", done=True)
+            elif not usb_ports:
+                self._diag_note(name, f"포트 {state.get('port') or '없음'} · USB 포트가 아니라 묻지 않음", done=True)
+            elif kind == "disconnected":
+                self._diag_note(name, f"포트 {', '.join(usb_ports)} · USB 선이 빠져 있어 묻지 않음 — 꽂으면 다시 봅니다")
+            elif idle and all(p in asked for p in usb_ports):
+                pending.append((name, usb_ports))
+            elif idle:
+                others = [n for n, st, j, i in rows if not i and n != name and set(_ports(st.get("port"))) & set(usb_ports)]
+                self._diag_note(name, f"포트 {', '.join(usb_ports)} · 같은 포트를 쓰는 '{', '.join(others) or '다른 프린터'}' 가 "
+                                      "인쇄 중이라 묻지 않음 (대기열이 비면 다시 봅니다)")
+            elif jobs is None:
+                self._diag_note(name, f"포트 {', '.join(usb_ports)} · 윈도우 대기열을 읽지 못해 묻지 않음")
+            else:
+                self._diag_note(name, f"포트 {', '.join(usb_ports)} · 인쇄 중이라 묻지 않음 — 대기열이 비면 다시 봅니다")
+        return pending
+
+    def _diag_note(self, name, text, done=False):
+        if self._diag_noted.get(name) != text:
+            logger.info("[USB 진단] %s: %s", name, text)
+            self._diag_noted[name] = text
+        if done:
+            self._diagnosed.add(name)
 
     def _update_usb(self, name, state, usb, asked=()):
         """이번에 읽은 바이트로 바꾸고(바뀌면 로그 한 줄) 지금 아는 값을 돌려준다. 이번에 묻지 않았으면(인쇄 중) 지난 값.

@@ -331,9 +331,16 @@ class UsbStatusTest(unittest.TestCase):
             raise OSError("kernel32")
         watch = printwatch.PrintWatch(lambda: ["P"], lambda: [], read_state=lambda n, p: USB_READY,
                                       read_jobs=lambda n: [], presence=lambda: {}, usb_status=broken)
-        r = watch.check_once()[0]
+        from app import usbport
+        usbport._warned.clear()
+        with self.assertLogs("app.printwatch", "DEBUG") as logs:
+            r = watch.check_once()[0]
+            watch.check_once()
         self.assertTrue(r["ok"])
         self.assertIsNone(r["usb_status"])
+        # 처음 한 번은 WARNING — [자세히 보기] 에 보인다 (1.0.2 는 debug 로만 남겨 현장 기록에 아무것도 없었다)
+        self.assertEqual([x.levelname for x in logs.records], ["WARNING", "DEBUG"])
+        self.assertIn("USB 상태 바이트 조회 실패: OSError: kernel32", logs.records[0].getMessage())
 
     def test_one_log_line_per_change(self):
         with self.assertLogs("app.printwatch", "INFO") as logs:
@@ -408,6 +415,92 @@ class UsbStatusTest(unittest.TestCase):
         self.assertEqual(p["problem"], printwatch.USB_PAPER_TEXT)
         self.assertFalse(got["ok"])
 
+
+
+class UsbDiagnosisTest(unittest.TestCase):
+    """[USB 진단] (1.0.3) — 서버를 켠 뒤 프린터마다 한 번, 용지 감지를 쓸 수 있는지 판단할 줄."""
+    PATH = "\\\\?\\USB#VID_04B8&PID_1331#5&2b&0&3#{28d78fad-5a12-11d1-ae5b-0000f803a8c2}"
+
+    def setUp(self):
+        self.state = {"state": "ready", "detail": "", "port": "USB006"}
+        self.jobs = []
+        self.diag = {"ports": {"USB006": {"path": self.PATH, "byte": 0x18, "error": "", "model": "EPSON L8050 Series"}},
+                     "error": ""}
+        self.calls = []
+
+        def diagnose(ports):
+            self.calls.append(("diag", list(ports)))
+            return self.diag
+
+        def status(ports):
+            self.calls.append(("status", list(ports)))
+            return {p: d["byte"] for p, d in self.diag["ports"].items() if p in ports}
+        self.watch = printwatch.PrintWatch(lambda: ["EPSON L8050 Series (2 복사)"], lambda: [],
+                                           read_state=lambda n, p: self.state, read_jobs=lambda n: list(self.jobs),
+                                           presence=lambda: {"USB006": True}, usb_status=status,
+                                           usb_diagnose=diagnose)
+
+    def lines(self, checks=1):
+        with self.assertLogs("app.printwatch", "INFO") as logs:
+            for _ in range(checks):
+                result = self.watch.check_once()[0]
+        self.last = result
+        return [line.split(":", 2)[2] for line in logs.output if "[USB 진단]" in line]
+
+    def test_found_and_read(self):
+        lines = self.lines(checks=2)
+        self.assertEqual(lines, ["[USB 진단] EPSON L8050 Series (2 복사): 포트 USB006 · USB 장치 찾음("
+                                 "\\\\?\\USB#VID_04B8&PID_1331#… · EPSON L8050 Series) · 상태 0x18 (용지 있음 · 선택됨 · 오류 아님)"])
+        self.assertEqual(self.calls, [("diag", ["USB006"]), ("status", ["USB006"])])   # 진단은 한 번, 그 뒤는 평소대로
+        self.assertEqual(self.last["usb_status"], 0x18)
+
+    def test_diagnosis_byte_is_used_for_paper(self):
+        """진단에서 읽은 바이트도 판정에 쓴다 — 엡손 L8050 실측: 용지 없이 인쇄하면 0x30 (용지 없음 + 오류)."""
+        self.diag["ports"]["USB006"]["byte"] = 0x30
+        self.lines()
+        self.assertEqual(self.last["problem"], printwatch.USB_PAPER_TEXT)
+
+    def test_open_failure_shows_windows_error(self):
+        self.diag["ports"]["USB006"].update(byte=None, error="상태 읽기 실패 — 열기 오류 5(액세스 거부)", model="")
+        self.assertTrue(self.lines()[0].endswith(
+            "포트 USB006 · USB 장치 찾음(\\\\?\\USB#VID_04B8&PID_1331#…) · 상태 읽기 실패 — 열기 오류 5(액세스 거부)"))
+
+    def test_device_not_found_and_lookup_failure(self):
+        self.diag = {"ports": {}, "error": ""}
+        self.assertTrue(self.lines()[0].endswith("포트 USB006 · USB 장치 못 찾음 (꽂힌 USB 인쇄 장치 가운데 이 포트가 없음)"))
+        self.setUp()
+        self.diag = {"ports": {}, "error": "8초 안에 끝나지 않음"}
+        self.assertTrue(self.lines()[0].endswith("포트 USB006 · 조회 실패 — 8초 안에 끝나지 않음"))
+
+    def test_waits_while_printing_then_diagnoses_when_idle(self):
+        """인쇄 중이면 포트를 열지 않고 까닭을 한 번 남긴다 — 장이 프린터로 다 넘어가 대기열이 비면 그때 진단한다."""
+        self.jobs = [job(1)]
+        lines = self.lines(checks=3)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("인쇄 중이라 묻지 않음", lines[0])
+        self.assertEqual(self.calls, [])
+        self.jobs = []
+        self.diag["ports"]["USB006"]["byte"] = 0x30
+        lines = self.lines()
+        self.assertIn("상태 0x30 (용지 없음 · 선택됨 · 오류)", lines[0])
+        self.assertEqual(self.last["problem"], printwatch.USB_PAPER_TEXT)
+
+    def test_non_usb_and_disconnected(self):
+        self.state = {"state": "ready", "detail": "", "port": "IP_192.168.0.10"}
+        self.assertEqual(self.lines(checks=2), ["[USB 진단] EPSON L8050 Series (2 복사): 포트 IP_192.168.0.10 · "
+                                                "USB 포트가 아니라 묻지 않음"])
+        self.setUp()
+        self.state = {"state": "disconnected", "detail": "연결 안 됨", "port": "USB006"}
+        self.assertIn("USB 선이 빠져 있어 묻지 않음", self.lines(checks=2)[0])
+        self.state = {"state": "ready", "detail": "", "port": "USB006"}
+        self.assertIn("상태 0x18", self.lines()[0])
+
+    def test_tests_with_a_fake_reader_do_not_diagnose(self):
+        watch = printwatch.PrintWatch(lambda: ["P"], lambda: [], read_state=lambda n, p: USB_READY,
+                                      read_jobs=lambda n: [], presence=lambda: {}, usb_status=lambda ports: {})
+        self.assertIsNone(watch._usb_diagnose)
+        from app import usbport
+        self.assertIs(printwatch.PrintWatch(lambda: [], lambda: [])._usb_diagnose, usbport.usb_port_diagnose)
 
 class StatusEndpointTest(unittest.TestCase):
     def test_status_has_site_network_and_printers(self):

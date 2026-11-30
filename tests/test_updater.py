@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
 
 from app import updater
@@ -317,10 +318,206 @@ class BootSwapTest(unittest.TestCase):
         self.assertEqual(u.snapshot()["ready"], "v9.0.0")
 
 
+class WindowTest(unittest.TestCase):
+    """밤 시간대 (update_window) — 자정 넘김 · 빈 값은 끔 · 틀린 글."""
+
+    def at(self, hhmm):
+        h, m = (int(v) for v in hhmm.split(":"))
+        return datetime(2026, 11, 30, h, m)
+
+    def test_default_is_ten_at_night_to_five_in_the_morning(self):
+        self.assertEqual(updater.DEFAULT_WINDOW, "22:00-05:00")
+        self.assertEqual(updater.window_of(Cfg()), (22 * 60, 5 * 60))             # 설정에 없으면 기본
+        self.assertEqual(updater.window_of(None), (22 * 60, 5 * 60))
+
+    def test_a_window_across_midnight(self):
+        w = updater.parse_window("22:00-05:00")
+        for inside in ("22:00", "23:59", "00:00", "03:30", "04:59"):
+            self.assertTrue(updater.in_window(w, self.at(inside)), inside)
+        for outside in ("05:00", "12:00", "21:59"):
+            self.assertFalse(updater.in_window(w, self.at(outside)), outside)
+
+    def test_a_window_inside_one_day(self):
+        w = updater.parse_window("01:30 ~ 04:00")
+        self.assertEqual(updater.format_window(w), "01:30-04:00")
+        self.assertTrue(updater.in_window(w, self.at("01:30")))
+        self.assertFalse(updater.in_window(w, self.at("04:00")))
+        self.assertFalse(updater.in_window(w, self.at("23:00")))
+
+    def test_empty_means_off(self):
+        for off in ("", "  ", "off", "끔"):
+            self.assertIsNone(updater.parse_window(off), off)
+            self.assertIsNone(updater.window_of(Cfg({updater.KEY_WINDOW: off})))
+        self.assertFalse(updater.in_window(None, self.at("23:00")))
+        self.assertEqual(updater.format_window(None), "")
+
+    def test_wrong_text_is_refused_and_means_off_in_the_config(self):
+        for bad in ("22-05", "25:00-05:00", "22:00", "22:00-22:00", "밤"):
+            with self.assertRaises(ValueError):
+                updater.parse_window(bad)
+        updater._warned_windows.clear()
+        with self.assertLogs("app.updater", "WARNING"):
+            self.assertIsNone(updater.window_of(Cfg({updater.KEY_WINDOW: "아무 때나"})))
+        with self.assertNoLogs("app.updater", "WARNING"):                         # 같은 글은 한 번만 경고
+            self.assertIsNone(updater.window_of(Cfg({updater.KEY_WINDOW: "아무 때나"})))
+
+    def test_when_text(self):
+        w = updater.parse_window("22:00-05:00")
+        self.assertEqual(updater.when_text(w, self.at("15:00")), "오늘 밤 22시 이후나 다음에 켤 때 바뀝니다")
+        self.assertEqual(updater.when_short(w, self.at("15:00")), "오늘 밤 22시 이후 바뀜")
+        self.assertIn("인쇄가 10분 없으면", updater.when_text(w, self.at("23:00")))
+        self.assertEqual(updater.when_text(None, self.at("15:00")), "다음에 켤 때 바뀝니다")
+        self.assertEqual(updater.when_text(updater.parse_window("01:30-04:00"), self.at("05:00")),
+                         "내일 새벽 1시 30분 이후나 다음에 켤 때 바뀝니다")
+
+
+class NightSwapTest(unittest.TestCase):
+    """밤에 저절로 바꾸기 — 시간대 안 · 받아 둔 판 · 빈 대기열 · 마지막 인쇄 뒤 10분이 모두 맞을 때만."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.exe = os.path.join(self.folder, "KogongjangPrinter.exe")
+        with open(self.exe, "wb") as f:
+            f.write(b"old")
+        self.idle, self.quiet, self.clock = True, None, datetime(2026, 11, 30, 23, 10)
+        self.quit = mock.Mock()
+        self.data = b"new exe"
+
+    def make(self, window=None):
+        cfg = Cfg({updater.KEY_REPO: "a/b"})
+        if window is not None:
+            cfg[updater.KEY_WINDOW] = window
+        u = updater.Updater(cfg, lambda: self.idle, self.quit, opener=opener_for(release("v9.0.0", self.data), self.data),
+                            exe=self.exe, enabled=True, print_quiet_for=lambda: self.quiet, now=lambda: self.clock)
+        return u
+
+    def swap(self, u):
+        from app import events
+        events.feed.clear()
+        with mock.patch.object(updater.subprocess, "Popen") as popen:
+            got = u.try_night_swap()
+        if popen.called:
+            os.remove(popen.call_args[0][0][2])
+        return got, popen, [line["text"] for line in events.feed.recent(5)]
+
+    def test_swaps_at_night_when_quiet_and_notes_it(self):
+        u = self.make()
+        u.check_once()
+        self.assertIn("밤 시간이라", u.status)                                     # 지금이 밤 — 곧 바뀐다
+        self.quiet = updater.QUIET_AFTER_PRINT + 1
+        with self.assertLogs("app.updater", "WARNING") as logs:
+            got, popen, lines = self.swap(u)
+        self.assertEqual(got, "v9.0.0")
+        popen.assert_called_once()
+        self.quit.assert_called_once()
+        self.assertIn("밤 시간이라 새 판 v9.0.0 으로 바꿉니다", lines[-1])           # [기록] 탭에 쉬운 줄
+        self.assertTrue(any("밤 시간(22:00-05:00)" in line for line in logs.output))
+        self.assertEqual(u.apply_problem(), "applying")
+
+    def test_no_print_since_start_counts_as_quiet(self):
+        u = self.make()
+        u.check_once()
+        with self.assertLogs("app.updater", "WARNING"):
+            self.assertEqual(self.swap(u)[0], "v9.0.0")
+
+    def test_not_outside_the_window(self):
+        self.clock = datetime(2026, 11, 30, 15, 0)
+        u = self.make()
+        u.check_once()
+        self.assertIn("오늘 밤 22시 이후나 다음에 켤 때 바뀝니다", u.status)
+        self.assertEqual(u.night_problem(), "outside")
+        got, popen, _ = self.swap(u)
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.clock = datetime(2026, 11, 30, 22, 30)                                 # 밤이 되면 화면 문구도 바뀐다
+        self.assertIn("밤 시간이라", u.snapshot()["status"])
+
+    def test_not_when_turned_off(self):
+        u = self.make(window="")
+        u.check_once()
+        self.assertIn("다음에 켤 때 바뀝니다", u.status)
+        self.assertEqual(u.night_problem(), "off")
+        self.assertIsNone(self.swap(u)[0])
+        self.quit.assert_not_called()
+
+    def test_not_while_printing_or_soon_after_a_print(self):
+        u = self.make()
+        u.check_once()
+        self.idle = False
+        self.assertEqual(u.night_problem(), "busy")
+        self.assertIsNone(self.swap(u)[0])
+        self.idle, self.quiet = True, updater.QUIET_AFTER_PRINT - 1
+        self.assertEqual(u.night_problem(), "recent_print")
+        got, popen, _ = self.swap(u)
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.quit.assert_not_called()
+
+    def test_gives_up_after_the_same_tries_as_at_boot(self):
+        """교체 스크립트가 계속 못 바꾸면(옛 판을 다시 켬) 밤새 몇 분마다 껐다 켜지 않는다 — 켤 때와 같은 횟수(BOOT_TRIES)."""
+        u = self.make()
+        u.check_once()
+        with self.assertLogs("app.updater", "WARNING"):
+            self.assertEqual(self.swap(u)[0], "v9.0.0")
+        self.assertEqual(updater.read_pending(self.exe)["boot_tries"], 1)
+        again = self.make()                                                         # 옛 판이 다시 켜졌다
+        again.load_ready()
+        updater.write_pending(self.exe, again.ready, updater.BOOT_TRIES)
+        self.assertEqual(again.night_problem(), "gave_up")
+        self.assertIsNone(self.swap(again)[0])
+
+    def test_not_when_the_try_count_cannot_be_written(self):
+        u = self.make()
+        u.check_once()
+        with mock.patch.object(updater, "write_pending", return_value=False), self.assertLogs("app.updater", "WARNING"):
+            got, popen, _ = self.swap(u)
+        self.assertIsNone(got)
+        popen.assert_not_called()
+
+    def test_not_without_a_ready_version(self):
+        u = self.make()
+        self.assertEqual(u.night_problem(), "no_update")
+        self.assertIsNone(self.swap(u)[0])
+
+    def test_a_changed_file_is_thrown_away_not_swapped(self):
+        u = self.make()
+        u.check_once()
+        with open(self.exe + ".download", "wb") as f:
+            f.write(b"bad")
+        with self.assertLogs("app.updater", "WARNING"):
+            got, popen, _ = self.swap(u)
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.assertIsNone(u.ready)
+        self.assertFalse(u._applying)
+
+    def test_the_loop_looks_again_every_few_minutes_and_swaps(self):
+        u = self.make()
+        u.check_once()
+        u.first_check, u.check_every, u.night_poll = 60.0, 60.0, 0.05
+        u.check_once = mock.Mock()
+        self.quiet = 0.0                                                            # 막 인쇄했다
+        with mock.patch.object(updater.subprocess, "Popen") as popen, self.assertLogs("app.updater", "WARNING"):
+            u.start()
+            try:
+                time.sleep(0.2)
+                popen.assert_not_called()
+                self.quiet = updater.QUIET_AFTER_PRINT                              # 10분이 지났다
+                deadline = time.monotonic() + 3
+                while not self.quit.called and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                u.stop()
+        self.quit.assert_called_once()
+        os.remove(popen.call_args[0][0][2])
+        u.check_once.assert_not_called()                                            # 새 판 확인은 그대로 1시간마다
+
+
 class ScheduleTest(unittest.TestCase):
-    def test_checks_every_hour_and_never_swaps_by_itself(self):
+    def test_checks_every_hour_and_swaps_only_at_night_by_itself(self):
         self.assertEqual(updater.CHECK_EVERY, 3600.0)
-        self.assertFalse(hasattr(updater.Updater, "apply_if_idle"))   # 낮에 저절로 바꾸던 것은 없다
+        self.assertFalse(hasattr(updater.Updater, "apply_if_idle"))   # 낮에 저절로 바꾸던 것은 없다 — 밤 시간대만
+        self.assertEqual((updater.QUIET_AFTER_PRINT, updater.NIGHT_POLL), (600.0, 300.0))
 
     def test_loop_first_check_then_every_interval_and_check_now_wakes_it(self):
         quit_app = mock.Mock()

@@ -2,6 +2,7 @@
 """자동 업데이트 — 공개 릴리스 저장소에 새 판 exe 를 올리면 키오스크 PC 가 받아 두었다가 켤 때 바꾼다 (2026-11-27, 1.0.2 에서 바뀜).
 
 1.0.2 부터 낮에는 저절로 바꾸지 않는다 — 손님이 있을 때 프로그램이 꺼졌다 켜지면 안 된다 (2026-11-30).
+PC 를 끄지 않고 계속 켜 두는 매장도 있어, 밤 시간대(기본 22:00~05:00, PC 시계)에 인쇄가 없으면 그때 바꾼다 (night_swap).
 
 1. 확인: 켜고 FIRST_CHECK 뒤 한 번, 그 뒤로 CHECK_EVERY(1시간) 마다 `GET api.github.com/repos/<저장소>/releases/latest`.
    이름이 'KogongjangPrinter' 로 시작하는 .exe 자산을 고르고, 없으면 'CoreDotPrinter' 로 시작하는 것 (1.0.1 까지의 이름).
@@ -10,11 +11,14 @@
    앱 화면의 [업데이트 확인] 은 기다리지 않고 바로 확인한다 (check_now).
 2. 받기: 실행 중인 exe 옆에 `.download` 로 받고 크기 · SHA256 이 GitHub 이 준 값(digest)과 같은지 본다. 다르면 버린다.
    지문이 없는 자산은 받지 않는다. 확인을 마친 판은 옆의 `.download.json`(태그 · 지문 · 크기)에 적어 두고 `ready` 로 든다.
-3. 바꾸는 때 — 둘뿐이다:
+3. 바꾸는 때 — 셋뿐이다:
    - 켤 때(apply_on_boot): 프로그램이 켜질 때 받아 둔 확인된 판이 있으면 키오스크 크롬을 열기 전에 바꾼다.
      지문을 다시 보고, 판 번호가 지금보다 높을 때만. `--after-update` 로 켜진 직후에는 하지 않는다(되풀이 방지).
      같은 판으로 BOOT_TRIES 번 바꾸지 못했으면 더 하지 않는다. 받아 둔 게 없으면 아무것도 기다리지 않는다.
      그래서 낮에 받아 둔 새 판은 다음 날 아침 PC 를 켤 때 들어간다.
+   - 밤 시간대(try_night_swap): 설정 `update_window`(기본 "22:00-05:00", 빈 값이면 끔 — 앱 화면 [고급 설정]) 안이고,
+     받아 둔 확인된 판이 있고, 인쇄 대기열이 비었고, 마지막 인쇄(받거나 끝난 때) 뒤 QUIET_AFTER_PRINT(10분)가 지났을 때.
+     뒤 스레드가 NIGHT_POLL(5분)마다 본다 — 새 판 확인은 그대로 1시간마다. 자정을 넘는 시간대도 된다.
    - 앱 화면의 [지금 v… 로 바꾸기] (apply_now): 인쇄 대기열이 비어 있을 때만.
 4. 바꾸기: 작은 교체 스크립트(.cmd, 1.0.1 의 것 그대로)를 숨긴 콘솔로 띄우고 이 프로그램을 끈다. 스크립트는 이 프로그램(과
    onefile 바깥 exe)이 끝나기를 기다렸다가 exe → .bak, .download → exe 로 바꾸고 `--after-update` 로 다시 켠다.
@@ -49,12 +53,17 @@ logger = logging.getLogger(__name__)
 UPDATE_REPO = "CoreDotToday/kogongjang-printer-v2"
 KEY_REPO = "update_repo"
 KEY_ENABLED = "auto_update"
+#: 밤에 저절로 바꾸는 시간대 "HH:MM-HH:MM" (PC 시계). 빈 값이면 끔 — 그때는 켤 때 · [지금 바꾸기] 로만 바뀐다
+KEY_WINDOW = "update_window"
+DEFAULT_WINDOW = "22:00-05:00"
+QUIET_AFTER_PRINT = 600.0  # 밤에 바꾸기 전, 마지막 인쇄 뒤 이만큼(10분) 조용해야 한다
+NIGHT_POLL = 300.0         # 밤에 바꿀 판이 있으면 이만큼(5분)마다 조건을 본다
 #: 릴리스 자산 이름 — 앞의 것부터 찾는다. 1.0.2 부터 KogongjangPrinter-<판>.exe, 1.0.1 까지 CoreDotPrinter-<판>.exe
 ASSET_PREFIXES = ("KogongjangPrinter", "CoreDotPrinter")
 ASSET_PREFIX = ASSET_PREFIXES[0]
 USER_AGENT = "KogongjangPrinter-updater"
 FIRST_CHECK = 120.0
-CHECK_EVERY = 3600.0       # 1.0.2: 3시간 → 1시간 (받아만 둔다 — 바꾸는 건 켤 때 · 화면 버튼)
+CHECK_EVERY = 3600.0       # 1.0.2: 3시간 → 1시간 (받아만 둔다 — 바꾸는 건 켤 때 · 밤 시간대 · 화면 버튼)
 BOOT_TRIES = 2             # 켤 때 같은 판으로 바꾸기를 이만큼 하고도 옛 판이면 그만둔다
 IDLE_WAIT = 30.0           # [지금 바꾸기] 뒤 인쇄 대기열이 비기를 기다리는 상한
 HTTP_TIMEOUT = 30
@@ -223,6 +232,104 @@ def enabled_for(config):
     return os.name == "nt" and frozen() and bool(repo_of(config)) and turned_on is not False
 
 
+# ---- 밤 시간대 (update_window) ------------------------------------------------------------------------
+_TIME_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*$")
+OFF_WORDS = ("", "off", "끔", "없음")
+
+
+def _minutes(text):
+    m = _TIME_RE.match(text or "")
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return hour * 60 + minute
+
+
+def parse_window(text):
+    """'22:00-05:00' → (1320, 300) — 하루 안의 분. 끔(빈 값 · 'off' · '끔') → None. 틀린 글 → ValueError.
+    시작과 끝이 같으면 틀린 것으로 본다 (하루 종일인지 끈 것인지 알 수 없다)."""
+    if text is None:
+        text = DEFAULT_WINDOW
+    if not isinstance(text, str):
+        raise ValueError("시간대는 글이어야 합니다 (예: 22:00-05:00)")
+    if text.strip().lower() in OFF_WORDS:
+        return None
+    parts = re.split(r"\s*[-~]\s*", text.strip())
+    if len(parts) != 2:
+        raise ValueError(f"시간대를 알아볼 수 없습니다: {text!r} (예: 22:00-05:00)")
+    start, end = _minutes(parts[0]), _minutes(parts[1])
+    if start is None or end is None:
+        raise ValueError(f"시각을 알아볼 수 없습니다: {text!r} (예: 22:00-05:00)")
+    if start == end:
+        raise ValueError(f"시작과 끝이 같습니다: {text!r}")
+    return start, end
+
+
+def format_window(window):
+    """(1320, 300) → '22:00-05:00', None → ''."""
+    if not window:
+        return ""
+    return "-".join(f"{m // 60:02d}:{m % 60:02d}" for m in window)
+
+
+_warned_windows = set()   # 틀린 시간대 글은 한 번만 경고한다 (화면이 2초마다 읽는다)
+
+
+def window_of(config):
+    """설정의 밤 시간대 (start, end) 또는 None (끔). 설정에 없으면 DEFAULT_WINDOW, 틀린 글이면 끔(경고)."""
+    value = config.get(KEY_WINDOW, None) if config else None
+    try:
+        return parse_window(value)
+    except ValueError as e:
+        if repr(value) not in _warned_windows:
+            _warned_windows.add(repr(value))
+            logger.warning("[업데이트] 설정 %s 가 틀려 밤에는 바꾸지 않습니다 — %s", KEY_WINDOW, e)
+        return None
+
+
+def in_window(window, now):
+    """now(datetime) 가 시간대 안인가 — 자정을 넘는 시간대(22:00-05:00)도. 끝 시각은 들지 않는다."""
+    if not window:
+        return False
+    start, end = window
+    minute = now.hour * 60 + now.minute
+    if start < end:
+        return start <= minute < end
+    return minute >= start or minute < end
+
+
+def _clock_words(minute):
+    hour, mins = divmod(minute, 60)
+    part = "밤 " if hour >= 18 else ("새벽 " if hour < 6 else "")
+    return f"{part}{hour}시" + (f" {mins}분" if mins else "")
+
+
+def when_text(window, now):
+    """받아 둔 판이 언제 바뀌는지 한마디 — 화면 업데이트 줄 · [기록] 에 쓴다."""
+    if not window:
+        return "다음에 켤 때 바뀝니다"
+    if in_window(window, now):
+        return "밤 시간이라 인쇄가 10분 없으면 바뀝니다 (또는 다음에 켤 때)"
+    return f"{_next_start(window, now)} 이후나 다음에 켤 때 바뀝니다"
+
+
+def _next_start(window, now):
+    start = window[0]
+    day = "오늘" if now.hour * 60 + now.minute < start else "내일"
+    return f"{day} {_clock_words(start)}"
+
+
+def when_short(window, now):
+    """화면 업데이트 줄에 붙일 짧은 말 — '오늘 밤 22시 이후 바뀜'."""
+    if not window:
+        return "켤 때 바뀜"
+    if in_window(window, now):
+        return "인쇄가 멈추면 곧 바뀜"
+    return f"{_next_start(window, now)} 이후 바뀜"
+
+
 # ---- 받아 둔 판 — exe 옆 `.download`(새 exe) + `.download.json`(태그 · 지문 · 크기 · 켤 때 바꾸려 한 횟수) -------------
 def download_path(exe):
     return exe + ".download"
@@ -339,17 +446,21 @@ def apply_on_boot(config, exe=None, argv=None, enabled=None):
 
 
 class Updater:
-    """뒤에서 새 판을 확인 · 받아 둔다. 바꾸는 건 켤 때(apply_on_boot)와 화면 버튼(apply_now)뿐이다."""
+    """뒤에서 새 판을 확인 · 받아 둔다. 바꾸는 건 켤 때(apply_on_boot) · 밤 시간대(try_night_swap) · 화면 버튼(apply_now)뿐이다."""
 
     def __init__(self, config, is_idle, quit_app, opener=urllib.request.urlopen, clock=time.monotonic,
-                 exe=None, enabled=None, wall=time.time):
-        """is_idle() → 지금 바꿔도 되는가(인쇄 대기열이 비었나). quit_app() → 이 프로그램을 끈다 (GUI 스레드에서 정리하고 닫기)."""
+                 exe=None, enabled=None, wall=time.time, print_quiet_for=None, now=datetime.now):
+        """is_idle() → 지금 바꿔도 되는가(인쇄 대기열이 비었나). quit_app() → 이 프로그램을 끈다 (GUI 스레드에서 정리하고 닫기).
+        print_quiet_for() → 마지막 인쇄(받거나 끝난 때) 뒤 지난 초, 켠 뒤 인쇄가 없었으면 None. now() → PC 시계 (밤 시간대)."""
         self.config = config
         self.is_idle = is_idle
         self.quit_app = quit_app
         self.opener = opener
         self.clock = clock
         self.wall = wall
+        self.print_quiet_for = print_quiet_for or (lambda: None)
+        self.now = now
+        self.night_poll = NIGHT_POLL
         self.exe = exe or exe_path()
         self._enabled = enabled
         self.first_check = FIRST_CHECK
@@ -359,6 +470,7 @@ class Updater:
         self.downloading = False
         self.checked_at = None     # 마지막으로 확인에 성공한 때 (ISO)
         self.status = ""           # 화면 · /status 에 보일 한 줄
+        self._status_ready = False  # status 가 '받아 두었습니다 — 언제 바뀝니다' 인가 (보일 때마다 '언제' 를 새로 쓴다)
         self._applying = False
         self._check_lock = threading.Lock()
         self._wake = threading.Event()
@@ -374,8 +486,29 @@ class Updater:
             return self._enabled
         return enabled_for(self.config)
 
+    def window(self):
+        """밤에 바꾸는 시간대 (start, end) 또는 None — 설정을 그때그때 읽는다 ([고급 설정] 에서 바꾸면 바로)."""
+        return window_of(self.config)
+
+    def when(self):
+        """받아 둔 판이 언제 바뀌는지 — '오늘 밤 22시 이후나 다음에 켤 때 바뀝니다'."""
+        return when_text(self.window(), self.now())
+
+    def when_short(self):
+        return when_short(self.window(), self.now())
+
+    def _set_ready_status(self, tag, verb="받았습니다"):
+        self.status = f"새 판 {tag} 을 {verb} — {self.when()}"
+        self._status_ready = True
+
+    def _set_status(self, text):
+        self.status = text
+        self._status_ready = False
+
     # -- /status 의 update 칸 --------------------------------------------------------
     def snapshot(self):
+        if self._status_ready and self.ready and not self._applying:
+            self._set_ready_status(self.ready["tag"], "받아 두었습니다")   # 낮에 받은 판도 밤이 되면 '언제' 가 바뀐다
         status = self.status or ("" if self.enabled() else "자동 업데이트 꺼짐")
         return {"version": VERSION, "latest": self.latest, "ready": (self.ready or {}).get("tag"),
                 "downloading": bool(self.downloading), "status": status, "checked_at": self.checked_at}
@@ -389,7 +522,7 @@ class Updater:
             got = None
         if got:
             self.ready = got
-            self.status = f"새 판 {got['tag']} 을 받아 두었습니다 — 다음에 켤 때 바꿉니다"
+            self._set_ready_status(got["tag"], "받아 두었습니다")
         return got
 
     def check_once(self):
@@ -407,14 +540,14 @@ class Updater:
         try:
             rel = fetch_latest(self.repo(), self.opener)
         except Exception as e:
-            self.status = f"업데이트 확인 실패: {e}"
+            self._set_status(f"업데이트 확인 실패: {e}")
             logger.warning("[업데이트] 새 판을 확인하지 못했습니다: %s", e)
             return None
         self.checked_at = _now_iso(self.wall)
         self.latest = rel.get("tag_name") or None
         asset = pick_asset(rel)
         if asset is None or not is_newer(asset["tag"]):
-            self.status = f"최신 판입니다 (v{VERSION})"
+            self._set_status(f"최신 판입니다 (v{VERSION})")
             return None
         dest = download_path(self.exe)
         fresh = not matches(dest, asset["size"], asset["sha256"])
@@ -426,12 +559,12 @@ class Updater:
             except OSError:
                 pass
             self.downloading = True
-            self.status = f"새 판 {asset['tag']} 을 받는 중입니다"
+            self._set_status(f"새 판 {asset['tag']} 을 받는 중입니다")
             logger.warning("[업데이트] %s", self.status)
         try:
             download(asset, dest, self.opener)
         except Exception as e:
-            self.status = f"새 판({asset['tag']})을 받지 못했습니다: {e}"
+            self._set_status(f"새 판({asset['tag']})을 받지 못했습니다: {e}")
             logger.warning("[업데이트] %s", self.status)
             return None
         finally:
@@ -440,16 +573,16 @@ class Updater:
         if not (prev and prev["tag"] == asset["tag"] and prev["sha256"].lower() == asset["sha256"]):
             write_pending(self.exe, asset)
         self.ready = {**asset, "path": dest}
-        self.status = f"새 판 {asset['tag']} 을 받았습니다 — 다음에 켤 때 바꿉니다"
+        self._set_ready_status(asset["tag"])
         if fresh:
             logger.warning("[업데이트] %s (지금 바꾸려면 화면의 [지금 바꾸기])", self.status)
-            events.note(events.update_downloaded(asset["tag"]))
+            events.note(events.update_downloaded(asset["tag"], self.when()))
         return self.ready
 
     def check_now(self):
         """[업데이트 확인] — 한 시간을 기다리지 않고 바로 (뒤 스레드가 한다). 꺼져 있으면 False."""
         if not self.enabled():
-            self.status = "자동 업데이트 꺼짐"
+            self._set_status("자동 업데이트 꺼짐")
             return False
         self.start()
         self._wake.set()
@@ -475,36 +608,77 @@ class Updater:
         if problem:
             return problem
         self._applying = True
-        self.status = f"{self.ready['tag']} 로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다"
+        self._set_status(f"{self.ready['tag']} 로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다")
         self._apply_thread = threading.Thread(target=self._swap, args=(dict(self.ready), wait),
                                               daemon=True, name="update-apply")
         self._apply_thread.start()
         return None
 
-    def _swap(self, ready, wait):
+    # -- 밤 시간대에 저절로 바꾸기 ------------------------------------------------------
+    def night_problem(self):
+        """밤에 지금 바꿀 수 없는 까닭 — 'off'(시간대 끔) · 'outside'(시간대 밖) · 'recent_print'(마지막 인쇄 뒤 10분이 안 됨) ·
+        'gave_up'(이 판으로 BOOT_TRIES 번 바꾸려 했는데 아직 옛 판) 또는 apply_problem 의 것. 바꿀 수 있으면 None."""
+        window = self.window()
+        if not window:
+            return "off"
+        if not in_window(window, self.now()):
+            return "outside"
+        problem = self.apply_problem()
+        if problem:
+            return problem
+        quiet = self.print_quiet_for()
+        if quiet is not None and quiet < QUIET_AFTER_PRINT:
+            return "recent_print"
+        if self._tries() >= BOOT_TRIES:
+            return "gave_up"
+        return None
+
+    def _tries(self):
+        meta = read_pending(self.exe)
+        return int(meta.get("boot_tries") or 0) if meta and meta["tag"] == self.ready["tag"] else 0
+
+    def try_night_swap(self):
+        """밤 시간대 · 받아 둔 판 · 빈 대기열 · 마지막 인쇄 뒤 10분 — 모두 맞으면 바꾼다 (이 스레드에서, 교체 스크립트를 띄우고
+        quit_app). 바꾸기 시작했으면 그 판의 태그, 아니면 None."""
+        if not self.enabled() or self.night_problem():
+            return None
+        ready = dict(self.ready)
+        # 켤 때와 같은 횟수를 센다 — 교체 스크립트가 계속 못 바꾸면(옛 판을 다시 켬) 밤새 몇 분마다 껐다 켜지 않게
+        if not write_pending(self.exe, ready, self._tries() + 1):
+            logger.warning("[업데이트] 바꾸려 한 횟수를 남기지 못해 밤에 %s 로 바꾸지 않습니다", ready["tag"])
+            return None
+        self._applying = True
+        self._set_status(f"밤 시간이라 {ready['tag']} 로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다")
+        logger.warning("[업데이트] 밤 시간(%s)이라 받아 둔 %s 로 바꿉니다", format_window(self.window()), ready["tag"])
+        return ready["tag"] if self._swap(ready, 0, night=True) else None
+
+    def _swap(self, ready, wait, night=False):
+        """기다렸다가(wait 초까지) 지문을 다시 보고 교체 스크립트를 띄운 뒤 quit_app(). 띄웠으면 True."""
         launched = False
         try:
             deadline = self.clock() + wait
             while not self.is_idle() and self.clock() < deadline:
                 time.sleep(0.5)
             if not self.is_idle():
-                self.status = "인쇄 중이라 바꾸지 않았습니다 — 인쇄가 끝난 뒤 다시 누르세요"
-                return
+                self._set_status("인쇄 중이라 바꾸지 않았습니다 — 인쇄가 끝난 뒤 다시 누르세요")
+                return False
             if not matches(ready["path"], int(ready.get("size") or 0), ready["sha256"].lower()):
-                self.status = f"받아 둔 {ready['tag']} 의 지문이 맞지 않아 버렸습니다 — 다시 받습니다"
+                self._set_status(f"받아 둔 {ready['tag']} 의 지문이 맞지 않아 버렸습니다 — 다시 받습니다")
                 logger.warning("[업데이트] %s", self.status)
                 discard_pending(self.exe)
                 self.ready = None
                 self._wake.set()
-                return
+                return False
             launch_swap(self.exe, ready["path"])
             launched = True
             logger.warning("[업데이트] %s 로 바꾸려고 프로그램을 다시 켭니다", ready["tag"])
-            events.note(events.update_swapping(ready["tag"]))
+            events.note(events.update_night(ready["tag"]) if night else events.update_swapping(ready["tag"]))
             self.quit_app()
+            return True
         except Exception as e:
-            self.status = f"바꾸지 못했습니다: {e}"
+            self._set_status(f"바꾸지 못했습니다: {e}")
             logger.exception("[업데이트] 바꾸지 못했습니다")
+            return launched
         finally:
             if not launched:
                 self._applying = False
@@ -521,32 +695,43 @@ class Updater:
         self._wake.set()
 
     def _loop(self):
-        """켜고 first_check 뒤 한 번, 그 뒤로 check_every 마다. check_now 가 깨우면 바로. 바꾸지는 않는다."""
+        """새 판 확인은 켜고 first_check 뒤 한 번, 그 뒤로 check_every 마다 (check_now 가 깨우면 바로).
+        받아 둔 판이 있고 밤 시간대가 켜져 있으면 night_poll 마다 깨어 밤에 바꿀 수 있는지 본다 (try_night_swap)."""
         try:
             self.load_ready()
         except Exception:
             logger.exception("[업데이트] 받아 둔 판을 읽지 못했습니다")
-        timeout = self.first_check
+        next_check = self.clock() + self.first_check
         while not self._stop.is_set():
-            self._wake.wait(timeout)
+            wait = max(0.0, next_check - self.clock())
+            if self.ready and self.window():
+                wait = min(wait, self.night_poll)
+            woke = self._wake.wait(wait)
             if self._stop.is_set():
                 return
-            self._wake.clear()
+            if woke:
+                self._wake.clear()
+            if woke or self.clock() >= next_check:
+                try:
+                    self.check_once()
+                except Exception:
+                    logger.exception("[업데이트] 새 판을 확인하지 못했습니다")
+                next_check = self.clock() + self.check_every
             try:
-                self.check_once()
+                if self.try_night_swap():
+                    return   # 이 프로그램은 곧 꺼진다
             except Exception:
-                logger.exception("[업데이트] 새 판을 확인하지 못했습니다")
-            timeout = self.check_every
+                logger.exception("[업데이트] 밤에 바꾸지 못했습니다")
 
 
-def summary(snap, enabled=True):
-    """화면에 보일 한 줄 — 지금 판 · 새 판 · 받는 중. snap 은 Updater.snapshot()."""
+def summary(snap, enabled=True, when=""):
+    """화면에 보일 한 줄 — 지금 판 · 새 판 · 받는 중. snap 은 Updater.snapshot(), when 은 Updater.when_short()."""
     base = f"v{snap.get('version') or VERSION}"
     latest, ready = snap.get("latest"), snap.get("ready")
     if snap.get("downloading"):
         return f"{base} · 새 판 {latest or ''} 받는 중".replace("  ", " ")
     if ready:
-        return f"{base} · 새 판 {ready} 받아 둠"
+        return f"{base} · 새 판 {ready} 받아 둠" + (f" — {when}" if when else "")
     if not enabled:
         return f"{base} · 자동 업데이트 꺼짐"
     if snap.get("checked_at"):

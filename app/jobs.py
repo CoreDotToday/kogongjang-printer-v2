@@ -39,6 +39,7 @@ class PrintJobQueue:
         self._thread = None
         self._printing_since = {}    # job_id -> 윈도우로 넘기기 시작한 때 (monotonic) — 막힘 확인(app/printwatch.py)
         self._on_done = {}           # job_id -> 끝났을 때 부를 것 (status) — 인쇄 장수 세기(app/printcount.py)
+        self._last_activity = None   # 마지막으로 장을 받거나 끝낸 때 (monotonic) — 밤 업데이트가 '10분 조용한가' 를 본다
 
     def start(self):
         """워커 스레드 기동 (여러 번 호출해도 안전)."""
@@ -61,6 +62,7 @@ class PrintJobQueue:
             queued = sum(1 for j in self._jobs.values() if j["status"] == QUEUED)
             if queued >= self._max_queued:
                 raise QueueFull(f"인쇄 대기열이 가득 찼습니다 (대기 {queued}건). 잠시 후 다시 시도하세요.")
+            self._last_activity = time.monotonic()
             self._jobs[job_id] = {
                 "id": job_id,
                 "status": QUEUED,
@@ -85,6 +87,12 @@ class PrintJobQueue:
         """아직 끝나지 않은 장(기다림 · 넘기는 중) 수 — 0 이면 지금 프로그램을 다시 켜도 손님 인쇄가 끊기지 않는다."""
         with self._lock:
             return sum(1 for j in self._jobs.values() if j["status"] in (QUEUED, PRINTING))
+
+    def quiet_for(self):
+        """마지막으로 장을 받거나 끝낸 뒤 지난 초 — 켠 뒤 한 장도 없었으면 None."""
+        with self._lock:
+            last = self._last_activity
+        return None if last is None else max(0.0, time.monotonic() - last)
 
     def wait_idle(self, timeout, poll=0.1):
         """끝나지 않은 장이 없을 때까지 기다린다 (최대 timeout 초). 비었으면 True.
@@ -132,6 +140,7 @@ class PrintJobQueue:
                 if win_job is not None:
                     job["win_job"] = win_job   # 윈도우 인쇄 작업 ID — 윈도우 대기열에서 그 장을 찾는 데 쓴다
             if status in (DONE, ERROR):
+                self._last_activity = time.monotonic()
                 self._trim_locked()
                 on_done = self._on_done.pop(job_id, None)
         if on_done is not None:

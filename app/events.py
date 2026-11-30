@@ -6,7 +6,8 @@
     15:29  증서 1장을 받았습니다 (EPSON L8050 Series)
     15:31  용지가 없습니다 (EPSON L8050 Series)          ← 빨강
     15:35  다시 정상입니다 (EPSON L8050 Series)           ← 초록
-    16:02  새 판 v1.0.3 을 받았습니다 — 다음에 켤 때 바뀝니다
+    16:02  새 판 v1.0.3 을 받았습니다 — 오늘 밤 22시 이후나 다음에 켤 때 바뀝니다
+    23:10  밤 시간이라 새 판 v1.0.3 으로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다
 
 기술 기록(USB 상태 바이트 · 경로 · 오류 코드 · 작업 번호)은 지금처럼 logger → server.log · [자세히 보기] 에만 남는다.
 여기는 메모리에 최근 MAX_LINES 줄만 들고 있는다 (다시 켜면 비어 있다). 어느 스레드에서 불러도 된다.
@@ -219,12 +220,18 @@ def network_changed(before, after):
 
 
 # ---- 업데이트 ---------------------------------------------------------------------------------
-def update_downloaded(tag):
-    return f"새 판 {tag} 을 받았습니다 — 다음에 켤 때 바뀝니다", INFO
+def update_downloaded(tag, when="다음에 켤 때 바뀝니다"):
+    """when — 언제 바뀌는지 (app/updater.py when_text: '오늘 밤 22시 이후나 다음에 켤 때 바뀝니다')."""
+    return f"새 판 {tag} 을 받았습니다 — {when}", INFO
 
 
 def update_swapping(tag):
     return f"새 판 {tag} 로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다", WARN
+
+
+def update_night(tag):
+    """밤 시간대 · 인쇄 없음 — 저절로 바꿀 때."""
+    return f"밤 시간이라 새 판 {tag} 으로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다", WARN
 
 
 def update_applied(version):

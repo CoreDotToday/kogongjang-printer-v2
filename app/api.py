@@ -378,8 +378,13 @@ def _finished(printer):
 
 
 def print_idle():
-    """지금 이 프로그램을 다시 켜도 되는가 — 인쇄 대기열(기다림 · 넘기는 중)이 비었다. 화면의 [지금 바꾸기] 가 본다 (app/updater.py)."""
+    """지금 이 프로그램을 다시 켜도 되는가 — 인쇄 대기열(기다림 · 넘기는 중)이 비었다. 화면의 [지금 바꾸기] · 밤 업데이트가 본다 (app/updater.py)."""
     return not jobs.active()
+
+
+def print_quiet_for():
+    """마지막 인쇄(받거나 끝난 때) 뒤 지난 초, 켠 뒤 인쇄가 없었으면 None — 밤 업데이트는 10분 조용해야 바꾼다."""
+    return jobs.quiet_for()
 
 
 def _printed_get(key):

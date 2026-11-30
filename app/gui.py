@@ -17,7 +17,7 @@ import customtkinter as ctk
 from . import APP_COPYRIGHT, APP_DIR_NAME, APP_NAME, APP_NAME_EN, DEFAULT_PORT, HELP_URL, PORT_MAX, PORT_MIN, VERSION
 from . import aliases, autostart, cleanup, devmode, diag, events, infopage, network, place, updater
 from . import kiosk, theme, touch
-from .api import jobs, print_idle, set_selected_printer, start_monitors, watch
+from .api import jobs, print_idle, print_quiet_for, set_selected_printer, start_monitors, watch
 from .changelog import CHANGELOG, parse_change
 from .config import allow_external, bind_host, get_config
 from .netutil import get_local_ip
@@ -162,6 +162,7 @@ class PrinterAPILauncher:
         self.allow_external_var = tk.BooleanVar(value=False)
         self.allow_remote_control_var = tk.BooleanVar(value=False)
         self.site_var = tk.StringVar()             # 지점 이름 (app/place.py)
+        self.update_window_var = tk.StringVar()    # 밤에 저절로 바꾸는 시간대 (app/updater.py update_window)
 
         # 프린터 관련 변수
         self.available_printers = []
@@ -205,18 +206,21 @@ class PrinterAPILauncher:
         jobs.start()
         start_monitors()
 
-        # 자동 업데이트 — 새 판을 1시간마다 확인해 받아 둔다. 바꾸는 건 켤 때(printer_server.py → updater.apply_on_boot)와
-        # [지금 바꾸기] 뿐이다 — 낮에 손님이 있을 때 저절로 꺼졌다 켜지지 않게 (1.0.2, app/updater.py).
-        # 업데이트 스레드는 끄라고만 알리고(_quit_for_update), 실제로 닫는 건 GUI 스레드(update_log)가 한다
+        # 자동 업데이트 — 새 판을 1시간마다 확인해 받아 둔다. 바꾸는 건 켤 때(printer_server.py → updater.apply_on_boot),
+        # 밤 시간대(기본 22~05시, 인쇄가 10분 없을 때)와 [지금 바꾸기] 뿐이다 — 낮에 손님이 있을 때 저절로 꺼졌다 켜지지 않게
+        # (1.0.2, app/updater.py). 업데이트 스레드는 끄라고만 알리고(_quit_for_update), 실제로 닫는 건 GUI 스레드(update_log)가 한다
         self._quit_for_update = False
         self.updater = updater.Updater(self.config, print_idle,
-                                       lambda: setattr(self, "_quit_for_update", True))
+                                       lambda: setattr(self, "_quit_for_update", True),
+                                       print_quiet_for=print_quiet_for)
         self.updater.start()
         from . import api as _api_module   # /status 에 업데이트 상태를 싣게
         _api_module.update_status_source = self.updater
         if self.updater.enabled():
+            night = updater.format_window(self.updater.window())
+            when = f"밤 {night} 사이 인쇄가 없을 때나 다음에 켤 때" if night else "다음에 켤 때"
             self._append_log(f"자동 업데이트 켜짐 — {self.updater.repo()} 의 새 판을 1시간마다 확인해 받아 두고, "
-                             f"다음에 켤 때 바꿉니다 (지금 바꾸려면 [지금 바꾸기])\n")
+                             f"{when} 바꿉니다 (지금 바꾸려면 [지금 바꾸기])\n")
         elif updater.frozen() and not self.updater.repo():
             self._append_log("자동 업데이트 꺼짐 — 새 판을 올릴 저장소가 정해지지 않았습니다\n")
         if updater.AFTER_UPDATE_ARG in sys.argv:
@@ -388,7 +392,7 @@ class PrinterAPILauncher:
         self.version_inline.bind("<Button-1>", lambda e: self._show_changelog())
         Tooltip(self.version_inline, self._update_tip)
 
-        # 업데이트 버튼 — 낮에는 저절로 바꾸지 않는다. 받아 둔 새 판은 켤 때 바뀌고, 지금 바꾸려면 [지금 v… 로 바꾸기]
+        # 업데이트 버튼 — 낮에는 저절로 바꾸지 않는다. 받아 둔 새 판은 밤(인쇄 없을 때) · 켤 때 바뀌고, 지금 바꾸려면 [지금 v… 로 바꾸기]
         update_frame = ctk.CTkFrame(info_frame, fg_color="transparent")
         update_frame.pack(side='right')
         self.update_check_button = ctk.CTkButton(
@@ -635,7 +639,7 @@ class PrinterAPILauncher:
             toggle_row, text="", command=self._toggle_advanced,
             font=ctk.CTkFont(family="맑은 고딕", size=12, weight="bold"), width=130, height=28, **theme.QUIET)
         self.advanced_button.pack(side='left')
-        ctk.CTkLabel(toggle_row, text="포트 · 외부 접속 · 원격 제어 · 확대율 · 시작 옵션", font=small,
+        ctk.CTkLabel(toggle_row, text="포트 · 외부 접속 · 원격 제어 · 업데이트 시간 · 확대율 · 시작 옵션", font=small,
                      text_color=theme.MUTE).pack(side='left', padx=(10, 0))
 
         adv = self.advanced_frame = theme.section(ctk, parent)
@@ -673,6 +677,24 @@ class PrinterAPILauncher:
             font=font
         )
         self.allow_remote_control_check.pack(anchor='w', padx=15, pady=(2, 6))
+
+        # 업데이트 시간 — 받아 둔 새 판을 밤에 저절로 바꾸는 시간대 (PC 시계). 비우면 끔 — 켤 때 · [지금 바꾸기] 로만 (1.0.2)
+        ctk.CTkLabel(adv, text="업데이트", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"),
+                     text_color=theme.PURPLE).pack(anchor='w', padx=14, pady=(6, 2))
+        window_frame = ctk.CTkFrame(adv, fg_color="transparent")
+        window_frame.pack(fill='x', padx=10, pady=(0, 2))
+        ctk.CTkLabel(window_frame, text="밤에 바꾸는 시간:", font=font).pack(side='left', padx=5)
+        self.update_window_entry = ctk.CTkEntry(
+            window_frame, textvariable=self.update_window_var, placeholder_text="비우면 끔", font=font, width=120)
+        self.update_window_entry.pack(side='left', padx=2)
+        ctk.CTkButton(
+            window_frame, text="저장", command=self._save_update_window, font=font, width=60,
+            **theme.SECONDARY
+        ).pack(side='left', padx=2)
+        ctk.CTkLabel(
+            adv, text=f"받아 둔 새 판을 이 시간에 인쇄가 10분 없으면 바꿉니다 (PC 시계, 기본 {updater.DEFAULT_WINDOW}). "
+                      "비우면 밤에는 바꾸지 않고 켤 때 · [지금 바꾸기] 로만 바뀝니다.",
+            font=small, text_color=theme.MUTE, wraplength=560, justify='left').pack(fill='x', padx=15, pady=(0, 6), anchor='w')
 
         # 키오스크 크롬 — 확대율 · 시작 옵션 · 로컬 네트워크 안내
         ctk.CTkLabel(adv, text="키오스크 크롬", font=ctk.CTkFont(family="맑은 고딕", size=13, weight="bold"),
@@ -1042,6 +1064,21 @@ class PrinterAPILauncher:
         self._append_log(f"원격 제어(/shutdown, /close-kiosk) {state}\n")
         events.note(events.settings_saved(f"원격 제어 {'허용' if allow else '막음'}"))
 
+    def _save_update_window(self):
+        """[고급 설정] 의 업데이트 시간 저장 — 빈 칸이면 끔. 뒤 스레드가 설정을 그때그때 읽으므로 바로 적용된다."""
+        raw = self.update_window_var.get().strip()
+        try:
+            window = updater.parse_window(raw)
+        except ValueError as e:
+            messagebox.showwarning("업데이트 시간", f"{e}\n\n예: 22:00-05:00 (비우면 밤에는 바꾸지 않습니다)")
+            self.update_window_var.set(updater.format_window(updater.window_of(self.config)))
+            return
+        text = updater.format_window(window)
+        self.config.set(updater.KEY_WINDOW, text)
+        self.update_window_var.set(text)
+        self._append_log(f"밤 업데이트 시간: {text or '끔 — 켤 때 · [지금 바꾸기] 로만 바꿉니다'}\n")
+        events.note(events.settings_saved(f"밤 업데이트 시간 {text}" if text else "밤 업데이트 끔"))
+
     def _apply_saved_settings(self):
         """비프린터 설정(포트·외부접속·키오스크)을 복원. setup_ui 직후 동기 호출."""
         # 설정은 exe 가 어디 있든 %LOCALAPPDATA%\KogongjangPrinter 에 (app/config.py fixed_config_path) — 이번에 예전 자리에서
@@ -1072,6 +1109,7 @@ class PrinterAPILauncher:
         # 외부 접속 허용·원격 제어 상태 복원
         self.allow_external_var.set(allow_external(self.config))
         self.allow_remote_control_var.set(bool(self.config.get("allow_remote_control", False)))
+        self.update_window_var.set(updater.format_window(updater.window_of(self.config)))
 
         # 키오스크 설정 로드
         self._saved_urls = self.config.get("saved_urls", [])
@@ -1807,7 +1845,9 @@ class PrinterAPILauncher:
             lines.append(snap["status"])
         if snap["checked_at"]:
             lines.append(f"마지막 확인 {snap['checked_at'][:16].replace('T', ' ')}")
-        lines.append("받아 둔 새 판은 PC(프로그램)를 켤 때 바뀝니다. 클릭하면 바뀐 점")
+        night = updater.format_window(self.updater.window())
+        lines.append(f"받아 둔 새 판은 밤({night}) 인쇄가 없을 때나 PC(프로그램)를 켤 때 바뀝니다. 클릭하면 바뀐 점" if night
+                     else "받아 둔 새 판은 PC(프로그램)를 켤 때 바뀝니다 (밤 업데이트 끔). 클릭하면 바뀐 점")
         return "\n".join(lines)
 
     def _refresh_update_ui(self):
@@ -1817,7 +1857,8 @@ class PrinterAPILauncher:
         u = getattr(self, "updater", None)
         if u is not None:
             snap = u.snapshot()
-            self.version_inline.configure(text=f"  ·  {updater.summary(snap, u.enabled())}",
+            when = u.when_short() if snap["ready"] else ""
+            self.version_inline.configure(text=f"  ·  {updater.summary(snap, u.enabled(), when)}",
                                           text_color=theme.WARN if snap["ready"] else theme.PURPLE)
             want = bool(snap["ready"]) and not snap["downloading"]
             if want:

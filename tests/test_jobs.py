@@ -27,6 +27,19 @@ class PrintJobQueueTest(unittest.TestCase):
             if os.path.exists(path):
                 os.remove(path)
 
+    def test_quiet_for_counts_from_the_last_received_or_finished_page(self):
+        """밤 업데이트는 마지막 인쇄 뒤 10분을 본다 — 켠 뒤 한 장도 없으면 None, 받을 때 · 끝날 때 새로 센다."""
+        q = PrintJobQueue(print_func=lambda path, printer, doc_name: None)
+        self.assertIsNone(q.quiet_for())
+        path = make_temp_file()
+        q.submit(path, "P1")
+        self.assertLess(q.quiet_for(), 1.0)
+        q._last_activity -= 100
+        q._process(*q._queue.get_nowait())
+        self.assertLess(q.quiet_for(), 1.0)
+        q._last_activity -= 700
+        self.assertGreaterEqual(q.quiet_for(), 700)
+
     def test_unknown_job_returns_none(self):
         q = PrintJobQueue(print_func=lambda path, printer, doc_name: None)
         self.assertIsNone(q.get_job("nope"))

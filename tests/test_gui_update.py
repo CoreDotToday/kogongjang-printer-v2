@@ -71,5 +71,38 @@ class ApplyButtonTest(unittest.TestCase):
         w._append_log.assert_called_once()
 
 
+class NightWindowSettingTest(unittest.TestCase):
+    """[고급 설정] → 업데이트 → 밤에 바꾸는 시간 — 저장하면 설정 update_window, 비우면 끔, 틀리면 알리고 그대로."""
+
+    def window(self, text, saved=None):
+        cfg = {} if saved is None else {gui.updater.KEY_WINDOW: saved}
+        config = mock.Mock()
+        config.get.side_effect = lambda k, d=None: cfg.get(k, d)
+        config.set.side_effect = cfg.__setitem__
+        var = mock.Mock()
+        var.get.return_value = text
+        return SimpleNamespace(config=config, update_window_var=var, _append_log=mock.Mock()), cfg
+
+    def test_saves_a_normalised_window(self):
+        w, cfg = self.window(" 1:00 ~ 05:30 ")
+        gui.PrinterAPILauncher._save_update_window(w)
+        self.assertEqual(cfg[gui.updater.KEY_WINDOW], "01:00-05:30")
+        w.update_window_var.set.assert_called_with("01:00-05:30")
+
+    def test_empty_turns_it_off(self):
+        w, cfg = self.window("")
+        gui.PrinterAPILauncher._save_update_window(w)
+        self.assertEqual(cfg[gui.updater.KEY_WINDOW], "")
+        self.assertIn("끔", w._append_log.call_args[0][0])
+
+    def test_wrong_text_is_refused_and_the_saved_value_comes_back(self):
+        w, cfg = self.window("밤에", saved="23:00-04:00")
+        with mock.patch.object(gui.messagebox, "showwarning") as warn:
+            gui.PrinterAPILauncher._save_update_window(w)
+        warn.assert_called_once()
+        self.assertEqual(cfg[gui.updater.KEY_WINDOW], "23:00-04:00")
+        w.update_window_var.set.assert_called_with("23:00-04:00")
+
+
 if __name__ == "__main__":
     unittest.main()

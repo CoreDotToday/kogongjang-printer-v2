@@ -78,6 +78,10 @@ class PlainWordsTest(unittest.TestCase):
     def test_update_lines(self):
         self.assertEqual(events.update_downloaded("v1.0.3")[0], "새 판 v1.0.3 을 받았습니다 — 다음에 켤 때 바뀝니다")
         self.assertEqual(events.update_swapping("v1.0.3")[1], events.WARN)
+        self.assertEqual(events.update_downloaded("v1.0.3", "오늘 밤 22시 이후나 다음에 켤 때 바뀝니다")[0],
+                         "새 판 v1.0.3 을 받았습니다 — 오늘 밤 22시 이후나 다음에 켤 때 바뀝니다")
+        self.assertEqual(events.update_night("v1.0.3"),
+                         ("밤 시간이라 새 판 v1.0.3 으로 바꿉니다 — 프로그램이 잠깐 꺼졌다 켜집니다", events.WARN))
         self.assertEqual(events.update_applied("1.0.3")[1], events.OK)
 
 

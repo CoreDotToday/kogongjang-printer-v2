@@ -131,6 +131,12 @@ class LiveQueueTest(unittest.TestCase):
             listed.assert_not_called()
         self.assertEqual(livequeue._said, {})
 
+    def test_a_failing_note_does_not_undo_the_swap(self):
+        """[프린터 대신] 기록을 못 남겨도(로그 · 기록 탭 오류) 인쇄 경로는 해석한 대기열로 간다."""
+        with mock.patch.object(livequeue.os, "name", "nt"), \
+                mock.patch.object(livequeue, "_note", side_effect=RuntimeError("기록 실패")):
+            self.assertEqual(livequeue.live_queue(EPSON, (), SITE_PRESENCE, SITE), EPSON_2)
+
     def test_when_the_stand_in_is_unplugged_too_it_goes_back_quietly(self):
         with mock.patch.object(livequeue.os, "name", "nt"), mock.patch.object(events, "note"):
             with self.assertLogs("app.livequeue", "INFO") as logs:

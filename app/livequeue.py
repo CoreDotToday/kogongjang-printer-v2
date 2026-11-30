@@ -101,7 +101,10 @@ def live_queue(name, taken=(), presence=None, queues=None):
     except Exception as e:
         logger.debug("대기열 해석 실패 (%s): %s", name, e)
         return name
-    _note(name, live, why, port_of(live, queues))
+    try:
+        _note(name, live, why, port_of(live, queues))
+    except Exception as e:   # 기록을 못 남겨도 인쇄 · 상태 확인은 해석한 이름으로
+        logger.debug("[프린터 대신] 기록 실패 (%s): %s", name, e)
     return live
 
 

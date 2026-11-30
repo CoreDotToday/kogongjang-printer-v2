@@ -296,12 +296,34 @@ def _last_error(kernel32):
         return 0
 
 
-#: 취소해도 드라이버가 끝내지 않은 요청의 OVERLAPPED · 받을 칸 · 이벤트 — 드라이버가 나중에 써도 풀린 메모리가 아니게 잡아 둔다
+#: 취소해도 드라이버가 끝내지 않은 요청 [(장치 경로, OVERLAPPED, 받을 칸, 받은 길이, 이벤트)] — 드라이버가 나중에 끝내며 써도
+#: 풀린 메모리가 아니게 끝날 때까지 잡아 둔다(개수로 잘라 버리지 않는다). 그 장치에는 끝날 때까지 다시 묻지 않는다 —
+#: 멈춘 장치에 10초마다 새 요청 · 이벤트를 쌓지 않게 (그래서 장치 수만큼만 남는다)
 _abandoned = []
-_ABANDONED_MAX = 32
+_abandoned_lock = threading.Lock()
 
 
-def _ioctl(kernel32, handle, code, outsize, wait):
+def _sweep_abandoned(kernel32):
+    """끝난 버린 요청을 놓아 준다(이벤트를 닫는다). 아직 끝나지 않은 장치 경로들을 돌려준다."""
+    with _abandoned_lock:
+        keep = []
+        for entry in _abandoned:
+            try:
+                done = kernel32.WaitForSingleObject(entry[4], 0) == _WAIT_OBJECT_0
+            except Exception:
+                done = False
+            if not done:
+                keep.append(entry)
+                continue
+            try:
+                kernel32.CloseHandle(entry[4])
+            except Exception:
+                pass
+        _abandoned[:] = keep
+        return {entry[0] for entry in keep}
+
+
+def _ioctl(kernel32, handle, code, outsize, wait, owner=""):
     """연 핸들(겹친 I/O)에 출력만 있는 IOCTL 을 보내고 wait 초까지만 기다린다. (받은 bytes 또는 None, 못 받은 까닭 글).
 
     1.0.2 는 동기 핸들로 보냈다 — 장치가 늦게 답하면 그 스레드가 핸들을 쥔 채 멈추고, 3초 시간 제한에 걸린 조회는 결과를 버린 채
@@ -323,9 +345,9 @@ def _ioctl(kernel32, handle, code, outsize, wait):
             if kernel32.WaitForSingleObject(event, int(wait * 1000)) != _WAIT_OBJECT_0:
                 kernel32.CancelIoEx(handle, ctypes.byref(ov))
                 if kernel32.WaitForSingleObject(event, int(_CANCEL_WAIT * 1000)) != _WAIT_OBJECT_0:
-                    keep_event = True   # 드라이버가 아직 쥐고 있다 — 메모리 · 이벤트를 풀지 않는다
-                    _abandoned.append((ov, buf, got))
-                    del _abandoned[:-_ABANDONED_MAX]
+                    keep_event = True   # 드라이버가 아직 쥐고 있다 — 메모리 · 이벤트를 풀지 않는다 (_sweep_abandoned 가 나중에)
+                    with _abandoned_lock:
+                        _abandoned.append((owner, ov, buf, got, event))
                 return None, f"{wait:g}초 안에 답 없음"
         if not kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(got), False):
             return None, f"요청 {error_text(_last_error(kernel32))}"
@@ -369,6 +391,8 @@ def read_lpt_detail(kernel32, path, wait=None, with_id=False):
     """
     wait = LPT_IOCTL_WAIT if wait is None else wait
     path = device_path(path)
+    if path in _sweep_abandoned(kernel32):
+        return None, "상태 읽기 실패 — 앞선 요청이 아직 끝나지 않음 (장치가 답하지 않음, 끝나면 다시 묻습니다)", ""
     open_errors, ioctl_errors = [], []
     model = ""
     for access in (0, _GENERIC_READ | _GENERIC_WRITE):
@@ -383,9 +407,9 @@ def read_lpt_detail(kernel32, path, wait=None, with_id=False):
             open_errors.append(error_text(code))
             continue
         try:
-            data, why = _ioctl(kernel32, handle, IOCTL_USBPRINT_GET_LPT_STATUS, 1, wait)
+            data, why = _ioctl(kernel32, handle, IOCTL_USBPRINT_GET_LPT_STATUS, 1, wait, path)
             if with_id and not model and "답 없음" not in why:
-                raw, _ = _ioctl(kernel32, handle, IOCTL_USBPRINT_GET_1284_ID, _DEVICE_ID_SIZE, wait)
+                raw, _ = _ioctl(kernel32, handle, IOCTL_USBPRINT_GET_1284_ID, _DEVICE_ID_SIZE, wait, path)
                 model = describe_device_id(parse_device_id(raw))
         except Exception as e:
             data, why = None, f"요청 중 {_exc_text(e)}"

@@ -80,7 +80,7 @@ class FakeKernel32:
     """kernel32 흉내 (겹친 I/O). opens: 접근 권한 → 핸들(None 이면 열기 실패, open_error 가 GetLastError).
 
     mode: "sync" (DeviceIoControl 이 바로 끝남) · "pending" (997 뒤 이벤트가 켜짐) · "hang" (997 뒤 끝나지 않음 — 취소해야 함)
-          · "error" (ioctl_error 로 실패)."""
+          · "stuck" (취소해도 finished 를 켤 때까지 끝나지 않음) · "error" (ioctl_error 로 실패)."""
 
     EVENT = 99
 
@@ -136,6 +136,8 @@ class FakeKernel32:
         self.calls.append(("wait", ms))
         if self.mode == "hang" and not self.cancelled:
             return 0x102   # WAIT_TIMEOUT
+        if self.mode == "stuck" and not getattr(self, "finished", False):
+            return 0x102   # 취소해도 끝나지 않는다 (드라이버가 쥐고 있음)
         if self.mode == "pending":
             self._got = self._fill(*self._last)
         return 0
@@ -162,6 +164,8 @@ RW = 0x80000000 | 0x40000000
 class LptStatusTest(unittest.TestCase):
     def setUp(self):
         usbport._warned.clear()
+        usbport._abandoned.clear()
+        self.addCleanup(usbport._abandoned.clear)
 
     def test_ioctl_code(self):
         """CTL_CODE(FILE_DEVICE_UNKNOWN, 12 · 13, METHOD_BUFFERED, FILE_ANY_ACCESS)."""
@@ -226,6 +230,26 @@ class LptStatusTest(unittest.TestCase):
         self.assertEqual(k.cancelled, [11])
         self.assertEqual(k.devices_closed(), [11])
         self.assertIn(("wait", 200), k.calls)
+
+    def test_a_request_the_driver_keeps_is_held_until_it_ends_and_not_asked_again(self):
+        """취소해도 끝나지 않은 요청은 OVERLAPPED · 받을 칸 · 이벤트를 끝날 때까지 쥔다 (개수로 잘라 풀지 않는다 — 드라이버가 나중에 쓴다).
+        그동안 그 장치는 다시 열지 않고(멈춘 장치에 요청 · 이벤트를 쌓지 않게), 끝나면 이벤트를 닫고 다시 묻는다."""
+        k = FakeKernel32({0: 11, RW: 12}, mode="stuck")
+        byte, why, _ = usbport.read_lpt_detail(k, "p", wait=0.1)
+        self.assertIsNone(byte)
+        self.assertIn("답 없음", why)
+        self.assertEqual(k.closed, [11])                       # 장치 핸들은 닫고 이벤트는 쥔다
+        self.assertEqual([e[0] for e in usbport._abandoned], [usbport.device_path("p")])
+        opens = len([c for c in k.calls if c[0] == "open"])
+        byte, why, _ = usbport.read_lpt_detail(k, "p", wait=0.1)
+        self.assertIsNone(byte)
+        self.assertIn("앞선 요청이 아직 끝나지 않음", why)
+        self.assertEqual(len([c for c in k.calls if c[0] == "open"]), opens)   # 다시 열지 않았다
+        self.assertEqual(len(usbport._abandoned), 1)
+        k.finished, k.mode = True, "sync"                       # 드라이버가 끝냈다
+        self.assertEqual(usbport.read_lpt_detail(k, "p")[0], 0x18)
+        self.assertEqual(usbport._abandoned, [])
+        self.assertEqual(k.closed.count(k.EVENT), 2)           # 버렸던 요청의 이벤트 + 이번 요청의 이벤트
 
     def test_falls_back_to_read_write_access(self):
         k = FakeKernel32({0: usbport._INVALID_HANDLE, RW: 12}, byte=0x18)

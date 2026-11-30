@@ -145,8 +145,14 @@ class PrintWatchTest(unittest.TestCase):
         r = self.watch.assess("SL-D540", READY, [job(1), job(2), job(3)], 0)
         self.assertTrue(r["stuck"])
         self.assertFalse(r["ok"])
-        self.assertIn("2분", r["problem"])
+        self.assertEqual(r["problem"], printwatch.STUCK_TEXT)   # 1.0.2: 글은 고정 — 분 숫자를 넣지 않는다
+        self.assertFalse(any(ch.isdigit() for ch in r["problem"]))
+        self.assertEqual(r["stalled_seconds"], 121)            # 얼마나는 숫자로
         self.assertEqual(r["queued"], 3)
+        self.at(400)
+        later = self.watch.assess("SL-D540", READY, [job(1), job(2), job(3)], 0)
+        self.assertEqual(later["problem"], r["problem"])        # 분이 지나도 같은 글
+        self.assertEqual(later["stalled_seconds"], 400)
 
     def test_progress_on_the_head_job_resets_the_clock(self):
         self.watch.assess("P", READY, [job(1, pages=0)], 0)

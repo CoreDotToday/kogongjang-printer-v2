@@ -46,6 +46,8 @@ JOB_FLAGS = (
     (0x00000001, "일시 중지된 장이 있습니다"),
 )
 
+STUCK_TEXT = "인쇄가 넘어가지 않습니다 (대기열 막힘)"
+
 PROBLEM_STATES = ("offline", "error", "paused", "disconnected", "missing")
 
 
@@ -141,7 +143,8 @@ class PrintWatch:
         elif job_problem:
             problem = job_problem
         elif stuck:
-            problem = f"인쇄가 {int(stalled // 60)}분 넘게 넘어가지 않습니다"
+            # 글은 고정 — 분이 바뀔 때마다 글이 달라져 로그 · 관리자 화면이 같은 막힘을 새 문제로 보지 않게 (1.0.2). 얼마나는 stalled_seconds
+            problem = STUCK_TEXT
         else:
             problem = ""
         return {"printer": name, "state": state.get("state", "unknown"), "detail": state.get("detail", ""),

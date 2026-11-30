@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from datetime import datetime
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -273,11 +274,53 @@ def print_image(
     except StillWorking:
         raise HTTPException(status_code=409, detail="같은 인쇄(job_key)를 아직 처리하는 중입니다 — 다시 보내지 마세요",
                             headers={"X-Print-Reason": "still-working"})   # 사이트는 '받았을 수도' 로 열쇠 확인
+    except HTTPException as e:
+        if e.status_code == 400:
+            _note_reject(e.detail)   # 받지 않은 장(용지 크기 · 프린터 없음 · 양면 불가 · 그림 아님)도 실패로 센다
+        raise
     if again:
         logger.info("같은 인쇄를 다시 받음 (job_key %s) — 새로 뽑지 않고 처음 답(%s)을 돌려줍니다",
                     tag.get("job_key"), result.get("job_id"))
-        return {**result, "duplicate": True}
+        # status 는 처음 답 그대로(queued = 받았음), 지금 진행 상태는 progress 로 (1.0.2)
+        return {**result, "progress": _progress(result.get("job_id"), result.get("status"))["status"], "duplicate": True}
     return result
+
+
+# ---- 받지 않은 장 (400) — 날짜별 실패 장수(prints.failed)에 세고, 마지막 하나는 /status 의 last_reject 로 ----------------
+_last_reject = None
+
+
+def _note_reject(reason):
+    global _last_reject
+    reason = str(reason or "")
+    _last_reject = {"at": _now_iso(), "reason": reason}
+    try:
+        _get_counter().add("failed")
+    except Exception as e:
+        logger.warning("받지 않은 장을 세지 못했습니다: %s", e)
+
+
+def _now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _progress(job_id, fallback=None):
+    """작업 번호 → 지금 진행 상태 {status[, error]} (queued/printing/done/error/unknown).
+    `pending-<열쇠>` 는 다시 켜지기 전에 받은 장. 큐가 잊은 장은 fallback (없으면 unknown)."""
+    job = None
+    if isinstance(job_id, str) and job_id.startswith("pending-"):
+        try:
+            job = _held_status(_norm_key(job_id[len("pending-"):]))
+        except (HTTPException, OSError):
+            job = None
+    elif job_id:
+        job = jobs.get_job(job_id)
+    if job is None:
+        return {"status": fallback or "unknown"}
+    out = {"status": job.get("status") or fallback or "unknown"}
+    if job.get("error"):
+        out["error"] = job["error"]
+    return out
 
 
 # ---- 받은 열쇠의 기록 (다시 켜도 같은 열쇠를 두 번 뽑지 않게) ----------------------------------------
@@ -334,9 +377,12 @@ def _printed_get(key):
 
 
 def _held_answer(meta):
-    """기록에 남은 장의 답 — 다시 켜진 뒤 같은 열쇠가 오면 새로 뽑지 않고 이것을 돌려준다 (사이트는 pending-<열쇠> 로 상태를 묻는다)."""
-    return {"status": "queued", "file": meta.get("filename"), "printer": "이 PC",
-            "job_id": f"pending-{meta['key']}"}
+    """기록에 남은 장의 답 — 다시 켜진 뒤 같은 열쇠가 오면 새로 뽑지 않고 이것을 돌려준다 (사이트는 pending-<열쇠> 로 상태를 묻는다).
+    status 는 예전처럼 queued(받았음), duplicate: true 와 지금 진행 상태 progress(큐가 기억하면 그 상태 — done 등,
+    다시 켜져 잊었으면 unknown)를 함께 준다 (1.0.2)."""
+    job_id = f"pending-{meta['key']}"
+    return {"status": "queued", "file": meta.get("filename"), "printer": "이 PC", "job_id": job_id,
+            "progress": _progress(job_id)["status"], "duplicate": True}
 
 
 def _held_status(key):
@@ -477,18 +523,21 @@ def _join_back(front_path, back):
 
 @api.get("/print-jobs/by-key/{job_key:path}")
 def get_print_job_by_key(job_key: str):
-    """사이트의 열쇠(job_key)로 — 보내는 중에 화면이 닫혀 작업 번호를 못 받은 장을 사이트가 찾는다. 모르면 404."""
+    """사이트의 열쇠(job_key)로 — 보내는 중에 화면이 닫혀 작업 번호를 못 받은 장을 사이트가 찾는다. 모르면 404.
+    {job_id, status[, error]} — status 는 지금 진행 상태 (queued/printing/done/error/unknown). 첫 요청이 처리 중이면 202 processing."""
     job_key = _norm_key(job_key)
     found = _once.lookup(job_key)
     if found:
-        return {"job_id": found.get("job_id"), "status": found.get("status")}
+        # 처음 답(queued)이 아니라 지금 진행 상태 — done · error 까지 (1.0.2)
+        return {"job_id": found.get("job_id"), **_progress(found.get("job_id"), found.get("status"))}
     if _once.state(job_key) == "processing":
         # 첫 요청이 아직 처리 중 — 404 로 답하면 사이트가 '안 닿음' 으로 닫고 다시 인쇄를 연다
         return JSONResponse(status_code=202, content={"job_id": None, "status": "processing"})
     held = _printed_get(job_key)
     if held is not None:
-        answer = _held_answer(held)   # 다시 켜져 Once 가 잊어도 — pending-열쇠 로 상태를 묻게
-        return {"job_id": answer["job_id"], "status": "queued"}
+        # 다시 켜져 Once 가 잊어도 — pending-열쇠 로. 이 실행의 큐가 기억하면 그 상태, 다시 켜진 뒤면 unknown
+        job_id = f"pending-{job_key}"
+        return {"job_id": job_id, **_progress(job_id)}
     raise HTTPException(status_code=404, detail="그 열쇠의 인쇄를 받은 적이 없습니다.")
 
 
@@ -549,14 +598,17 @@ def status():
     - network: 인터넷이 나가는 연결 — type: wifi / lan / other / offline / unknown, Wi-Fi 면 ssid
     - printers: 프린터마다 상태 · 윈도우 대기열 장 수 · 막힘(stuck) · 문제 글(problem). ok 는 문제가 없을 때 true
     - ok: 모든 프린터가 ok
-    - prints: 날짜별 인쇄 장수 (최근 90일 — 프린터 앱이 들고 있는 만큼. 관리자 화면이 더 길게 모아 둔다) — sent(윈도우에 넘김) · failed(넘기지 못함). /print-image 로 온 장만
+    - prints: 날짜별 인쇄 장수 (최근 90일 — 프린터 앱이 들고 있는 만큼. 관리자 화면이 더 길게 모아 둔다) — sent(윈도우에 넘김) · failed(넘기지 못함 ·
+      받지 않음(400 — 용지 크기 · 프린터 없음 등)). /print-image 로 온 장만
+    - last_reject: 마지막으로 받지 않은(400) 장 {at, reason} — 다시 켜면 null
+    - update: 판 · 새 판 · 받는 중 (app/updater.py snapshot)
 
     인쇄가 실제로 나왔는지는 알 수 없다 — 막힘은 대기열 맨 앞 장이 2분 넘게 넘어가지 않거나 프린터가 문제를 알릴 때다.
     """
     printers = watch.report()
     return {"app": "coredot-printer", "version": VERSION, "site": place.describe(get_config()),
             "network": network.network.read(), "printers": printers, "prints": _get_counter().days(90),
-            "update": _update_status(),
+            "update": _update_status(), "last_reject": _last_reject,
             "ok": all(p["ok"] for p in printers), "checked_at": int(time.time())}
 
 

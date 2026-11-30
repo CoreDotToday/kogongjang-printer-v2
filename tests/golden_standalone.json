@@ -6,7 +6,7 @@
   },
   "/print-jobs/by-key/k1": {
     "job_id": "<uuid32>",
-    "status": "queued"
+    "status": "done"
   },
   "/print-jobs/by-key/모르는열쇠": {
     "code": 404,
@@ -174,6 +174,7 @@
       "file": "card.png",
       "job_id": "<uuid32>",
       "printer": "PHOTO-A",
+      "progress": "done",
       "status": "queued"
     },
     "code": 200

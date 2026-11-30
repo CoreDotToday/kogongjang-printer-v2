@@ -73,6 +73,8 @@ FALLBACK_TASKBAR = 48         # 작업 영역을 못 읽으면 화면 높이에�
 MAX_PRINTER_ROWS = aliases.MAX_ROWS   # 프린터 줄 최대 수 (첫 줄 = 기본 프린터 포함)
 EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
+#: 창 크기를 끄는 동안 미뤘다가 멈춘 뒤 한 번만 하는 일(스크롤 막대 보이기 · 큰 카드 다시 그리기)의 기다림 (1.0.3 — 크기 조절 렉)
+RESIZE_SETTLE_MS = 120
 KIOSK_ARGS_MENU_LABEL = "저장된 옵션"
 KIOSK_ARGS_MENU_EMPTY = "(저장된 옵션 없음)"
 
@@ -151,6 +153,68 @@ def make_dropdowns_toggle():
     DropdownMenu._toggle_patched = True
 
 
+def _noop():
+    return None
+
+
+def make_scrollbars_light():
+    """customtkinter 스크롤 막대가 그릴 때마다 update_idletasks 를 부르지 않게 한다 (1.0.3 — 창 크기 조절 렉).
+
+    CTkScrollbar._draw 는 끝에 self._canvas.update_idletasks() 를 부른다. 스크롤되는 칸은 크기가 바뀔 때마다 막대의 set 을
+    부르므로, 창을 끄는 동안 걸음마다 창 전체의 배치 · 다시 그리기가 그 자리에서 몇 번씩 돌았다 (맥 실측: 끌기 150걸음에
+    set 326번 · 8.4초). 막대의 캔버스는 Tk 가 쉴 때 어차피 다시 그리므로 그 호출만 빈 함수로 막는다 (위젯을 만들기 전에 한 번)."""
+    from customtkinter import CTkScrollbar
+    if getattr(CTkScrollbar, "_light_patched", False):
+        return
+    original_init = CTkScrollbar.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        try:
+            self._canvas.update_idletasks = _noop   # 이 캔버스에서만 — 인스턴스 속성이 메서드를 가린다
+        except AttributeError:   # customtkinter 안쪽 이름이 바뀌면 예전처럼
+            pass
+
+    CTkScrollbar.__init__ = init
+    CTkScrollbar._light_patched = True
+
+
+def root_configure_only_for_itself(root):
+    """CTk 창은 <Configure> 를 창 자신에 걸어 두는데, 창 태그는 모든 자식 위젯의 이벤트에도 붙어 끌기 한 걸음에 수백 번 불렸다
+    (맥 실측: 150걸음에 41,478번). 창 자신의 크기가 바뀔 때만 부르게 바꿔 건다 (CTk 가 거는 건 그 하나뿐)."""
+    handler = getattr(root, "_update_dimensions_event", None)
+    if handler is None:
+        return
+
+    def on_configure(event):
+        if event.widget is root:
+            handler(event)
+    tk.Tk.bind(root, "<Configure>", on_configure)
+
+
+def debounce_redraw(widget, delay_ms=RESIZE_SETTLE_MS):
+    """큰 둥근 위젯(탭 카드)의 크기 변경 다시 그리기를 끄는 동안 미뤘다가 멈추고 delay_ms 뒤 한 번만 (1.0.3).
+    customtkinter 는 크기가 1px 바뀔 때마다 둥근 모서리 다각형을 새로 계산해 그린다. 끄는 사이 카드 아래 끝이 잠깐 늦게 따라온다."""
+    handler = getattr(widget, "_update_dimensions_event", None)
+    if handler is None:
+        return
+    state = {"job": None, "event": None}
+
+    def later():
+        state["job"] = None
+        try:
+            handler(state["event"])
+        except tk.TclError:
+            pass
+
+    def on_configure(event):
+        state["event"] = event
+        if state["job"] is not None:
+            widget.after_cancel(state["job"])
+        state["job"] = widget.after(delay_ms, later)
+    tk.Misc.bind(widget, "<Configure>", on_configure)
+
+
 def create_labeled_frame(parent, title, card=False):
     """LabelFrame 대체 헬퍼 — 둥근 묶음(카드 안) 또는 흰 카드(하늘색 바탕 위) + 보라 제목"""
     frame = theme.card(ctk, parent) if card else theme.section(ctk, parent)
@@ -225,6 +289,8 @@ class PrinterAPILauncher:
 
         # UI 초기화
         make_dropdowns_toggle()
+        make_scrollbars_light()
+        root_configure_only_for_itself(self.root)
         self.setup_ui()
 
         # 터치 화면 보조 — 입력 칸을 터치하면 터치 키보드, 길게 누르면 편집 메뉴 (키보드 없는 키오스크용)
@@ -544,18 +610,22 @@ class PrinterAPILauncher:
         # [템플릿] 탭 자리. 아이마음 · 장난감 키오스크는 템플릿을 쓰지 않는다. /templates · /print-template API 는 그대로)
         self.tabview = ctk.CTkTabview(self.root, height=300, fg_color=theme.CARD, corner_radius=theme.CARD_RADIUS)
         self.tabview.pack(fill='both', expand=True, padx=16, pady=(0, 0))
+        debounce_redraw(self.tabview)   # 창 높이를 끄는 동안 큰 흰 카드는 멈춘 뒤 한 번만 다시 그린다
         try:
             self.tabview._segmented_button.configure(font=f(13, "bold"), height=32)
         except Exception:   # customtkinter 안쪽 이름이 바뀌면 기본 글꼴 그대로
             pass
         tab_basic = self.tabview.add(TAB_BASIC)
         tab_log = self.tabview.add(TAB_LOG)
+        for tab in (tab_basic, tab_log):   # 탭 바탕(흰 사각형)도 멈춘 뒤 한 번 — 바탕과 같은 색이라 늦어도 보이지 않는다
+            debounce_redraw(tab)
 
         # [기본] 탭 아래 — 최근 기록 몇 줄 (먼저 아래에 자리를 받아 창이 작아도 보인다)
         self._build_recent_lines(tab_basic)
         # 나머지는 스크롤되는 칸 안 — [고급 설정] 을 펴서 넘치면 스크롤 (넘치지 않으면 스크롤 막대를 숨긴다)
         self.basic_body = ctk.CTkScrollableFrame(tab_basic, fg_color="transparent", corner_radius=0, height=200)
         self.basic_body.pack(fill='both', expand=True)
+        debounce_redraw(getattr(self.basic_body, "_parent_frame", None))   # 스크롤 칸의 바깥 틀 (투명)
         self._hide_scrollbar_when_fits(self.basic_body)
         self._build_server_tab(self.basic_body)
         self._build_kiosk_tab(self.basic_body)
@@ -832,7 +902,10 @@ class PrinterAPILauncher:
         except AttributeError:
             return
 
-        def check(_event=None):
+        pending = {"job": None}
+
+        def check():
+            pending["job"] = None
             try:
                 if canvas.winfo_height() <= 1:
                     return   # 아직 그려지지 않았다
@@ -845,8 +918,14 @@ class PrinterAPILauncher:
                     bar.grid()
             except tk.TclError:
                 pass
-        scrollable.bind("<Configure>", check, add="+")
-        canvas.bind("<Configure>", check, add="+")
+
+        def later(_event=None):
+            # 창을 끄는 동안은 미뤘다가 멈춘 뒤 한 번 (1.0.3) — 막대를 넣고 빼면 칸 너비가 바뀌어 다시 배치가 돈다
+            if pending["job"] is not None:
+                canvas.after_cancel(pending["job"])
+            pending["job"] = canvas.after(RESIZE_SETTLE_MS, check)
+        scrollable.bind("<Configure>", later, add="+")
+        canvas.bind("<Configure>", later, add="+")
 
     def _build_recent_lines(self, parent):
         """[기본] 탭 아래 — 쉬운 기록 최근 RECENT_LINES 줄 (app/events.py). [전체 보기] 는 [기록] 탭으로."""

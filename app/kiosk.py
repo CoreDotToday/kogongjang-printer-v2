@@ -135,10 +135,31 @@ def find_chrome():
     return None
 
 
-def profile_dir():
+def profile_dir(name=None):
     return os.path.join(
-        os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), PROFILE_DIR_NAME, "ChromeData"
+        os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), name or PROFILE_DIR_NAME, "ChromeData"
     )
+
+
+def profile_in_use(marker=None):
+    """크롬이 그 프로필(전용 · marker)을 지금 쓰고 있나 — True / False / None(모름). 윈도우 관리 정보(WMI)를 부르지 않는다 (1.0.4).
+
+    크롬은 프로필 폴더의 lockfile 을 쓰는 동안 쥐고(다른 쓰기를 막는다) 끝나면 지운다(닫을 때 지움 — 크롬이 죽어도 윈도우가 지운다).
+    그래서 없으면 아무도 안 쓰고, 있는데 쓰기로 열리면 지난번에 남은 것이다(아무도 안 씀), 열리지 않으면 쓰는 중이다.
+    파일 내용은 바꾸지 않는다. 윈도우가 아니면 None."""
+    if os.name != "nt":
+        return None
+    path = os.path.join(profile_dir(marker), "lockfile")
+    try:
+        if not os.path.exists(path):
+            return False
+        with open(path, "ab"):
+            pass
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
 
 
 def _site_origin(url):
@@ -243,6 +264,8 @@ def _kill_kiosk_chrome(marker=None, failed="키오스크 프로세스 정리 실
     (종료된 프로세스 수) — 비Windows 나 찾기 실패 시 0 (failed 로 경고)."""
     if os.name != "nt":
         return 0
+    if profile_in_use(marker) is False:
+        return 0   # 그 프로필을 쓰는 크롬이 없다 — 모든 프로세스 명령줄을 읽는 WMI 를 건너뛴다 (1.0.4, 크롬 열기 0.3~1.5초 빨라짐)
     try:
         pids = _kiosk_chrome_pids(marker)
     except Exception as e:
@@ -313,6 +336,8 @@ def kiosk_running(marker=None):
     None 을 따로 두는 까닭: 화면 지켜보기(gui._watch_kiosk)가 WMI 한 번 실패를 '닫혔습니다' 로 적지 않게."""
     if os.name != "nt":
         return False
+    if profile_in_use(marker) is True:
+        return True   # 평소(떠 있음)에는 WMI 를 부르지 않는다 (1.0.4) — 안 떠 보일 때만 아래 WMI 로 다시 본다
     try:
         return bool(_kiosk_chrome_pids(marker))
     except Exception as e:

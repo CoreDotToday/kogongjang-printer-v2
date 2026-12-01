@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """kiosk 모듈 — subprocess를 mock해 핸들 관리 로직만 검증 (Chrome 불필요)."""
 import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -178,6 +179,7 @@ class LegacyProfileTest(unittest.TestCase):
 
     def run_on_windows(self, fn):
         with mock.patch.object(kiosk, "_kiosk_chrome_pids", self.pids), \
+                mock.patch.object(kiosk, "profile_in_use", return_value=None), \
                 mock.patch.object(kiosk.os, "name", "nt"), \
                 mock.patch.object(kiosk.os, "kill") as kill:
             got = fn()
@@ -195,7 +197,8 @@ class LegacyProfileTest(unittest.TestCase):
         self.assertEqual(self.run_on_windows(kiosk.close_legacy_kiosk), (1, [12]))
 
     def test_running_looks_at_the_new_profile_unless_told(self):
-        with mock.patch.object(kiosk, "_kiosk_chrome_pids", self.pids), mock.patch.object(kiosk.os, "name", "nt"):
+        with mock.patch.object(kiosk, "_kiosk_chrome_pids", self.pids), mock.patch.object(kiosk.os, "name", "nt"), \
+                mock.patch.object(kiosk, "profile_in_use", return_value=None):
             self.COMMANDS = {12: self.COMMANDS[12]}
             self.assertFalse(kiosk.kiosk_running())
             self.assertTrue(kiosk.kiosk_running(kiosk.LEGACY_PROFILE_DIR_NAME))
@@ -236,3 +239,56 @@ class KillByProfileDirTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProfileLockTest(unittest.TestCase):
+    """크롬 프로필 lockfile 로 WMI 를 건너뛴다 (1.0.4)."""
+
+    def setUp(self):
+        self.lad = tempfile.mkdtemp()
+        self.env = mock.patch.dict(kiosk.os.environ, {"LOCALAPPDATA": self.lad})
+        self.env.start()
+        self.nt = mock.patch.object(kiosk.os, "name", "nt")
+        self.nt.start()
+        self.lock = os.path.join(kiosk.profile_dir(), "lockfile")
+
+    def tearDown(self):
+        self.nt.stop()
+        self.env.stop()
+
+    def make_lock(self):
+        os.makedirs(os.path.dirname(self.lock), exist_ok=True)
+        with open(self.lock, "wb") as f:
+            f.write(b"")
+
+    def test_no_lockfile_means_not_in_use_and_no_wmi(self):
+        self.assertIs(kiosk.profile_in_use(), False)
+        with mock.patch.object(kiosk, "_kiosk_chrome_pids", side_effect=AssertionError("WMI 를 부르지 않는다")):
+            self.assertEqual(kiosk._kill_by_profile_dir(), 0)
+
+    def test_a_left_over_lockfile_is_not_in_use_and_untouched(self):
+        self.make_lock()
+        self.assertIs(kiosk.profile_in_use(), False)
+        self.assertTrue(os.path.exists(self.lock))
+
+    def test_a_held_lockfile_means_running_without_wmi(self):
+        self.make_lock()
+        real_open = open
+
+        def held(path, *a, **k):
+            if path == self.lock:
+                raise PermissionError(32, "다른 프로세스가 쓰는 중")
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", held), \
+                mock.patch.object(kiosk, "_kiosk_chrome_pids", side_effect=AssertionError("WMI 를 부르지 않는다")):
+            self.assertIs(kiosk.profile_in_use(), True)
+            self.assertIs(kiosk.kiosk_running(), True)
+
+    def test_not_held_falls_back_to_wmi_for_running(self):
+        with mock.patch.object(kiosk, "_kiosk_chrome_pids", return_value=[7]) as pids:
+            self.assertIs(kiosk.kiosk_running(), True)
+        pids.assert_called_once()
+
+    def test_the_old_profile_has_its_own_lockfile(self):
+        self.assertIn(kiosk.LEGACY_PROFILE_DIR_NAME, kiosk.profile_dir(kiosk.LEGACY_PROFILE_DIR_NAME))
+

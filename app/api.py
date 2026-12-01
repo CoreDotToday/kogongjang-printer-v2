@@ -525,11 +525,14 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
             except Exception:
                 raise HTTPException(status_code=400, detail="유효한 이미지 파일이 아닙니다.")
 
+            # 양면은 back 을 보냈거나 두 쪽 PDF 일 때뿐이다 — 그림 한 장(움직이는 GIF · 여러 쪽 TIFF 라도)은 늘 한 쪽 (2026-12-02)
             two_sided = back is not None
             if two_sided:
                 # 앞·뒤를 두 쪽짜리 한 파일로 — 이 뒤로는 지금처럼 그림 파일 하나 (app/duplex.py)
                 tmp_path = _join_back(tmp_path, back)
                 filename = os.path.splitext(filename or "card")[0] + duplex.SUFFIX
+            else:
+                tmp_path, filename = _one_flat_page(tmp_path, filename)
 
         target_printer, devmode_blob, how = _route_card(printer, kind, tag.get("width_mm"), tag.get("height_mm"),
                                                         image_size)
@@ -583,6 +586,48 @@ def _from_pdf(pdf_path):
         raise HTTPException(status_code=400, detail=str(e))
     os.remove(pdf_path)
     return out, pages, size
+
+
+def _one_flat_page(path, filename):
+    """back 없이 온 그림 한 장을 '한 쪽 · 투명 없음' 으로 맞춘다 (2026-12-02). 돌려주는 값: (찍을 파일, 큐에 남길 이름).
+
+    - 여러 쪽(움직이는 GIF · APNG · 여러 쪽 TIFF): 인쇄(printing.print_without_margins)는 쪽 수만큼 한 작업에 찍는다 —
+      양면 카드용으로 둔 길이다. 그대로 두면 프레임마다 카드 한 장씩 나가고, back 이 없어 양면 확인(supports_duplex)도
+      건너뛴다. 사이트가 바란 건 그림 한 장이므로 첫 쪽만 남긴다. 양면은 back 을 보내거나 두 쪽 PDF 로만.
+    - 투명한 곳(RGBA PNG 등): 인쇄 쪽은 알파를 버리고 그 아래 색을 그대로 찍어 드라이버에 따라 검게 나왔다 — 흰 바탕에 얹는다
+      (back 으로 온 양면 카드가 이미 하던 것과 같다 — duplex._flat).
+    둘 다 아니면(보통의 PNG · JPG) 손대지 않는다 — 다시 저장하면 큰 사진에서 시간만 든다."""
+    try:
+        with Image.open(path) as img:
+            frames = max(1, int(getattr(img, "n_frames", 1) or 1))
+            img.seek(0)
+            if frames == 1 and not duplex.has_alpha(img):
+                return path, filename
+            flat = duplex._flat(img)
+    except Exception as e:
+        # 맞추지 못해도 예전처럼 그대로 넘긴다 — 확인(verify)은 이미 지난 그림이다
+        logger.warning("그림을 한 쪽 · 흰 바탕으로 맞추지 못해 받은 그대로 찍습니다: %s", e)
+        return path, filename
+    if frames > 1:
+        logger.warning("여러 쪽(%d쪽)짜리 그림을 받아 첫 쪽만 찍습니다 (%s) — 양면은 back 이나 두 쪽 PDF 로 보내세요",
+                       frames, filename or "이름 없음")
+    out = None
+    try:
+        tmp, out = _new_temp(".png")
+        with tmp:
+            flat.save(tmp, format="PNG")
+    except Exception:
+        if out:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+        raise
+    try:
+        os.remove(path)
+    except OSError as e:
+        logger.warning("임시 파일 삭제 실패: %s", e)
+    return out, os.path.splitext(filename or "card")[0] + ".png"
 
 
 def _new_temp(suffix):

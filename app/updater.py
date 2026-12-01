@@ -25,6 +25,16 @@ PC 를 끄지 않고 계속 켜 두는 매장도 있어, 밤 시간대(기본 22
    onefile 바깥 exe)이 끝나기를 기다렸다가 exe → .bak, .download → exe 로 바꾸고 `--after-update` 로 다시 켠다.
    못 바꾸면 .bak 을 되돌리고 옛 판을 켠다. 같은 자리 · 같은 이름이라 윈도우 자동 실행 등록이 그대로다
    (옛 이름 CoreDotPrinter-1.0.1.exe 로 깔린 PC 는 파일 이름도 그대로 — 안은 새 판이다).
+5. 새 판이 정말 켜졌나 (2026-12-02): 예전 스크립트는 새 판을 켜고 바로 끝나, 새 판이 켜자마자 죽어도 아무도 몰랐다 —
+   키오스크 PC 가 인쇄 서버 없이 남는다. 이제 새 판은 자기 서버가 /health 에 답하면 설정 폴더에 `update-ok-<판>` 표시를
+   남기고(confirm_after_update — app/gui.py 가 서버가 뜬 뒤 부른다), 스크립트는 그 표시를 HEALTH_WAIT(180초)까지 기다린다.
+   오면 .bak 을 지우고, 안 오면 새 판을 끄고 .bak 을 되돌려 옛 판을 켜고, 그 태그를 되돌린 판 목록(update-bad-versions.txt)에
+   적는다. 이 PC 는 그 태그를 다시 받지 않는다 (hold_reason) — 더 높은 판이 나오면 그것은 받는다.
+   ※ 교체 스크립트는 '옛(지금 돌고 있는) 판' 이 만든다. 그래서 이 보호는 이 코드가 들어간 판이 깔린 **다음** 업데이트부터
+     걸린다 — 이 코드를 처음 싣는 릴리스로 바꿀 때는 그 앞 판의 스크립트(기다리지 않음)가 돈다.
+6. 나눠 내보내기 (2026-12-02): 서버 없이 — 릴리스가 나온 지 STAGED_FOR(24시간)가 안 됐으면 기기 ID 로 정한 0~99 칸이
+   STAGED_PERCENT(10) 보다 작은 PC 만 받는다. 나머지는 기다렸다가 24시간 뒤 받는다 (rollout_allows). 망가진 판이 나가도
+   먼저 받은 10% 가 위 5 로 되돌리는 동안 나머지 90% 는 아직 받지 않았다 — 그 사이 릴리스를 내리거나 고친 판을 올린다.
 
 바꾸지 않는 것: 설정(%LOCALAPPDATA%\\KogongjangPrinter\\config.json — 프린터 줄 · 지점 이름 · 기기 ID 등)과 인쇄 기록 · 장수
 (같은 폴더의 printed\\) 는 exe 와 따로 있어 그대로다. 그래서 관리자 화면에서도 같은 지점 · 같은 통계로 이어진다.
@@ -44,9 +54,9 @@ import tempfile
 import threading
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 
-from . import VERSION, events, frozen
+from . import APP_DIR_NAME, APP_ID, VERSION, events, frozen
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +86,22 @@ BOOT_TRIES = 2             # 켤 때 같은 판으로 바꾸기를 이만큼 하
 IDLE_WAIT = 30.0           # [지금 바꾸기] 뒤 인쇄 대기열이 비기를 기다리는 상한
 HTTP_TIMEOUT = 30
 AFTER_UPDATE_ARG = "--after-update"
+#: 교체 스크립트가 새 판의 '켜졌음' 표시(update-ok-<판>)를 기다리는 상한(초)과 한 번 쉬는 간격(초, ping -n 3 ≈ 2초).
+#: onefile 첫 실행은 프로그램 파일을 풀어야 해 저사양 PC 에서 수십 초가 걸린다 — 너무 줄이면 멀쩡한 새 판을 되돌린다.
+#: 되돌린 판은 그 PC 에서 다시 받지 않으므로 잘못 되돌리는 쪽이 더 비싸다 — 백신 검사까지 겹칠 것을 보고 180초(2026-12-02 검토)
+HEALTH_WAIT = 180
+HEALTH_STEP = 2
+#: 새 판이 켜진 뒤 자기 /health 를 묻는 횟수 · 간격 (confirm_running) — 서버가 '떴다' 고 한 뒤라 보통 첫 번에 답한다
+CONFIRM_TRIES = 30
+CONFIRM_GAP = 1.0
+OK_PREFIX = "update-ok-"
+BAD_LIST_NAME = "update-bad-versions.txt"
+#: onefile 이 풀어 켠 안쪽 exe 의 이름 (build_release.py 의 EXE_NAME) — 깔린 exe 이름(예: KogongjangPrinter-1.0.6.exe)과 다를 수 있어
+#: 되돌릴 때 둘 다 끈다
+CHILD_IMAGE = "KogongjangPrinter.exe"
+#: 나눠 내보내기 — 릴리스가 나온 뒤 이 시간(초) 동안은 STAGED_PERCENT % 의 PC 만 받는다
+STAGED_FOR = 24 * 3600
+STAGED_PERCENT = 10
 
 
 def parse_version(text):
@@ -116,7 +142,8 @@ def pick_asset(release):
             logger.warning("[업데이트] %s 의 %s 에 지문(SHA256)이 없어 받지 않습니다", tag, name)
             return None
         return {"tag": tag, "url": a.get("browser_download_url") or "", "size": int(a.get("size") or 0),
-                "sha256": digest[7:].lower(), "name": name, "notes": release.get("body") or ""}
+                "sha256": digest[7:].lower(), "name": name, "notes": release.get("body") or "",
+                "published_at": release.get("published_at") or ""}   # 나눠 내보내기 (rollout_allows, 2026-12-02)
     return None
 
 
@@ -175,16 +202,182 @@ def download(asset, dest, opener=urllib.request.urlopen, deadline=None, clock=ti
     return dest
 
 
+# ---- 새 판이 켜졌다는 표시 · 되돌린 판 목록 · 나눠 내보내기 (2026-12-02) ------------------------------------------
+def state_dir():
+    """표시(update-ok-<판>)와 되돌린 판 목록을 두는 폴더 — 설정과 같은 %LOCALAPPDATA%\\KogongjangPrinter.
+    쓸 수 없으면(백신 · 권한) 임시 폴더 아래 같은 이름. 교체 스크립트를 만드는 옛 판과 표시를 남기는 새 판이 같은 사용자로
+    같은 순서로 고르므로 같은 폴더가 된다 — 다른 폴더를 보면 새 판이 멀쩡해도 되돌린다."""
+    base = os.environ.get("LOCALAPPDATA")
+    folders = ([os.path.join(base, APP_DIR_NAME)] if base else []) + [os.path.join(tempfile.gettempdir(), APP_DIR_NAME)]
+    for folder in folders:
+        probe = os.path.join(folder, f".probe-{os.getpid()}-{threading.get_ident()}")
+        try:
+            os.makedirs(folder, exist_ok=True)
+            with open(probe, "w", encoding="utf-8"):
+                pass
+            os.remove(probe)
+            return folder
+        except OSError:
+            continue
+    return folders[-1]
+
+
+def version_key(text):
+    """'v1.0.7' · '1.0.7' → '1.0.7' — 표시 파일 이름과 되돌린 판 목록을 태그 · VERSION 어느 쪽에서도 같은 꼴로. 숫자가 없으면 ''."""
+    return ".".join(str(n) for n in parse_version(text))
+
+
+def ok_marker(version, folder=None):
+    """새 판이 켜져 /health 에 답했다는 표시 파일 — update-ok-1.0.7."""
+    return os.path.join(folder or state_dir(), OK_PREFIX + version_key(version))
+
+
+def bad_list_path(folder=None):
+    """되돌린 판 목록 — 교체 스크립트가 한 줄에 태그 하나씩 덧붙인다."""
+    return os.path.join(folder or state_dir(), BAD_LIST_NAME)
+
+
+def bad_versions(folder=None):
+    """되돌린 판들 {'1.0.7', …}. 목록이 없으면 빈 것."""
+    try:
+        with open(bad_list_path(folder), "r", encoding="utf-8-sig", errors="replace") as f:
+            return {key for key in (version_key(line) for line in f) if key}
+    except OSError:
+        return set()
+
+
+def is_bad(tag, folder=None):
+    """이 PC 에서 켜지지 않아 되돌린 판인가 — 그 태그는 다시 받지도 바꾸지도 않는다."""
+    key = version_key(tag)
+    return bool(key) and key in bad_versions(folder)
+
+
+def mark_update_ok(version=VERSION, folder=None):
+    """새 판이 제대로 켜졌다는 표시를 남긴다 (교체 스크립트가 기다린다). 남겼으면 그 경로, 못 남기면 None."""
+    path = ok_marker(version, folder)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(_now_iso())
+    except OSError as e:
+        logger.warning("[업데이트] 새 판이 켜졌다는 표시를 남기지 못했습니다 — 교체 스크립트가 옛 판으로 되돌릴 수 있습니다: %s", e)
+        return None
+    logger.info("[업데이트] v%s 이 켜져 응답합니다 — 표시를 남겼습니다 (%s)", version_key(version), path)
+    return path
+
+
+#: 자기 /health 는 프록시를 거치지 않는다 — 윈도우 프록시 설정이 127.0.0.1 을 빼 두지 않으면 프록시로 가 답을 못 받는다
+_direct_open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+
+def confirm_running(port, version=VERSION, opener=None, tries=CONFIRM_TRIES, gap=CONFIRM_GAP, sleep=time.sleep,
+                    folder=None):
+    """이 프로그램의 서버가 /health 에 이 앱 · 이 판으로 답하면 표시를 남긴다 (mark_update_ok). 남겼으면 그 경로, 아니면 None.
+    '서버가 떴다'(uvicorn started)만이 아니라 실제로 요청을 받아 답하는지 본다 — 키오스크가 쓰는 것이 그 답이다."""
+    opener = opener or _direct_open
+    url = f"http://127.0.0.1:{int(port)}/health"
+    last = None
+    for attempt in range(max(1, tries)):
+        if attempt:
+            sleep(gap)
+        try:
+            with opener(url, timeout=2) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            last = e
+            continue
+        if isinstance(body, dict) and body.get("app") == APP_ID and version_key(body.get("version")) == version_key(version):
+            return mark_update_ok(version, folder)
+        last = f"다른 답: {body!r}"
+    logger.warning("[업데이트] 새 판 v%s 의 서버가 /health 에 답하지 않아 켜졌다는 표시를 남기지 않습니다 — 교체 스크립트가 "
+                   "옛 판으로 되돌립니다: %s", version, last)
+    return None
+
+
+def confirm_after_update(port, **kw):
+    """업데이트로 켜진 뒤 서버가 뜨면 부른다 (app/gui.py) — 뒤 스레드에서 confirm_running. 스레드 또는 None(포트 모름)."""
+    if not port:
+        return None
+    thread = threading.Thread(target=confirm_running, args=(port,), kwargs=kw, daemon=True, name="update-confirm")
+    thread.start()
+    return thread
+
+
+def rollout_bucket(device_id):
+    """기기 ID → 0~99 칸. 같은 ID 는 늘 같은 칸 (sha256 — 파이썬 hash() 는 켤 때마다 바뀐다)."""
+    digest = hashlib.sha256(str(device_id or "").encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) % 100
+
+
+def _epoch(text):
+    """GitHub 의 '2026-12-02T01:23:45Z' → 초. 모르면 None."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        when = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.timestamp()
+
+
+def rollout_allows(published_at, device_id, now):
+    """나눠 내보내기 — 이 PC 가 지금 이 릴리스를 받아도 되나. 순수 함수 (now 는 초).
+    나온 지 STAGED_FOR(24시간)가 지났거나 나온 때를 모르면 모두. 그 안이면 칸(rollout_bucket)이 STAGED_PERCENT 보다 작은 PC 만.
+    PC 시계가 늦어 '아직 안 나온' 것으로 보이면 24시간 안으로 친다."""
+    published = _epoch(published_at)
+    if published is None or now - published >= STAGED_FOR:
+        return True
+    return rollout_bucket(device_id) < STAGED_PERCENT
+
+
+def _device_of(config):
+    """이 PC 의 기기 ID (app/place.py) — 설정에 있으면 그것, 없으면 만들어 남긴다 (설정에 쓸 수 없는 가짜 설정이면 '')."""
+    value = config.get("device_id", "") if config else ""
+    if isinstance(value, str) and value:
+        return value
+    if config is None or not hasattr(config, "set"):
+        return ""
+    from . import place
+    try:
+        return place.device_id(config)
+    except Exception:
+        return ""
+
+
+def hold_reason(asset, config, wall=time.time):
+    """새 판이지만 이 PC 가 지금 받지 않는 까닭 (화면 · 로그 한 줄), 받아도 되면 None.
+    되돌린 판이면 영영 받지 않고, 나온 지 24시간이 안 됐고 이 PC 가 먼저 받는 10% 가 아니면 기다린다."""
+    tag = asset.get("tag") or ""
+    if is_bad(tag):
+        return f"새 판 {tag} 은 이 PC 에서 켜지지 않아 되돌린 판이라 받지 않습니다 (다음 판을 기다립니다)"
+    if not rollout_allows(asset.get("published_at"), _device_of(config), wall()):
+        return f"새 판 {tag} 은 나온 지 하루가 안 되어 일부 PC 만 먼저 받습니다 — 이 PC 는 하루 뒤 받습니다"
+    return None
+
+
 WAIT_LIMIT = 60   # 교체 스크립트가 옛 프로그램이 끝나길 기다리는 최대 횟수(약 1초씩) — 넘으면 강제로 끈다
+UNSWAP_TRIES = 15  # 되돌릴 때 .bak 을 제자리로 옮기기를 이만큼(약 2초씩) — 막 끈 exe 는 잠깐 잠겨 있다
 
 
-def swap_script(exe, downloaded, pids, log_path):
+def _bat_safe(tag):
+    """스크립트에 넣는 태그 — 글자 · 숫자 · . _ + - 만 (%, &, 따옴표 같은 cmd 의 특수 글자가 끼지 않게)."""
+    return re.sub(r"[^0-9A-Za-z._+-]", "", tag or "")
+
+
+def swap_script(exe, downloaded, pids, log_path, tag=None, state=None):
     """교체 스크립트(.cmd) 내용. pids 가 모두 끝나길 기다린 뒤 바꾸고 다시 켠다. 실패하면 .bak 을 되돌리고 옛 판을 켠다.
 
     2026-11-30 현장(0.0.9 → 1.0.0)에서 `tasklist | find` 가 끝나지 않아 교체가 멈췄다(빈 'find' 창만 떠 있음).
     그래서 ① 파이프 대신 파일로 받아 findstr 로 보고, ② 기다림에 상한(WAIT_LIMIT)을 두어 넘으면 강제로 끄고 넘어가며,
     ③ 1초 쉬기는 콘솔 입력이 필요 없는 ping 으로 한다(timeout 은 콘솔이 없으면 바로 실패한다). 스크립트는 숨긴 콘솔에서 돈다
-    (launch_swap — 예전 DETACHED_PROCESS 는 tasklist · find 마다 새 콘솔 창을 띄웠다)."""
+    (launch_swap — 예전 DETACHED_PROCESS 는 tasklist · find 마다 새 콘솔 창을 띄웠다).
+
+    tag 를 주면 (2026-12-02) 새 판을 켠 뒤 그 판의 표시(ok_marker — state 폴더)를 HEALTH_WAIT 초까지 기다린다. 오면 .bak 을
+    지우고, 안 오면 새 판을 끄고(taskkill /IM — 깔린 exe 이름과 onefile 안쪽 이름) .bak 을 되돌려 옛 판을 켜고, 태그를 되돌린 판
+    목록(bad_list_path)에 덧붙인다. 켜기 전에 남아 있던 표시는 지운다 (지난번 것을 보고 성공으로 알지 않게).
+    경로는 모두 set "X=..." 로 따옴표 안에 넣는다 — 띄어쓰기 · 한글 경로(chcp 65001, UTF-8 로 쓴다) 그대로 된다.
+    ※ 이 스크립트는 지금 돌고 있는(옛) 판이 만든다 — 기다리기 · 되돌리기는 이 코드가 깔린 다음 업데이트부터 걸린다."""
     bak = exe + ".bak"
     waits = "\r\n".join(
         f':wait{i}\r\n'
@@ -201,7 +394,8 @@ def swap_script(exe, downloaded, pids, log_path):
         f'goto wait{i}\r\n'
         f':waited{i}'
         for i, pid in enumerate(pids))
-    return "\r\n".join([
+    tag = _bat_safe(tag)
+    head = [
         "@echo off",
         "chcp 65001 >nul",
         f'set "EXE={exe}"',
@@ -209,6 +403,64 @@ def swap_script(exe, downloaded, pids, log_path):
         f'set "BAK={bak}"',
         f'set "LOG={log_path}"',
         f'set "PIDS={log_path}.pids"',
+    ]
+    if tag:
+        state = state or state_dir()
+        head += [
+            f'set "TAG={tag}"',
+            f'set "OK={ok_marker(tag, state)}"',
+            f'set "BADLIST={bad_list_path(state)}"',
+            f'set "IMAGE={os.path.basename(exe)}"',
+        ]
+        # 새 판을 켜고 표시를 기다린다 — 오면 .bak 을 지우고, 안 오면 되돌린다 (2026-12-02)
+        tries = max(1, HEALTH_WAIT // HEALTH_STEP)
+        started = [
+            'if exist "%OK%" del /f /q "%OK%" >nul 2>&1',
+            f'start "" "%EXE%" {AFTER_UPDATE_ARG}',
+            f"echo [%date% %time%] 새 판 %TAG% 을 켰습니다 — {HEALTH_WAIT}초까지 응답을 기다립니다 >> \"%LOG%\"",
+            "set /a H=0",
+            ":health",
+            'if exist "%OK%" goto healthy',
+            "set /a H+=1",
+            f"if %H% GEQ {tries} goto rollback",
+            f"ping -n {HEALTH_STEP + 1} 127.0.0.1 >nul",
+            "goto health",
+            ":healthy",
+            "echo [%date% %time%] 새 판 %TAG% 이 응답합니다 — 옛 판 백업을 지웁니다 >> \"%LOG%\"",
+            'del /f /q "%BAK%" >nul 2>&1',
+            'del /f /q "%OK%" >nul 2>&1',
+            "goto end",
+            ":rollback",
+            f"echo [%date% %time%] 새 판 %TAG% 이 {HEALTH_WAIT}초 안에 응답하지 않아 옛 판으로 되돌립니다 >> \"%LOG%\"",
+            'taskkill /F /IM "%IMAGE%" >nul 2>&1',
+            f'taskkill /F /IM "{CHILD_IMAGE}" >nul 2>&1',
+            "set /a R=0",
+            ":unswap",
+            "ping -n 3 127.0.0.1 >nul",
+            'move /y "%BAK%" "%EXE%" >nul 2>&1 && goto unswapped',
+            "set /a R+=1",
+            f"if %R% GEQ {UNSWAP_TRIES} goto unswapfail",
+            'taskkill /F /IM "%IMAGE%" >nul 2>&1',
+            f'taskkill /F /IM "{CHILD_IMAGE}" >nul 2>&1',
+            "goto unswap",
+            ":unswapfail",
+            # 옛 판을 제자리로 못 옮겼다 — exe 자리는 새 판 그대로다. 아무것도 안 켜 두는 것보다는 새 판을 다시 켠다 (.bak 은 남긴다)
+            # (echo 에 경로를 넣지 않는다 — 경로의 & 같은 글자가 명령으로 읽힌다)
+            "echo [%date% %time%] 옛 판을 되돌리지 못했습니다 — 새 판을 다시 켭니다. 옛 판은 exe 옆 .bak 에 있습니다 >> \"%LOG%\"",
+            'start "" "%EXE%"',
+            "goto end",
+            ":unswapped",
+            '>>"%BADLIST%" echo %TAG%',
+            "echo [%date% %time%] 옛 판으로 되돌렸습니다 — %TAG% 은 이 PC 에서 다시 받지 않습니다 >> \"%LOG%\"",
+            'start "" "%EXE%"',
+            "goto end",
+        ]
+    else:
+        started = [
+            f'start "" "%EXE%" {AFTER_UPDATE_ARG}',
+            "goto end",
+        ]
+    return "\r\n".join(head + [
         "set /a W=0",
         "echo [%date% %time%] 업데이트 시작 >> \"%LOG%\"",
         waits,
@@ -219,8 +471,7 @@ def swap_script(exe, downloaded, pids, log_path):
         'move /y "%EXE%" "%BAK%" >nul 2>&1 || goto retry',
         'move /y "%NEW%" "%EXE%" >nul 2>&1 || goto restore',
         "echo [%date% %time%] 교체 완료 >> \"%LOG%\"",
-        f'start "" "%EXE%" {AFTER_UPDATE_ARG}',
-        "goto end",
+    ] + started + [
         ":retry",
         "set /a TRIES+=1",
         "if %TRIES% GEQ 30 goto fail",
@@ -406,6 +657,11 @@ def verified_pending(exe, current=VERSION):
     if not is_newer(meta["tag"], current):
         discard_pending(exe)
         return None
+    if is_bad(meta["tag"]):
+        # 이 PC 에서 켜지지 않아 되돌린 판 — 받아 둔 것이 남았어도 다시 바꾸지 않는다 (2026-12-02)
+        logger.warning("[업데이트] 받아 둔 %s 은 이 PC 에서 되돌린 판이라 버립니다", meta["tag"])
+        discard_pending(exe)
+        return None
     path = download_path(exe)
     if not matches(path, int(meta.get("size") or 0), meta["sha256"].lower()):
         logger.warning("[업데이트] 받아 둔 %s 의 지문이 맞지 않아 버립니다", meta["tag"])
@@ -414,8 +670,9 @@ def verified_pending(exe, current=VERSION):
     return {**meta, "path": path}
 
 
-def launch_swap(exe, downloaded):
-    """교체 스크립트를 숨긴 콘솔로 띄운다 — 이 프로그램(과 onefile 바깥 exe)이 끝나면 바꾸고 다시 켠다. 부른 쪽은 곧 끝나야 한다."""
+def launch_swap(exe, downloaded, tag=None):
+    """교체 스크립트를 숨긴 콘솔로 띄운다 — 이 프로그램(과 onefile 바깥 exe)이 끝나면 바꾸고 다시 켠다. 부른 쪽은 곧 끝나야 한다.
+    tag(바꿀 판)를 주면 스크립트가 새 판이 켜져 응답하는지 기다렸다가 안 되면 되돌린다 (swap_script, 2026-12-02)."""
     pids = [os.getpid()]
     parent = os.environ.get("NUITKA_ONEFILE_PARENT")
     if parent and parent.isdigit():
@@ -423,7 +680,7 @@ def launch_swap(exe, downloaded):
     log_path = os.path.join(tempfile.gettempdir(), "KogongjangPrinter-update.log")
     script = os.path.join(tempfile.gettempdir(), f"KogongjangPrinter-update-{os.getpid()}.cmd")
     with open(script, "w", encoding="utf-8", newline="") as f:
-        f.write(swap_script(exe, downloaded, pids, log_path))
+        f.write(swap_script(exe, downloaded, pids, log_path, tag=tag))
     # 숨긴 콘솔 하나에서 돈다 — DETACHED_PROCESS 를 같이 주면 CREATE_NO_WINDOW 가 무시되어 콘솔이 없고,
     # 스크립트가 부르는 tasklist · findstr · ping 이 저마다 새 창을 띄운다(2026-11-30 현장).
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -447,6 +704,10 @@ def fetch_at_boot(config, exe, opener=urllib.request.urlopen, clock=time.monoton
             sleep(BOOT_CHECK_GAP)
     asset = pick_asset(rel)
     if asset is None or not is_newer(asset["tag"]):
+        return None
+    held = hold_reason(asset, config)
+    if held:
+        logger.warning("[업데이트] %s", held)   # 되돌린 판 · 나눠 내보내기 (2026-12-02) — 지금 판으로 켠다
         return None
     dest = download_path(exe)
     logger.warning("[업데이트] 켤 때 새 판 %s 을 받습니다 (지금 v%s, 최대 %d초)", asset["tag"], VERSION, BOOT_DOWNLOAD_FOR)
@@ -495,7 +756,7 @@ def apply_on_boot(config, exe=None, argv=None, enabled=None, opener=urllib.reque
         # 횟수를 못 남기면 바꾸다 실패할 때 켤 때마다 끝없이 되풀이한다 (교체 실패 → 옛 판 켬 → 또 교체) — 이번엔 하지 않는다
         logger.warning("[업데이트] 켤 때 바꾸려 한 횟수를 남기지 못해 %s 로 바꾸지 않습니다", ready["tag"])
         return None
-    launch_swap(exe, ready["path"])
+    launch_swap(exe, ready["path"], ready["tag"])
     logger.warning("[업데이트] 켤 때 받아 둔 %s 로 바꿉니다", ready["tag"])
     return ready["tag"]
 
@@ -527,6 +788,7 @@ class Updater:
         self.status = ""           # 화면 · /status 에 보일 한 줄
         self._status_ready = False  # status 가 '받아 두었습니다 — 언제 바뀝니다' 인가 (보일 때마다 '언제' 를 새로 쓴다)
         self._applying = False
+        self._held = None          # 지난 확인에서 받지 않은 까닭 (hold_reason) — 같은 줄을 매번 로그에 남기지 않게
         self._check_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -604,6 +866,18 @@ class Updater:
         if asset is None or not is_newer(asset["tag"]):
             self._set_status(f"최신 판입니다 (v{VERSION})")
             return None
+        held = hold_reason(asset, self.config, self.wall)
+        if held:
+            # 되돌린 판이거나 나눠 내보내는 중 (2026-12-02) — 받지 않는다. 이미 받아 둔 (그보다 낮은) 판은 그대로 쓴다
+            if held != self._held:
+                logger.warning("[업데이트] %s", held)   # 한 시간마다 같은 줄을 쌓지 않게 바뀔 때만
+            self._held = held
+            if self.ready:
+                self._set_ready_status(self.ready["tag"], "받아 두었습니다")
+            else:
+                self._set_status(held)
+            return None
+        self._held = None
         dest = download_path(self.exe)
         fresh = not matches(dest, asset["size"], asset["sha256"])
         if fresh:
@@ -723,7 +997,7 @@ class Updater:
                 self.ready = None
                 self._wake.set()
                 return False
-            launch_swap(self.exe, ready["path"])
+            launch_swap(self.exe, ready["path"], ready["tag"])
             launched = True
             logger.warning("[업데이트] %s 로 바꾸려고 프로그램을 다시 켭니다", ready["tag"])
             events.note(events.update_night(ready["tag"]) if night else events.update_swapping(ready["tag"]))

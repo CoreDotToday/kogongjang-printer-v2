@@ -126,6 +126,85 @@ class PrintImageDuplexTest(unittest.TestCase):
         self.assertIn("뒷면", caught.exception.detail)
 
 
+def gif(*colors, size=(200, 120)):
+    frames = [Image.new("RGB", size, c) for c in colors]
+    buf = io.BytesIO()
+    frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    return buf.getvalue()
+
+
+def tiff(*colors, size=(200, 120)):
+    frames = [Image.new("RGB", size, c) for c in colors]
+    buf = io.BytesIO()
+    frames[0].save(buf, "TIFF", save_all=True, append_images=frames[1:])
+    return buf.getvalue()
+
+
+class OnePageIntakeTest(unittest.TestCase):
+    """back 없이 온 그림은 늘 한 쪽 · 흰 바탕 (2026-12-02) — 움직이는 GIF 가 프레임마다 카드 한 장씩 나가지 않게."""
+
+    def take(self, upload, back=None, supports=True):
+        submitted = {}
+
+        def submit(path, printer, **kw):
+            submitted["path"] = path
+            submitted["pages"] = duplex.pages(path)
+            submitted["filename"] = kw.get("filename")
+            with Image.open(path) as img:
+                submitted["mode"] = img.mode
+                submitted["pixel"] = img.convert("RGB").getpixel((5, 5))
+            return "job-1"
+
+        box = mock.Mock()
+        box.get.return_value = None
+        with mock.patch.object(api, "_get_printed", return_value=box), \
+                mock.patch.object(api, "_route_card", return_value=("CARD", None, "first")), \
+                mock.patch.object(api.printing, "supports_duplex", return_value=supports) as caps, \
+                mock.patch.object(api.jobs, "submit", side_effect=submit):
+            result = api._take_print(upload, None, None, None, None, {"job_key": "k-1"}, back)
+        return result, submitted, caps
+
+    def test_an_animated_gif_prints_only_its_first_frame(self):
+        with self.assertLogs(api.logger, "WARNING") as logs:
+            result, submitted, caps = self.take(Upload(gif("red", "blue", "green"), "moving.gif"))
+        self.assertEqual(submitted["pages"], 1)
+        self.assertEqual(submitted["filename"], "moving.png")
+        self.assertEqual(submitted["pixel"], (255, 0, 0))     # 첫 프레임
+        self.assertNotIn("duplex", result)
+        caps.assert_not_called()                                # 한 쪽이니 양면을 묻지 않는다
+        self.assertIn("3쪽", logs.output[0])
+
+    def test_a_multi_page_tiff_without_back_is_one_page(self):
+        with self.assertLogs(api.logger, "WARNING"):
+            _result, submitted, _ = self.take(Upload(tiff("red", "blue"), "two.png"))
+        self.assertEqual(submitted["pages"], 1)
+
+    def test_a_transparent_png_is_flattened_onto_white(self):
+        _result, submitted, _ = self.take(Upload(png(color=(0, 0, 0, 0), mode="RGBA")))
+        self.assertEqual(submitted["pages"], 1)
+        self.assertEqual(submitted["mode"], "RGB")
+        self.assertEqual(submitted["pixel"], (255, 255, 255))
+
+    def test_a_plain_picture_is_left_as_it_is(self):
+        with mock.patch.object(api, "_new_temp", wraps=api._new_temp) as new_temp:
+            _result, submitted, _ = self.take(Upload(png(color="red")))
+        self.assertEqual(new_temp.call_count, 1)                # 받을 때 한 번뿐 — 다시 저장하지 않는다
+        self.assertEqual((submitted["pages"], submitted["filename"]), (1, "card.png"))
+
+    def test_back_still_makes_two_pages_and_asks_for_duplex(self):
+        result, submitted, caps = self.take(Upload(gif("red", "blue")), back=Upload(png(color="blue")))
+        self.assertEqual(submitted["pages"], 2)
+        self.assertTrue(result["duplex"])
+        caps.assert_called_once()
+
+    def test_no_temporary_files_are_left(self):
+        before = set(os.listdir(tempfile.gettempdir()))
+        with self.assertLogs(api.logger, "WARNING"):
+            _result, submitted, _ = self.take(Upload(gif("red", "blue")))
+        os.remove(submitted["path"])   # 큐에 넘긴 파일은 큐 몫 — 여기서는 가짜 큐라 지운다. 받은 GIF 원본은 남지 않아야 한다
+        self.assertEqual(set(os.listdir(tempfile.gettempdir())) - before, set())
+
+
 class SupportsDuplexTest(unittest.TestCase):
     def test_saved_driver_settings_with_duplex_are_trusted(self):
         with mock.patch.object(printing.win32print, "OpenPrinter", side_effect=AssertionError("묻지 않는다")):

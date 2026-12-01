@@ -33,9 +33,16 @@ def pages(path):
         return max(1, int(getattr(img, "n_frames", 1) or 1))
 
 
+def has_alpha(img):
+    """투명한 곳이 있을 수 있는 그림인가 — 알파 채널(RGBA · LA · PA) 이나 투명색(tRNS · GIF 투명 번호)이 있다."""
+    return img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info
+
+
 def _flat(img):
+    """지금 쪽(열면 첫 쪽)을 RGB 로 — 투명한 곳은 흰 바탕에 얹는다.
+    2026-12-02: PA 와 RGB · L 의 투명색(tRNS)도 흰색으로 (예전엔 RGBA · LA · 투명색 있는 P 만 보았다)."""
     img.load()
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+    if has_alpha(img):
         rgba = img.convert("RGBA")
         out = Image.new("RGB", rgba.size, "white")
         out.paste(rgba, mask=rgba.split()[-1])

@@ -1359,6 +1359,10 @@ class PrinterAPILauncher:
             self._append_log("\n✓ 서버가 성공적으로 시작되었습니다!\n")
             events.note(events.server_started())
             after_update, self._after_update = self._after_update, False   # 이번 한 번만 — 다음 [재시작]은 평소처럼 다시 연다
+            if after_update:
+                # 업데이트로 켜진 새 판 — 이 서버가 /health 에 답하면 '켜졌음' 표시를 남긴다. 교체 스크립트가 그 표시를 HEALTH_WAIT(180초)까지
+                # 기다렸다가 안 오면 옛 판으로 되돌린다 (app/updater.py, 2026-12-02). 묻는 건 뒤 스레드에서 — 창을 붙잡지 않게
+                updater.confirm_after_update(getattr(self.server, "port", None))
             if self.kiosk_auto_open_var.get() and self.kiosk_url_var.get().strip():
                 if after_update and kiosk.kiosk_running():
                     # 업데이트로 다시 켜졌다 — 키오스크 창은 그대로 떠 있다. 다시 열면 손님 화면이 처음으로 돌아간다
@@ -1593,6 +1597,10 @@ class PrinterAPILauncher:
         if self.auto_start_var.get():
             self._append_log("자동 실행 모드: 서버를 시작합니다...\n")
             self.start_server()
+        elif self._after_update:
+            # 업데이트로 켜졌는데 서버 자동 시작이 꺼진 PC — 서버를 기다리면 교체 스크립트가 HEALTH_WAIT(180초) 뒤 멀쩡한 새 판을 되돌린다.
+            # 창까지 떴으면 켜진 것으로 본다 (서버가 뜨는 PC 는 _poll_server_started 에서 /health 로 본다, 2026-12-02)
+            updater.mark_update_ok()
 
     def _update_kiosk_url_menu(self):
         """키오스크 URL OptionMenu 값 갱신"""

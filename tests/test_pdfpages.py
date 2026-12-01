@@ -92,6 +92,56 @@ class ToImageTest(unittest.TestCase):
             pdfpages.to_image(self.write(b"%PDF-1.7\nnot really"), os.path.join(self.folder, "out"))
 
 
+class PdfiumLockTest(unittest.TestCase):
+    """pdfium 은 스레드에 안전하지 않다 — 동시에 온 PDF 요청도 한 번에 하나씩 그린다 (2026-12-02)."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.path = os.path.join(self.folder, "in.pdf")
+        with open(self.path, "wb") as f:
+            f.write(pdf("red", "blue"))
+
+    def test_pdfium_is_only_used_while_holding_the_lock(self):
+        import pypdfium2
+        real = pypdfium2.PdfDocument
+        seen = []
+
+        def opened(*a, **kw):
+            seen.append(pdfpages.PDFIUM_LOCK.locked())
+            return real(*a, **kw)
+        with mock.patch.object(pypdfium2, "PdfDocument", side_effect=opened):
+            pdfpages.to_image(self.path, os.path.join(self.folder, "out"))
+        self.assertEqual(seen, [True])
+        self.assertFalse(pdfpages.PDFIUM_LOCK.locked())   # 끝나면 놓는다
+
+    def test_the_lock_is_released_when_the_pdf_is_refused(self):
+        with self.assertRaises(pdfpages.NotPrintable):
+            pdfpages.to_image(os.path.join(self.folder, "missing.pdf"), os.path.join(self.folder, "x"))
+        self.assertFalse(pdfpages.PDFIUM_LOCK.locked())
+
+    def test_many_threads_at_once_all_render(self):
+        import threading
+        results, errors = [], []
+        start = threading.Barrier(6)
+
+        def work(i):
+            try:
+                start.wait()
+                results.append(pdfpages.to_image(self.path, os.path.join(self.folder, f"out-{i}")))
+            except Exception as e:   # 시험이 실패로 알리게 모은다
+                errors.append(e)
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 6)
+        for out, pages, size in results:
+            self.assertEqual((pages, size), (2, (1016, 638)))
+            self.assertEqual(duplex.pages(out), 2)
+
+
 class PrintImagePdfTest(unittest.TestCase):
     def take(self, upload, back=None, supports=True):
         submitted = {}

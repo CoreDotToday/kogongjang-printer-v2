@@ -19,7 +19,7 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
   PC 를 한 번 켜면 최신 판. 인터넷을 20초(`BOOT_CHECK_FOR`)까지 기다리고, 받기가 2분(`BOOT_DOWNLOAD_FOR`)을 넘으면 지금 판으로 켠다.
 - **상태 줄 알약 셋** (`gui.health_pills`): 인터넷 · 인쇄 · 기기 ID 를 따로 칠한다 — 프린터 문제로 Wi-Fi · LAN 이 빨갛게 보이지 않는다.
 - **창 크기 조절** (`gui.freeze_while_resizing`): 끄는 동안 탭 카드를 붙잡고 멈춘 뒤 한 번만 배치 (맥 300걸음 8.0초 → 1.6초).
-- **가볍게**: 화면 깨어남 초당 63 → 6번(`quiet_ctk_loops` · `quiet_textbox` · `LOG_POLL_MS` · `configure_if_changed`),
+- **가볍게**: 화면 깨어남 초당 63 → 3번(`quiet_ctk_loops` · `quiet_textbox` · `next_log_poll`(조용하면 1초까지) · `configure_if_changed`),
   네트워크 WMI 는 주소가 바뀌었거나 2분마다(`network.route_probe`), 키오스크 크롬은 프로필 lockfile 로 먼저(`kiosk.profile_in_use`),
   켤 때 '이미 켜짐' 확인은 듣는 곳이 있을 때만(`printer_server._listening_host`), 서버는 프린터 목록을 기다리지 않는다(`gui._start_on_launch`).
 - **설정 읽기** (`config.Config._choose`): 고정 자리에 쓸 수 없어도 거기 있는 설정은 읽고 쓰기만 exe 옆(`_saved_beside_exe` 표시) —

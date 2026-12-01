@@ -98,7 +98,8 @@ EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위
 #: 창 크기를 끄는 동안 미뤘다가 멈춘 뒤 한 번만 하는 일(스크롤 막대 보이기 · 큰 카드 다시 그리기)의 기다림 (1.0.3 — 크기 조절 렉)
 RESIZE_SETTLE_MS = 120
 # 저사양 PC (1.0.4) — 창이 가만히 있어도 1초에 63번 깨던 것을 줄인다 (맥 실측: 한 코어의 2.8%)
-LOG_POLL_MS = 250             # 기술 기록 · 쉬운 기록 큐를 비우는 주기 (예전 100ms)
+LOG_POLL_MS = 250             # 기술 기록 · 쉬운 기록 큐를 비우는 주기 — 새 기록이 있을 때 (예전 100ms)
+LOG_POLL_IDLE_MS = 1_000      # 새 기록이 없으면 이만큼까지 두 배씩 늘린다 (기록이 들어오면 다시 LOG_POLL_MS)
 APPEARANCE_LOOP_MS = 60_000   # customtkinter 밝은/어두운 모드 확인 (예전 30ms — 이 앱은 밝은 모드로 고정)
 SCALING_LOOP_MS = 2_000       # customtkinter 화면 배율(DPI) 확인 (예전 100ms — 모니터를 옮길 때만 바뀐다)
 TEXTBOX_LOOP_MS = 5_000       # 기록 칸의 스크롤 막대 확인 (예전 200ms — 글을 넣고 뺄 때는 따로 바로 본다)
@@ -217,6 +218,13 @@ def root_configure_only_for_itself(root):
         if event.widget is root:
             handler(event)
     tk.Tk.bind(root, "<Configure>", on_configure)
+
+
+def next_log_poll(current, busy):
+    """다음 기록 확인까지 (ms) — 새 기록이 있었으면 LOG_POLL_MS, 없으면 두 배씩 LOG_POLL_IDLE_MS 까지 (1.0.4)."""
+    if busy:
+        return LOG_POLL_MS
+    return min(LOG_POLL_IDLE_MS, max(LOG_POLL_MS, current) * 2)
 
 
 def quiet_ctk_loops(ctk_module):
@@ -1160,7 +1168,7 @@ class PrinterAPILauncher:
         """쉬운 기록의 새 줄을 [기록] 탭 · 최근 기록에 (update_log 가 LOG_POLL_MS 마다)."""
         lines = events.feed.since(self._feed_seq)
         if not lines:
-            return
+            return False
         self._feed_seq = lines[-1]["seq"]
         box = self.feed_text
         box.configure(state='normal')
@@ -1176,6 +1184,7 @@ class PrinterAPILauncher:
         box.see(tk.END)
         box.configure(state='disabled')
         self._refresh_recent_lines()
+        return True
 
     def _add_kiosk_arg_row(self, text=""):
         """시작 옵션 입력 칸 추가. 첫 칸에는 +(칸 추가), 나머지 칸에는 −(칸 제거) 버튼이 붙는다."""
@@ -1323,21 +1332,25 @@ class PrinterAPILauncher:
         self.start_server()
 
     def update_log(self):
-        """큐에서 로그를 가져와 UI 업데이트 · 자동 업데이트가 끄라고 했으면 닫기"""
+        """큐에서 로그를 가져와 UI 업데이트 · 자동 업데이트가 끄라고 했으면 닫기.
+        새 기록이 없으면 다음 확인을 LOG_POLL_IDLE_MS 까지 두 배씩 늦춘다 (1.0.4 — 가만히 있을 때 1초에 4번 → 1번)."""
+        busy = False
         try:
             while True:
                 self._append_log(self.log_queue.get_nowait())
+                busy = True
         except queue.Empty:
             pass
         try:
-            self._pull_feed()
+            busy = bool(self._pull_feed()) or busy
         except Exception as e:
             logger.debug("쉬운 기록 표시 실패: %s", e)
         if getattr(self, "_quit_for_update", False):
             self._remember_kiosk_inputs()
             self._finish_closing()   # 키오스크 크롬은 그대로 둔다 — 손님 화면이 끊기지 않게
             return
-        self.root.after(LOG_POLL_MS, self.update_log)
+        self._log_poll_ms = next_log_poll(getattr(self, "_log_poll_ms", LOG_POLL_MS), busy)
+        self.root.after(self._log_poll_ms, self.update_log)
 
     def update_ui_state(self, running):
         """UI 상태 업데이트"""

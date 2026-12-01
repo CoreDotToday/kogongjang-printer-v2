@@ -39,5 +39,19 @@ class HealthPillsTest(unittest.TestCase):
         self.assertEqual(dev, ("기기 ID 저장 실패", "bad"))
 
 
+class LogPollTest(unittest.TestCase):
+    """기록 확인 주기 (1.0.4) — 조용하면 1초까지 늘리고, 기록이 들어오면 바로 빠르게."""
+
+    def test_backs_off_when_quiet_and_snaps_back(self):
+        ms = gui.LOG_POLL_MS
+        seen = []
+        for _ in range(5):
+            ms = gui.next_log_poll(ms, busy=False)
+            seen.append(ms)
+        self.assertEqual(seen[:3], [500, 1000, 1000])
+        self.assertEqual(max(seen), gui.LOG_POLL_IDLE_MS)
+        self.assertEqual(gui.next_log_poll(ms, busy=True), gui.LOG_POLL_MS)
+
+
 if __name__ == "__main__":
     unittest.main()

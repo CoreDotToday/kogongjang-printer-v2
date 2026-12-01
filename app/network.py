@@ -21,6 +21,26 @@ logger = logging.getLogger(__name__)
 
 CACHE_SECONDS = 30.0
 TIMEOUT_SECONDS = 15.0
+#: 뒤 스레드 (api.start_monitors, 1.0.4 — 저사양 PC): PROBE_SECONDS 마다 이 PC 가 밖으로 나갈 때 쓰는 주소만 싸게 보고,
+#: 바뀌었거나 FULL_SECONDS 가 지났을 때만 WMI 넷(경로 · 인터페이스 · 어댑터 · 프로필)을 읽는다. 예전엔 30초마다 WMI 넷.
+PROBE_SECONDS = 15.0
+FULL_SECONDS = 120.0
+PROBE_TARGET = ("8.8.8.8", 53)   # UDP connect 만 한다 — 패킷은 나가지 않고, 윈도우가 고른 경로의 내 주소만 알 수 있다
+
+
+def unknown():
+    return {"type": UNKNOWN, "label": LABELS[UNKNOWN]}
+
+
+def route_probe():
+    """밖으로 나갈 때 쓰는 이 PC 의 주소 — 없으면(경로 없음 · 끊김) "". 패킷을 보내지 않고 OS 의 경로 표만 본다 (1ms 안쪽)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(PROBE_TARGET)
+            return sock.getsockname()[0]
+    except OSError:
+        return ""
 
 WIFI, LAN, OTHER, OFFLINE, UNKNOWN = "wifi", "lan", "other", "offline", "unknown"
 LABELS = {WIFI: "Wi-Fi", LAN: "유선 LAN", OTHER: "기타 연결", OFFLINE: "연결 없음", UNKNOWN: "알 수 없음"}
@@ -212,18 +232,27 @@ class Network:
         with self._lock:
             return self._last is not None
 
+    def need_full_read(self, probe, last_probe, last_full_at):
+        """뒤 스레드가 이번에 WMI 를 읽어야 하나 — 아직 값이 없거나 · 내 주소가 바뀌었거나(Wi-Fi ↔ 유선 · 끊김 · 다시 연결)
+        · FULL_SECONDS 가 지났을 때."""
+        if not self.cached() or last_full_at is None:
+            return True
+        if probe != last_probe:
+            return True
+        return self._clock() - last_full_at >= FULL_SECONDS
+
     def peek(self):
         """기억한 값 그대로 (오래됐어도) — 없으면 None. 화면(GUI 스레드)은 이것만 본다: read() 는 기억이 지났으면 그 자리에서
         WMI 를 읽어 1~수 초 걸린다 (새로 읽기는 api.start_monitors 의 뒤 스레드가 CACHE_SECONDS 마다 한다)."""
         with self._lock:
             return dict(self._last) if self._last is not None else None
 
-    def read(self, stale_ok=False):
-        """지금 연결 (CACHE_SECONDS 동안은 기억한 값). 윈도우 · 맥이 아니면 unknown.
+    def read(self, stale_ok=False, fresh=False):
+        """지금 연결 (CACHE_SECONDS 동안은 기억한 값). 윈도우 · 맥이 아니면 unknown. fresh: 기억을 보지 않고 새로 읽는다 (뒤 스레드).
         stale_ok: 기억한 값이 있으면 지났어도 그대로 (GET /status — 새로 읽기는 뒤 스레드가 CACHE_SECONDS 마다 한다.
         예전엔 기억이 막 지난 순간의 /status 가 그 자리에서 WMI 를 읽어 1~수 초 걸려, 3초 안에 답을 바라는 키오스크가 놓쳤다)."""
         with self._lock:
-            if self._last is not None and (stale_ok or self._clock() - self._at < CACHE_SECONDS):
+            if not fresh and self._last is not None and (stale_ok or self._clock() - self._at < CACHE_SECONDS):
                 return dict(self._last)
         if self._mac and not self._windows:
             try:

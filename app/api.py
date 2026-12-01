@@ -674,17 +674,23 @@ def start_monitors():
 
     def refresh_network():
         last = None
+        last_probe, full_at = None, None
         while True:
             try:
-                now = network.network.read()
-                change = events.network_changed(last, now)   # 화면 [기록] — Wi-Fi · 유선 · 끊김이 바뀔 때만
-                if change:
-                    events.note(change)
-                if now.get("type") != "unknown":
-                    last = now
+                # 1.0.4 — 내 주소만 싸게 보고, 바뀌었거나 2분이 지났을 때만 WMI 를 읽는다 (예전 30초마다 WMI 넷)
+                probe = network.route_probe()
+                if network.network.need_full_read(probe, last_probe, full_at):
+                    now = network.network.read(fresh=True)
+                    full_at = time.monotonic()
+                    change = events.network_changed(last, now)   # 화면 [기록] — Wi-Fi · 유선 · 끊김이 바뀔 때만
+                    if change:
+                        events.note(change)
+                    if now.get("type") != "unknown":
+                        last = now
+                last_probe = probe
             except Exception:   # 이 스레드가 죽으면 /status · 화면의 연결 종류가 그때 값으로 굳는다
                 logger.exception("네트워크 종류를 새로 읽지 못했습니다")
-            time.sleep(network.CACHE_SECONDS)
+            time.sleep(network.PROBE_SECONDS)
     threading.Thread(target=refresh_network, daemon=True, name="network-type").start()
 
 
@@ -717,7 +723,7 @@ def status():
     """
     printers = watch.report()
     return {"app": APP_ID, "version": VERSION, "site": place.describe(get_config()),
-            "network": network.network.read(stale_ok=True), "printers": printers, "prints": _get_counter().days(90),
+            "network": network.network.peek() or network.unknown(), "printers": printers, "prints": _get_counter().days(90),
             "update": _update_status(), "last_reject": _last_reject,
             "ok": all(p["ok"] for p in printers), "checked_at": int(time.time())}
 

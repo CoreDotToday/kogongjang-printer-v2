@@ -96,6 +96,37 @@ class NetworkTest(unittest.TestCase):
                          "lan")                                     # 기억이 없으면 읽는다
 
 
+class ProbeTest(unittest.TestCase):
+    """뒤 스레드 (1.0.4) — 내 주소만 싸게 보고, 바뀌었거나 FULL_SECONDS 가 지났을 때만 WMI 를 읽는다."""
+
+    def test_full_read_only_when_needed(self):
+        now = [0.0]
+        runs = []
+        net = network.Network(run=lambda: runs.append(1) or '{"media":"802.3"}', clock=lambda: now[0], windows=True)
+        self.assertTrue(net.need_full_read("192.168.0.5", None, None))       # 아직 값이 없다
+        net.read(fresh=True)
+        full_at = now[0]
+        now[0] = network.PROBE_SECONDS
+        self.assertFalse(net.need_full_read("192.168.0.5", "192.168.0.5", full_at))   # 그대로 — 읽지 않는다
+        self.assertTrue(net.need_full_read("10.0.0.7", "192.168.0.5", full_at))       # Wi-Fi ↔ 유선 (주소 바뀜)
+        self.assertTrue(net.need_full_read("", "192.168.0.5", full_at))               # 끊김
+        now[0] = network.FULL_SECONDS
+        self.assertTrue(net.need_full_read("192.168.0.5", "192.168.0.5", full_at))   # 2분마다 한 번은
+        self.assertEqual(len(runs), 1)
+
+    def test_fresh_skips_the_memory(self):
+        runs = []
+        net = network.Network(run=lambda: runs.append(1) or '{"media":"802.3"}', clock=lambda: 0.0, windows=True)
+        net.read()
+        net.read(fresh=True)
+        self.assertEqual(len(runs), 2)
+
+    def test_probe_answers_quickly_without_raising(self):
+        got = network.route_probe()
+        self.assertIsInstance(got, str)
+        self.assertEqual(network.unknown()["type"], network.UNKNOWN)
+
+
 PORTS = """
 Hardware Port: Ethernet
 Device: en0
@@ -559,13 +590,22 @@ class StatusEndpointTest(unittest.TestCase):
         report = [{"printer": "SL-D540", "ok": False, "problem": "용지가 없습니다", "stuck": False}]
         with mock.patch.object(api, "get_config", return_value=cfg), \
                 mock.patch.object(api.watch, "report", return_value=report), \
-                mock.patch.object(api.network.network, "read", return_value={"type": "wifi", "label": "Wi-Fi"}):
+                mock.patch.object(api.network.network, "peek", return_value={"type": "wifi", "label": "Wi-Fi"}), \
+                mock.patch.object(api.network.network, "read", side_effect=AssertionError("/status 는 WMI 를 기다리지 않는다")):
             got = api.status()
         self.assertEqual(got["site"]["name"], "동탄점")
         self.assertEqual(got["site"]["device_id"], "abc123abc123")
         self.assertEqual(got["network"]["type"], "wifi")
         self.assertFalse(got["ok"])
         self.assertEqual(got["printers"][0]["problem"], "용지가 없습니다")
+
+    def test_status_before_the_first_network_read_answers_unknown_at_once(self):
+        """켜진 직후(아직 한 번도 못 읽음) — 예전엔 /status 마다 그 자리에서 WMI 를 읽어 요청 스레드를 붙잡았다 (1.0.4)."""
+        with mock.patch.object(api, "get_config", return_value=FakeConfig({})), \
+                mock.patch.object(api.watch, "report", return_value=[]), \
+                mock.patch.object(api.network.network, "peek", return_value=None), \
+                mock.patch.object(api.network.network, "read", side_effect=AssertionError("기다리지 않는다")):
+            self.assertEqual(api.status()["network"]["type"], "unknown")
 
 
 class PrintedTest(unittest.TestCase):

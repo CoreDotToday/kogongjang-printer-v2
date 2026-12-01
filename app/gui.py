@@ -445,6 +445,9 @@ class PrinterAPILauncher:
         self.server = None
         self.is_running = False
         self._server_generation = 0
+        # 업데이트로 다시 켜졌나 — 첫 서버 시작에서 한 번만 쓰고 지운다 (1.0.6). 예전엔 sys.argv 를 매번 봐서, 업데이트 뒤
+        # 앱을 끄기 전까지 [재시작] · 주소 바꾸기가 떠 있는 키오스크 크롬을 그대로 두고 새 주소로 다시 열지 않았다 (현장 2026-12-01)
+        self._after_update = updater.AFTER_UPDATE_ARG in sys.argv
         self.log_queue = queue.Queue()
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.allow_external_var = tk.BooleanVar(value=False)
@@ -1355,13 +1358,14 @@ class PrinterAPILauncher:
         if self.server.started:
             self._append_log("\n✓ 서버가 성공적으로 시작되었습니다!\n")
             events.note(events.server_started())
+            after_update, self._after_update = self._after_update, False   # 이번 한 번만 — 다음 [재시작]은 평소처럼 다시 연다
             if self.kiosk_auto_open_var.get() and self.kiosk_url_var.get().strip():
-                if updater.AFTER_UPDATE_ARG in sys.argv and kiosk.kiosk_running():
+                if after_update and kiosk.kiosk_running():
                     # 업데이트로 다시 켜졌다 — 키오스크 창은 그대로 떠 있다. 다시 열면 손님 화면이 처음으로 돌아간다
                     self._append_log("키오스크 창이 이미 떠 있어 그대로 둡니다\n")
                     events.kiosk_state(True)
                 else:
-                    if updater.AFTER_UPDATE_ARG in sys.argv and kiosk.close_legacy_kiosk():
+                    if after_update and kiosk.close_legacy_kiosk():
                         # 1.0.1 → 1.0.2: 옛 판이 연 창(예전 프로필 CoreDotKiosk)은 새 판이 닫을 수 없다 — 한 번 닫고 새 프로필로 연다
                         self._append_log("예전 판이 연 키오스크 창을 닫고 새로 엽니다 (키오스크 크롬 프로필 이름이 바뀌었습니다)\n")
                     self.root.after(1, self._open_kiosk_chrome)   # 예전 0.5초 쉼 — 서버는 이미 받을 수 있다 (1.0.4)

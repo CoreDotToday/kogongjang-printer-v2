@@ -30,6 +30,28 @@ logger = logging.getLogger(__name__)
 # 프린터 연결 표시 — 연결 여부만 보여 준다 (True 연결됨 / False 미연결 / None 아직 모름)
 LAMP_COLORS = theme.LAMP
 CONNECTION_TEXT = {True: "연결됨", False: "미연결", None: ""}
+def health_pills(net, report, id_unsaved=False):
+    """상태 줄 알약 셋 — [(글, 등급)] (인터넷 · 인쇄 · 기기 ID). 등급 'ok' · 'bad' · 'mute', 글이 비면 감춘다.
+    1.0.4: 예전엔 한 알약에 다 넣어 프린터가 빠지면 인터넷(Wi-Fi · LAN)까지 빨갛게 보였다 — 저마다 따로 칠한다."""
+    if not net:
+        net_pill = ("", "mute")
+    elif net.get("type") == network.OFFLINE or net.get("internet") is False:
+        label = net.get("label") or ""
+        net_pill = (label if net.get("type") == network.OFFLINE else f"{label} · 인터넷 안 됨", "bad")
+    elif net.get("type") == network.UNKNOWN:
+        net_pill = (net.get("label") or "", "mute")
+    else:
+        net_pill = (net.get("label") or "", "ok")
+    bad = [r for r in report if not r["ok"]]
+    if bad:
+        first = bad[0]
+        print_pill = (f"인쇄 문제: {first['printer']} — {first['problem']}" + (f" 외 {len(bad) - 1}대" if len(bad) > 1 else ""),
+                      "bad")
+    else:
+        print_pill = ("인쇄 정상", "ok") if report else ("", "mute")
+    return [net_pill, print_pill, ("기기 ID 저장 실패", "bad") if id_unsaved else ("", "mute")]
+
+
 STATUS_SEP = "  ·  "          # 프린터 선택 목록의 "프린터 이름  ·  연결됨" 구분자
 
 # 크롬 142 부터 공개(HTTPS) 키오스크 사이트가 이 프로그램(localhost)을 부르면 크롬이 '로컬 네트워크' 허용을 묻는다. 이 프로그램이 여는
@@ -550,10 +572,15 @@ class PrinterAPILauncher:
         # 이 PC 의 상태 — 인터넷 연결 종류 · 인쇄 막힘 (GET /status 와 같은 값). 어느 탭에 있든 보이게 정보 카드 아래 줄에
         health_row = ctk.CTkFrame(info_card, fg_color="transparent")
         health_row.pack(fill='x', padx=16, pady=(2, 8))
-        self.health_label = ctk.CTkLabel(
-            health_row, text="", font=f(12, "bold"), text_color=theme.MUTE, fg_color=theme.NONE_BG,
-            corner_radius=12, height=24, anchor='w', justify='left', wraplength=600)
-        self.health_label.pack(side='left')
+        # 알약 셋 — 인터넷 · 인쇄 · 기기 ID 를 따로 칠한다 (1.0.4 — 프린터가 빠져도 인터넷은 초록 그대로)
+        self.health_labels = []
+        for wrap in (220, 420, 160):
+            pill = ctk.CTkLabel(
+                health_row, text="", font=f(12, "bold"), text_color=theme.MUTE, fg_color="transparent",
+                corner_radius=12, height=24, anchor='w', justify='left', wraplength=wrap)
+            pill.pack(side='left', padx=(0, 6))
+            self.health_labels.append(pill)
+        self._health_shown = None
         # 받아 둔 새 판이 언제 바뀌는지 — '새 판은 오늘 밤 22시 이후 바뀜' (위 줄에 붙이면 [지금 바꾸기] 버튼이 밀려 잘린다)
         self.update_note = ctk.CTkLabel(health_row, text="", font=f(12, "bold"), text_color=theme.WARN)
         self.update_note.pack(side='right')
@@ -649,6 +676,7 @@ class PrinterAPILauncher:
         self.basic_body = ctk.CTkScrollableFrame(tab_basic, fg_color="transparent", corner_radius=0, height=200)
         self.basic_body.pack(fill='both', expand=True)
         debounce_redraw(getattr(self.basic_body, "_parent_frame", None))   # 스크롤 칸의 바깥 틀 (투명)
+
         self._hide_scrollbar_when_fits(self.basic_body)
         self._build_server_tab(self.basic_body)
         self._build_kiosk_tab(self.basic_body)
@@ -2035,23 +2063,17 @@ class PrinterAPILauncher:
         """상태 줄 오른쪽 — 인터넷 연결 종류와 인쇄 막힘. 막힌 프린터가 있으면 빨간 글로."""
         if getattr(self, "_closing", False):
             return
-        report = watch.report()
-        bad = [r for r in report if not r["ok"]]
         net = network.network.peek()   # 기억한 값만 — read() 는 기억이 지났으면 WMI 를 그 자리에서 읽어 창이 멈춘다
-        parts = [net["label"]] if net else []
-        if place.device_id_unsaved():
-            parts.append("기기 ID 저장 실패")
-        if bad:
-            first = bad[0]
-            parts.append(f"인쇄 문제: {first['printer']} — {first['problem']}" + (f" 외 {len(bad) - 1}대" if len(bad) > 1 else ""))
-            color, back = theme.BAD, theme.BAD_BG
-        else:
-            parts.append("인쇄 정상" if report else "")
-            color, back = (theme.OK, theme.OK_BG) if report else (theme.MUTE, theme.NONE_BG)
-        text = STATUS_SEP.join(p for p in parts if p)
-        # 정상 초록 · 문제 빨강 알약 — 글이 없으면 바탕도 지운다
-        self.health_label.configure(text=f"  ●  {text}  " if text else "", text_color=color,
-                                    fg_color=back if text else "transparent")
+        pills = health_pills(net, watch.report(), place.device_id_unsaved())
+        # 바뀐 것이 없으면 다시 그리지 않는다 — 5초마다 둥근 알약을 새로 그리면 창 크기를 바꿀 때 더 무겁다
+        if pills != self._health_shown:
+            self._health_shown = pills
+            colors = {"ok": (theme.OK, theme.OK_BG), "bad": (theme.BAD, theme.BAD_BG), "mute": (theme.MUTE, theme.NONE_BG)}
+            for label, (text, grade) in zip(self.health_labels, pills):
+                color, back = colors[grade]
+                # 정상 초록 · 문제 빨강 알약 — 글이 없으면 바탕도 지운다
+                label.configure(text=f"  ●  {text}  " if text else "", text_color=color,
+                                fg_color=back if text else "transparent")
         self.root.after(5000, self._refresh_health)
 
     # ── 업데이트 (1.0.2) ──────────────────────────────

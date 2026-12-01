@@ -6,7 +6,6 @@ import logging
 import re
 import urllib.request
 
-import qrcode
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .template import (
@@ -178,6 +177,7 @@ def _draw_text_element(canvas, el, text, dpi):
 
 
 def _draw_qr_element(canvas, el, data, dpi):
+    import qrcode   # 쓸 때만 (1.0.4) — 키오스크는 템플릿 QR 을 쓰지 않는다. 켤 때 불러오지 않아 그만큼 빠르고 가볍다
     x, y, w, h = _box_px(el, dpi)
     qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=0)
     qr.add_data(data)

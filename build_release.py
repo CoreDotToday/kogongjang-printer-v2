@@ -188,6 +188,14 @@ def build_exe():
         "--include-module=pywintypes",
         "--include-module=pythoncom",    # 방화벽 상태 · 키오스크 크롬 찾기를 COM 으로 — PowerShell 을 띄우지 않는다 (2026-10-24)
         "--include-package=win32com",
+        # 1.0.4 — exe 를 가볍게: win32com 의 시험 · 예제 · 서버 예시는 쓰지 않는다 (--include-package 보다 앞선다).
+        # 빼면 안 되는 것을 뺐는지는 CI 의 '빌드한 exe 켜 보기' 가 윈도우에서 직접 본다
+        "--nofollow-import-to=win32com.test",
+        "--nofollow-import-to=win32com.demos",
+        "--nofollow-import-to=win32com.servers",
+        "--nofollow-import-to=uvicorn.protocols.websockets",
+        "--nofollow-import-to=uvicorn.loops.uvloop",
+        "--nofollow-import-to=uvicorn.protocols.http.httptools_impl",
         "--include-package=app",
         "--include-package=qrcode",
         # PDF 인쇄 (app/pdfpages.py, 2026-11-10) — pdfium.dll · version.json 은 Nuitka 의 pypdfium2 설정이 함께 싣는다

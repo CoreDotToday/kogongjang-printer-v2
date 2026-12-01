@@ -2,7 +2,7 @@
 fastapi==0.135.1
 starlette==0.52.1
 pydantic==2.12.5
-uvicorn[standard]==0.41.0
+uvicorn==0.41.0      # 1.0.4: [standard] 를 뺐다 — httptools · websockets · watchfiles · pyyaml · dotenv 를 쓰지 않는다 (app/server.py 가 h11 · 웹소켓 없음으로 정함)
 python-multipart==0.0.22
 pillow==12.1.1
 pywin32==311; sys_platform == "win32"

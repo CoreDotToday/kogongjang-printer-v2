@@ -189,6 +189,11 @@ class UvicornServer:
             port=self.port,
             log_level="info",
             access_log=True,
+            # 1.0.4 — 정해 둔다: 키오스크와 이 PC 안에서 주고받는 가벼운 요청뿐이라 웹소켓 · httptools · uvloop 가 필요 없다.
+            # 'auto' 면 깔려 있는 것을 골라 쓰므로 exe 에 같이 넣어야 했다 (requirements 의 uvicorn[standard] → uvicorn)
+            http="h11",
+            ws="none",
+            loop="asyncio",
         )
         self.server = uvicorn.Server(config)
 

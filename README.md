@@ -22,6 +22,11 @@ Windows PC의 로컬 프린터를 HTTP API로 노출하는 데스크톱 앱의 �
 - **가볍게**: 화면 깨어남 초당 63 → 6번(`quiet_ctk_loops` · `quiet_textbox` · `LOG_POLL_MS` · `configure_if_changed`),
   네트워크 WMI 는 주소가 바뀌었거나 2분마다(`network.route_probe`), 키오스크 크롬은 프로필 lockfile 로 먼저(`kiosk.profile_in_use`),
   켤 때 '이미 켜짐' 확인은 듣는 곳이 있을 때만(`printer_server._listening_host`), 서버는 프린터 목록을 기다리지 않는다(`gui._start_on_launch`).
+- **설정 읽기** (`config.Config._choose`): 고정 자리에 쓸 수 없어도 거기 있는 설정은 읽고 쓰기만 exe 옆(`_saved_beside_exe` 표시) —
+  풀리면 더 나중인 exe 옆 것을 되가져온다. 표시 없는 exe 옆 설정(≤2.10.9)은 고정 자리에 설정이 있으면 읽지 않는다.
+- **exe 묶음**: `uvicorn[standard]` → `uvicorn` (서버는 `http="h11"` · `ws="none"` · `loop="asyncio"` 로 정함), win32com 시험 · 예제 ·
+  uvicorn 웹소켓 · httptools · uvloop 는 `--nofollow-import-to`. CI `빌드한 exe 켜 보기` 가 빌드한 exe 로 서버 · `/health` · `/status` ·
+  `/print-image`(없는 프린터 → 400)를 확인해야 릴리스를 만든다.
 
 ### 1.0.3 — USB 프린터 자동 찾기 · USB 용지 감지 · 카메라 자동 허용 · 창 렉
 

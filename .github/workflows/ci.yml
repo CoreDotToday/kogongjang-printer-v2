@@ -65,6 +65,50 @@ jobs:
       - name: Nuitka onefile build
         shell: cmd
         run: echo. | python build_release.py
+      # 빌드한 exe 를 진짜로 켜 본다 (1.0.4 — exe 에서 안 쓰는 묶음을 뺐다: 빼면 안 되는 것을 뺐으면 윈도우에서 켜자마자 죽는다).
+      # 시험 설정(자동 실행 켬)으로 켜서 서버가 뜨는지, /health · /status 가 답하는지, 인쇄 요청(multipart · PIL)이 끝까지 도는지 본다.
+      # 실패하면 여기서 멈춰 릴리스를 만들지 않는다. 자동 업데이트도 켜 둔다 — 켤 때 새 판 확인(HTTPS)도 exe 에서 한 번 돈다
+      - name: 빌드한 exe 켜 보기
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = python -c "from app import VERSION; print(VERSION)"
+          $exe = (Resolve-Path "release/KogongjangPrinter-$v.exe").Path
+          $lad = Join-Path $env:RUNNER_TEMP "smoke-lad"
+          $dir = Join-Path $lad "KogongjangPrinter"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          '{"auto_start": true, "port": 8000}' | Set-Content -Encoding utf8 (Join-Path $dir "config.json")
+          # 자동 실행 등록(HKCU Run)이 있어야 '자동 실행 모드' 로 서버를 켠다 — 이 러너는 쓰고 버린다
+          python -c "import sys, winreg; from app.autostart import REGISTRY_KEY as K, REGISTRY_VALUE_NAME as N; k = winreg.CreateKey(winreg.HKEY_CURRENT_USER, K); winreg.SetValueEx(k, N, 0, winreg.REG_SZ, chr(34) + sys.argv[1] + chr(34))" $exe
+          $env:LOCALAPPDATA = $lad
+          $p = Start-Process -FilePath $exe -PassThru
+          $ok = $false
+          try {
+            for ($i = 0; $i -lt 90; $i++) {
+              Start-Sleep -Seconds 2
+              if ($p.HasExited) { throw "exe 가 스스로 끝났습니다 (종료 코드 $($p.ExitCode))" }
+              try { $h = Invoke-RestMethod "http://127.0.0.1:8000/health" -TimeoutSec 3; $ok = $true; break } catch { }
+            }
+            if (-not $ok) { throw "3분 안에 서버가 뜨지 않았습니다" }
+            Write-Host "health: $($h | ConvertTo-Json -Compress)"
+            if ($h.app -ne "kogongjang-printer" -or $h.version -ne $v) { throw "health 가 이상합니다" }
+            $st = Invoke-RestMethod "http://127.0.0.1:8000/status" -TimeoutSec 10
+            Write-Host "status: network=$($st.network.type) printers=$($st.printers.Count) version=$($st.version)"
+            if ($st.version -ne $v) { throw "status 판이 다릅니다" }
+            python -c "from PIL import Image; Image.new('RGB', (40, 40), 'white').save('smoke.png')"
+            $code = curl.exe -s -o smoke-answer.txt -w "%{http_code}" -F "file=@smoke.png;type=image/png" -F "printer=없는-시험-프린터" http://127.0.0.1:8000/print-image
+            Write-Host "print-image: $code $(Get-Content -Raw smoke-answer.txt)"
+            if ($code -ne "400") { throw "없는 프린터로 보낸 인쇄가 400 이 아닙니다 ($code)" }
+            Start-Sleep -Seconds 2
+            if ($p.HasExited) { throw "요청 뒤 exe 가 끝났습니다" }
+            Invoke-RestMethod "http://127.0.0.1:8000/health" -TimeoutSec 3 | Out-Null
+            Write-Host "exe 켜 보기 통과"
+          } finally {
+            Get-ChildItem -Recurse (Join-Path $dir "logs") -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "----- $($_.Name)"; Get-Content -Tail 60 $_.FullName }
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+            Get-Process -Name "KogongjangPrinter*" -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
       - name: 옛 이름 사본 (1.0.1 까지의 자동 업데이트가 찾는 CoreDotPrinter-<판>.exe — 같은 파일)
         shell: bash
         run: |

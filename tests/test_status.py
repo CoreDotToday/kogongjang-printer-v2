@@ -674,3 +674,36 @@ class JobsOnDoneTest(unittest.TestCase):
             q.submit(p, printer, on_done=seen.append)
         q._queue.join()
         self.assertEqual(seen, ["done", "error"])
+
+
+class AccessLogFilterTest(unittest.TestCase):
+    def test_health_and_status_polls_are_not_logged(self):
+        """1.0.4 — 키오스크가 30초마다 부르는 /status 가 server.log 를 채우지 않게."""
+        import logging
+
+        from app import server
+
+        def rec(msg):
+            return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, msg, None, None)
+        f = server.HealthAccessFilter()
+        self.assertFalse(f.filter(rec('127.0.0.1:5 - "GET /status HTTP/1.1" 200')))
+        self.assertFalse(f.filter(rec('127.0.0.1:5 - "GET /health HTTP/1.1" 200')))
+        self.assertTrue(f.filter(rec('127.0.0.1:5 - "POST /print-image HTTP/1.1" 200')))
+
+
+class TempFileTest(unittest.TestCase):
+    def test_a_blocked_temp_folder_fails_at_once(self):
+        """1.0.4 — 쓰기가 막힌 임시 폴더에서 끝없이 다시 하지 않고 바로 PermissionError."""
+        from app import api
+        with mock.patch.object(api.safefile.os, "open", side_effect=PermissionError(13, "거부")) as opened:
+            with self.assertRaises(PermissionError):
+                api._new_temp(".png")
+        self.assertEqual(opened.call_count, 1)
+
+    def test_a_temp_file_is_made_and_writable(self):
+        from app import api
+        f, path = api._new_temp(".png")
+        with f:
+            f.write(b"x")
+        self.assertTrue(os.path.basename(path).startswith("kogongjang-"))
+        os.remove(path)

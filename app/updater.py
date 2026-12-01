@@ -139,10 +139,13 @@ def matches(path, size, sha256):
     return os.path.isfile(path) and (not size or os.path.getsize(path) == size) and sha256_of(path) == sha256
 
 
-def download(asset, dest, opener=urllib.request.urlopen, deadline=None, clock=time.monotonic):
+def download(asset, dest, opener=urllib.request.urlopen, deadline=None, clock=time.monotonic, verified=None):
     """받아서 크기 · 지문을 확인한다. 이미 같은 파일이 받아져 있으면 다시 받지 않는다. 틀리면 지우고 ValueError.
-    deadline(clock 기준)을 넘기면 받던 것을 지우고 TimeoutError — 켤 때 받기가 키오스크를 오래 붙잡지 않게 (1.0.4)."""
-    if matches(dest, asset["size"], asset["sha256"]):
+    deadline(clock 기준)을 넘기면 받던 것을 지우고 TimeoutError — 켤 때 받기가 키오스크를 오래 붙잡지 않게 (1.0.4).
+    verified: 부른 쪽이 dest 를 방금 견줘 봤으면 그 결과 (False = 다름) — 50MB 지문을 또 계산하지 않는다."""
+    if verified is None:
+        verified = matches(dest, asset["size"], asset["sha256"])
+    if verified:
         return dest
     part = dest + ".part"
     req = urllib.request.Request(asset["url"], headers={"User-Agent": USER_AGENT})
@@ -604,23 +607,22 @@ class Updater:
         dest = download_path(self.exe)
         fresh = not matches(dest, asset["size"], asset["sha256"])
         if fresh:
-            # 다른 판을 받아 둔 게 있으면 그 자리에 새로 받는다 — 받는 동안은 바꿀 판이 없다
-            self.ready = None
-            try:
-                os.remove(pending_path(self.exe))
-            except OSError:
-                pass
+            # 다른 판을 받아 둔 게 있으면 그 자리에 새로 받는다 (.part 로 받아 다 맞으면 바꿔 놓는다). 받아 둔 판과 그 기록은
+            # 바꿔 놓기 전까지 그대로 둔다 — 받다 실패해도 이미 확인한 판을 잃지 않게 (1.0.4). 받는 동안 바꾸기는 apply_problem 이 막는다
             self.downloading = True
             self._set_status(f"새 판 {asset['tag']} 을 받는 중입니다")
             logger.warning("[업데이트] %s", self.status)
-        try:
-            download(asset, dest, self.opener)
-        except Exception as e:
-            self._set_status(f"새 판({asset['tag']})을 받지 못했습니다: {e}")
-            logger.warning("[업데이트] %s", self.status)
-            return None
-        finally:
-            self.downloading = False
+            try:
+                download(asset, dest, self.opener, verified=False)
+            except Exception as e:
+                self._set_status(f"새 판({asset['tag']})을 받지 못했습니다: {e}")
+                logger.warning("[업데이트] %s", self.status)
+                if self.ready:
+                    self._set_ready_status(self.ready["tag"], "받아 두었습니다")
+                return None
+            finally:
+                self.downloading = False
+        # 이미 받아 둔 같은 판이면 다시 받지도, 지문을 또 계산하지도 않는다 (1.0.4 — 1시간마다 50MB 를 두 번 계산했다)
         prev = read_pending(self.exe)
         if not (prev and prev["tag"] == asset["tag"] and prev["sha256"].lower() == asset["sha256"]):
             write_pending(self.exe, asset)

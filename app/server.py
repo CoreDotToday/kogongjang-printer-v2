@@ -16,9 +16,11 @@ logger = logging.getLogger(__name__)
 
 
 class HealthAccessFilter(logging.Filter):
-    """/health 요청은 access 로그에서 제외 (폴링 스팸 방지)."""
+    """/health · /status 요청은 access 로그에서 제외 (폴링 스팸 방지 — 1.0.4: 키오스크가 30초마다 부르는 /status 가 하루 2,880줄로
+    server.log(1MB × 3)에서 [USB 진단] 같은 쓸모 있는 줄을 밀어냈다)."""
     def filter(self, record):
-        return "GET /health " not in record.getMessage()
+        message = record.getMessage()
+        return "GET /health " not in message and "GET /status " not in message
 
 
 _health_filter = HealthAccessFilter()

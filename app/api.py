@@ -21,6 +21,7 @@ __import__("warnings").simplefilter("error", Image.DecompressionBombWarning)
 from starlette.concurrency import run_in_threadpool
 
 from . import APP_ID, VERSION, aliases, compose, devmode, duplex, events, kiosk, livequeue, network, pdfpages, place, printcount, printed, printwatch
+from . import safefile
 from . import printing
 from . import routing
 from . import template as tpl
@@ -505,8 +506,8 @@ def _take_print(file, printer, kind, name, ref, tag, back=None):
     filename = file.filename or ""
     tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = tmp.name
+        tmp, tmp_path = _new_temp(suffix)
+        with tmp:
             _copy_upload_limited(file.file, tmp)
 
         if pdfpages.is_pdf(tmp_path):
@@ -584,21 +585,28 @@ def _from_pdf(pdf_path):
     return out, pages, size
 
 
+def _new_temp(suffix):
+    """인쇄할 그림을 담을 임시 파일 (열린 파일, 경로) — 쓰기가 막힌 임시 폴더에서 멈추지 않는다 (1.0.4, app/safefile.py).
+    tempfile.NamedTemporaryFile · mkstemp 는 윈도우에서 쓰기 거부(PermissionError)를 이름 겹침으로 보고 끝없이 다시 해 요청이 멈췄다."""
+    fd, path = safefile.new_temp(tempfile.gettempdir(), "kogongjang-", suffix)
+    return os.fdopen(fd, "wb"), path
+
+
 def _join_back(front_path, back):
     """받은 뒷면을 앞면과 두 쪽짜리 한 파일로 묶는다. 돌려주는 값: 묶은 파일 (앞면 임시 파일은 지운다).
     뒷면이 그림이 아니면 400 — 앞면만 찍지 않는다 (사이트가 양면을 바랐다)."""
     back_path = joined = None
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            back_path = tmp.name
+        tmp, back_path = _new_temp(".png")
+        with tmp:
             _copy_upload_limited(back.file, tmp)
         try:
             with Image.open(back_path) as img:
                 img.verify()
         except Exception:
             raise HTTPException(status_code=400, detail="뒷면이 유효한 이미지 파일이 아닙니다.")
-        with tempfile.NamedTemporaryFile(delete=False, suffix=duplex.SUFFIX) as tmp:
-            joined = tmp.name
+        tmp, joined = _new_temp(duplex.SUFFIX)
+        tmp.close()
         duplex.two_sided(front_path, back_path, joined)
     except Exception:
         if joined:
@@ -802,8 +810,8 @@ PREVIEW_DPI_MAX = 300   # A4 300dpi ≈ 26MB 캔버스. 600은 요청당 100MB�
 def _render_to_png_file(template, params):
     """조판 후 PNG 임시 파일 경로 반환 (스레드풀에서 실행)."""
     image = compose.render(template, params)
-    fd, tmp_path = tempfile.mkstemp(suffix=".png")
-    os.close(fd)
+    tmp, tmp_path = _new_temp(".png")
+    tmp.close()
     try:
         image.save(tmp_path, "PNG", dpi=(template["dpi"], template["dpi"]))
     except Exception:

@@ -103,6 +103,32 @@ class CheckAndApplyTest(unittest.TestCase):
                             exe=self.exe, enabled=True)
         return u, opener
 
+    def test_an_already_downloaded_version_is_hashed_once(self):
+        """1.0.4 — 받아 둔 같은 판이면 1시간마다의 확인에서 지문을 한 번만 계산한다 (예전 두 번)."""
+        data = b"new exe bytes"
+        u, _opener = self.make(release("v9.0.0", data), data)
+        u.check_once()
+        with mock.patch.object(updater, "sha256_of", wraps=updater.sha256_of) as sha:
+            self.assertEqual(u.check_once()["tag"], "v9.0.0")
+        self.assertEqual(sha.call_count, 1)
+
+    def test_a_failed_download_keeps_the_version_already_ready(self):
+        """1.0.4 — 더 새 판을 받다 실패해도, 이미 받아 확인한 판(과 그 기록)은 그대로 — 켤 때 · 밤에 여전히 바꿀 수 있다."""
+        data = b"v9 exe"
+        u, _opener = self.make(release("v9.0.0", data), data)
+        u.check_once()
+
+        def broken(req, timeout=None):
+            if "api.github.com" in req.full_url:
+                return FakeResp(json.dumps(release("v9.1.0", b"v9.1 exe")).encode())
+            raise OSError("끊김")
+        u.opener = broken
+        with self.assertLogs("app.updater", "WARNING"):
+            self.assertIsNone(u.check_once())
+        self.assertEqual(u.ready["tag"], "v9.0.0")
+        self.assertEqual(updater.verified_pending(self.exe)["tag"], "v9.0.0")
+        self.assertIn("v9.0.0", u.snapshot()["status"])
+
     def test_a_new_version_is_downloaded_checked_and_noted(self):
         data = b"new exe bytes"
         u, opener = self.make(release("v9.0.0", data), data)

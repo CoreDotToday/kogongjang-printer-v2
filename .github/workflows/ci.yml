@@ -3,7 +3,7 @@ name: CI
 # push/PR: Windows에서 단위 테스트 (WSL에서 못 보는 win32·PIL 경로 포함)
 # 태그(v*) 또는 수동 실행: Nuitka onefile 빌드 후 exe 아티팩트 업로드
 # v* 태그면 이어서 GitHub 릴리스(그 태그, Latest)를 만들고 exe 를 붙인다 (1.0.2 — 예전엔 사람이 아티팩트를 받아 릴리스를 만들었다).
-#   붙이는 것: KogongjangPrinter-<판>.exe 와 같은 파일의 옛 이름 CoreDotPrinter-<판>.exe (0.0.9 ~ 1.0.1 의 자동 업데이트는 옛 이름만 찾는다)
+#   붙이는 것: KogongjangPrinter-<판>.exe 하나 (1.0.6 까지는 같은 파일을 옛 이름 CoreDotPrinter-<판>.exe 로도 붙였다 — 1.0.1 이하가 이제 없어 뺐다, 2026-12-01)
 #   그 태그의 릴리스가 이미 있으면 자산만 덮어쓴다. 설명은 app/changelog.py 의 그 판, 없으면 태그 메시지
 on:
   push:
@@ -109,18 +109,11 @@ jobs:
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
             Get-Process -Name "KogongjangPrinter*" -ErrorAction SilentlyContinue | Stop-Process -Force
           }
-      - name: 옛 이름 사본 (1.0.1 까지의 자동 업데이트가 찾는 CoreDotPrinter-<판>.exe — 같은 파일)
-        shell: bash
-        run: |
-          v=$(python -c "from app import VERSION; print(VERSION)")
-          cp "release/KogongjangPrinter-$v.exe" "release/CoreDotPrinter-$v.exe"
-          ls -l release
       - uses: actions/upload-artifact@v7
         with:
           name: KogongjangPrinter-exe
           path: |
             release/KogongjangPrinter-*.exe
-            release/CoreDotPrinter-*.exe
           if-no-files-found: error
       - name: GitHub 릴리스 (v 태그만)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -137,7 +130,6 @@ jobs:
             exit 1
           fi
           new="release/KogongjangPrinter-$v.exe"
-          old="release/CoreDotPrinter-$v.exe"
           if ! python -c "import build_release as b, sys; sys.exit(0 if b.write_release_notes('$v', 'release/notes.md') else 1)"; then
             # changelog 에 그 판이 없으면 태그 메시지로
             git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG" || true
@@ -146,9 +138,9 @@ jobs:
           cat release/notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "릴리스 $TAG 가 이미 있어 자산만 덮어씁니다"
-            gh release upload "$TAG" "$new" "$old" --clobber
+            gh release upload "$TAG" "$new" --clobber
           else
-            gh release create "$TAG" "$new" "$old" --verify-tag --latest \
+            gh release create "$TAG" "$new" --verify-tag --latest \
               --title "코끼리공장 프린터 $v" --notes-file release/notes.md
           fi
           # 업데이터는 자산 지문(digest SHA256)이 있어야 받는다 — GitHub 이 매기는지 확인 (조금 늦을 수 있어 몇 번 본다)

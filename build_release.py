@@ -13,8 +13,6 @@ SPLASH_PATH = os.path.join("dist", "splash.png")
 #: dist 에 만드는 exe · 릴리스 자산 이름 (ASCII — 한글 자산명은 GitHub 이 'default.exe' 로 바꾼다)
 EXE_NAME = "KogongjangPrinter.exe"
 ASSET_PREFIX = "KogongjangPrinter"
-#: 1.0.1 까지의 자산 이름 — 이미 깔린 0.0.9 ~ 1.0.1 은 이 이름만 찾는다. CI 가 같은 exe 를 이 이름으로도 붙인다
-LEGACY_ASSET_PREFIX = "CoreDotPrinter"
 
 
 #: 시작 화면 · 앱 화면이 같이 쓰는 아이마음 관리자 화면 색 (app/theme.py 와 같은 값)
@@ -84,8 +82,7 @@ def release_notes(version):
         if ver == version:
             lines = [f"코끼리공장 프린터 {version} ({date})", ""]
             lines += [f"- {change}" for change in changes]
-            lines += ["", f"- 받을 파일: {ASSET_PREFIX}-{version}.exe. {LEGACY_ASSET_PREFIX}-{version}.exe 는 같은 파일로, "
-                          "1.0.1 이하가 자동 업데이트로 받는 이름입니다."]
+            lines += ["", f"- 받을 파일: {ASSET_PREFIX}-{version}.exe"]
             return "\n".join(lines) + "\n"
     return None
 

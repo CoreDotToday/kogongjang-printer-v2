@@ -13,7 +13,7 @@ class BuildReleaseTest(unittest.TestCase):
     def test_names(self):
         self.assertEqual(build_release.EXE_NAME, "KogongjangPrinter.exe")
         self.assertEqual(build_release.ASSET_PREFIX, "KogongjangPrinter")
-        self.assertEqual(build_release.LEGACY_ASSET_PREFIX, "CoreDotPrinter")   # 1.0.1 까지의 자동 업데이트가 찾는 이름
+        self.assertFalse(hasattr(build_release, "LEGACY_ASSET_PREFIX"))   # 옛 이름(CoreDotPrinter) 사본은 더 붙이지 않는다
 
     def test_the_splash_is_drawn(self):
         from PIL import Image
@@ -30,7 +30,7 @@ class BuildReleaseTest(unittest.TestCase):
         notes = build_release.release_notes(VERSION)
         self.assertTrue(notes.startswith(f"코끼리공장 프린터 {VERSION}"))
         self.assertIn(f"KogongjangPrinter-{VERSION}.exe", notes)
-        self.assertIn(f"CoreDotPrinter-{VERSION}.exe", notes)
+        self.assertNotIn("CoreDotPrinter", notes)
         self.assertIsNone(build_release.release_notes("0.0.0"))
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)

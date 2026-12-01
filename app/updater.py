@@ -6,8 +6,8 @@ PC 를 끄지 않고 계속 켜 두는 매장도 있어, 밤 시간대(기본 22
 
 1. 확인: 켜고 FIRST_CHECK 뒤 한 번, 그 뒤로 CHECK_EVERY(1시간) 마다 `GET api.github.com/repos/<저장소>/releases/latest`.
    이름이 'KogongjangPrinter' 로 시작하는 .exe 자산을 고르고, 없으면 'CoreDotPrinter' 로 시작하는 것 (1.0.1 까지의 이름).
-   판 번호(태그)가 지금(VERSION)보다 높을 때만. 1.0.1 까지의 판은 'CoreDotPrinter' 만 찾으므로, 릴리스에는 같은 exe 를
-   두 이름으로 붙인다 (.github/workflows/ci.yml).
+   판 번호(태그)가 지금(VERSION)보다 높을 때만. 1.0.6 까지는 1.0.1 이하를 위해 같은 exe 를 옛 이름으로도 붙였는데,
+   1.0.1 이하가 이제 없어 KogongjangPrinter 이름 하나만 붙인다 (.github/workflows/ci.yml, 2026-12-01).
    앱 화면의 [업데이트 확인] 은 기다리지 않고 바로 확인한다 (check_now).
 2. 받기: 실행 중인 exe 옆에 `.download` 로 받고 크기 · SHA256 이 GitHub 이 준 값(digest)과 같은지 본다. 다르면 버린다.
    지문이 없는 자산은 받지 않는다. 확인을 마친 판은 옆의 `.download.json`(태그 · 지문 · 크기)에 적어 두고 `ready` 로 든다.

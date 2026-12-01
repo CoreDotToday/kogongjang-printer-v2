@@ -234,9 +234,12 @@ class BootSwapTest(unittest.TestCase):
         updater.write_pending(self.exe, {"tag": tag, "sha256": sha or hashlib.sha256(data).hexdigest(),
                                          "size": len(data), "name": "CoreDotPrinter.exe"}, tries)
 
-    def boot(self, argv=("CoreDotPrinter.exe",), enabled=True):
+    def boot(self, argv=("CoreDotPrinter.exe",), enabled=True, opener=None, clock=time.monotonic, sleep=None):
+        # 받아 둔 게 없을 때 켤 때 확인(1.0.4)이 진짜 인터넷에 묻지 않게 — 기본은 '지금 판이 최신'
+        opener = opener or opener_for(release("v" + updater.VERSION, b"same"), b"same")
         with mock.patch.object(updater.subprocess, "Popen") as popen:
-            got = updater.apply_on_boot(Cfg(), exe=self.exe, argv=list(argv), enabled=enabled)
+            got = updater.apply_on_boot(Cfg(), exe=self.exe, argv=list(argv), enabled=enabled,
+                                        opener=opener, clock=clock, sleep=sleep or (lambda s: None))
         return got, popen
 
     def test_a_ready_newer_version_is_swapped_at_boot(self):
@@ -310,6 +313,111 @@ class BootSwapTest(unittest.TestCase):
         got, popen = self.boot(enabled=False)
         self.assertIsNone(got)
         popen.assert_not_called()
+
+    # ---- 켤 때 바로 확인 · 받기 (1.0.4) ----
+    def test_nothing_ready_checks_now_downloads_and_swaps(self):
+        """릴리스 전부터 꺼져 있던 PC — 받아 둔 게 없어도 한 번 켜면 새 판으로 바뀐다."""
+        data = b"brand new exe"
+        opener = opener_for(release("v9.0.0", data), data)
+        with self.assertLogs("app.updater", "WARNING"):
+            got, popen = self.boot(opener=opener)
+        self.assertEqual(got, "v9.0.0")
+        popen.assert_called_once()
+        os.remove(popen.call_args[0][0][2])
+        with open(self.exe + ".download", "rb") as f:
+            self.assertEqual(f.read(), data)
+        self.assertEqual(updater.read_pending(self.exe)["boot_tries"], 1)
+        self.assertEqual(sum(1 for c in opener.calls if "api.github.com" in c), 1)
+
+    def test_latest_is_this_version_means_no_download(self):
+        opener = opener_for(release("v" + updater.VERSION, b"same"), b"same")
+        got, popen = self.boot(opener=opener)
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.assertEqual(len(opener.calls), 1)
+        self.assertFalse(os.path.exists(self.exe + ".download"))
+
+    def test_waits_for_the_network_then_gives_up(self):
+        """윈도우가 막 켜져 인터넷이 없으면 BOOT_CHECK_FOR 까지만 다시 묻고 지금 판으로 켠다."""
+        now = [0.0]
+        tries = []
+
+        def offline(req, timeout=None):
+            tries.append(timeout)
+            raise OSError("네트워크 없음")
+
+        def sleep(sec):
+            now[0] += sec
+        with self.assertLogs("app.updater", "WARNING") as logs:
+            got, popen = self.boot(opener=offline, clock=lambda: now[0], sleep=sleep)
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.assertLessEqual(now[0], updater.BOOT_CHECK_FOR)
+        self.assertEqual(len(tries), int(updater.BOOT_CHECK_FOR // updater.BOOT_CHECK_GAP) + 1)   # 0 · 4 · … · 20초
+        self.assertEqual(tries[0], updater.BOOT_HTTP_TIMEOUT)
+        self.assertIn("지금 판", logs.output[-1])
+
+    def test_network_comes_up_after_a_few_seconds(self):
+        data = b"new"
+        ok = opener_for(release("v9.0.0", data), data)
+        calls = []
+
+        def late(req, timeout=None):
+            calls.append(req.full_url)
+            if len(calls) <= 2:
+                raise OSError("아직")
+            return ok(req, timeout)
+        with self.assertLogs("app.updater", "WARNING"):
+            got, popen = self.boot(opener=late)
+        self.assertEqual(got, "v9.0.0")
+        os.remove(popen.call_args[0][0][2])
+
+    def test_slow_download_gives_up_and_boots_the_current_version(self):
+        data = b"x" * (3 * 1024 * 1024)
+        rel = release("v9.0.0", data)
+        now = [0.0]
+
+        class Slow(FakeResp):
+            def read(self, n=-1):
+                now[0] += updater.BOOT_DOWNLOAD_FOR / 2 + 1   # 1MB 마다 1분 넘게
+                return super().read(n)
+
+        def opener(req, timeout=None):
+            if "api.github.com" in req.full_url:
+                return FakeResp(json.dumps(rel).encode())
+            return Slow(data)
+        with self.assertLogs("app.updater", "WARNING") as logs:
+            got, popen = self.boot(opener=opener, clock=lambda: now[0])
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.assertFalse(os.path.exists(self.exe + ".download"))
+        self.assertFalse(os.path.exists(self.exe + ".download.part"))
+        self.assertIsNone(updater.read_pending(self.exe))
+        self.assertIn("받지 못해", logs.output[-1])
+
+    def test_a_bad_download_is_not_swapped(self):
+        rel = release("v9.0.0", b"good")
+        with self.assertLogs("app.updater", "WARNING"):
+            got, popen = self.boot(opener=opener_for(rel, b"evil"))
+        self.assertIsNone(got)
+        popen.assert_not_called()
+        self.assertFalse(os.path.exists(self.exe + ".download"))
+
+    def test_boot_check_is_skipped_after_update_and_when_off(self):
+        def boom(req, timeout=None):
+            raise AssertionError("묻지 않아야 한다")
+        self.assertIsNone(self.boot(argv=("CoreDotPrinter.exe", updater.AFTER_UPDATE_ARG), opener=boom)[0])
+        self.assertIsNone(self.boot(enabled=False, opener=boom)[0])
+
+    def test_a_ready_version_is_swapped_without_asking_the_network(self):
+        self.stage("v9.0.0")
+
+        def boom(req, timeout=None):
+            raise AssertionError("받아 둔 판이 있으면 묻지 않는다")
+        with self.assertLogs("app.updater", "WARNING"):
+            got, popen = self.boot(opener=boom)
+        self.assertEqual(got, "v9.0.0")
+        os.remove(popen.call_args[0][0][2])
 
     def test_updater_picks_up_what_was_left_ready(self):
         self.stage("v9.0.0")

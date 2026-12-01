@@ -14,8 +14,9 @@ PC 를 끄지 않고 계속 켜 두는 매장도 있어, 밤 시간대(기본 22
 3. 바꾸는 때 — 셋뿐이다:
    - 켤 때(apply_on_boot): 프로그램이 켜질 때 받아 둔 확인된 판이 있으면 키오스크 크롬을 열기 전에 바꾼다.
      지문을 다시 보고, 판 번호가 지금보다 높을 때만. `--after-update` 로 켜진 직후에는 하지 않는다(되풀이 방지).
-     같은 판으로 BOOT_TRIES 번 바꾸지 못했으면 더 하지 않는다. 받아 둔 게 없으면 아무것도 기다리지 않는다.
-     그래서 낮에 받아 둔 새 판은 다음 날 아침 PC 를 켤 때 들어간다.
+     같은 판으로 BOOT_TRIES 번 바꾸지 못했으면 더 하지 않는다.
+     받아 둔 게 없으면 그 자리에서 새 판을 확인해 받고 바로 바꾼다 (fetch_at_boot, 1.0.4 — 인터넷을 BOOT_CHECK_FOR(20초)까지 기다리고,
+     받기는 BOOT_DOWNLOAD_FOR(2분)까지. 넘으면 지금 판으로 켜고 뒤에서 받는다). 그래서 PC 를 한 번 켜면 최신 판이 된다.
    - 밤 시간대(try_night_swap): 설정 `update_window`(기본 "22:00-05:00", 빈 값이면 끔 — 앱 화면 [고급 설정]) 안이고,
      받아 둔 확인된 판이 있고, 인쇄 대기열이 비었고, 마지막 인쇄(받거나 끝난 때) 뒤 QUIET_AFTER_PRINT(10분)가 지났을 때.
      뒤 스레드가 NIGHT_POLL(5분)마다 본다 — 새 판 확인은 그대로 1시간마다. 자정을 넘는 시간대도 된다.
@@ -64,6 +65,13 @@ ASSET_PREFIX = ASSET_PREFIXES[0]
 USER_AGENT = "KogongjangPrinter-updater"
 FIRST_CHECK = 120.0
 CHECK_EVERY = 3600.0       # 1.0.2: 3시간 → 1시간 (받아만 둔다 — 바꾸는 건 켤 때 · 밤 시간대 · 화면 버튼)
+#: 켤 때 바로 확인 · 받기 (1.0.4) — 받아 둔 판이 없으면 크롬을 열기 전에 새 판을 확인하고, 있으면 받아서 바로 바꾼다.
+#: 윈도우가 막 켜져 인터넷이 아직 안 잡혔을 수 있어 BOOT_CHECK_FOR 동안 BOOT_CHECK_GAP 마다 다시 묻는다.
+#: 받기가 BOOT_DOWNLOAD_FOR 를 넘으면 그만두고 지금 판으로 켠다 — 뒤에서 다시 받아 다음에 켤 때 · 밤에 바뀐다.
+BOOT_CHECK_FOR = 20.0
+BOOT_CHECK_GAP = 4.0
+BOOT_HTTP_TIMEOUT = 8
+BOOT_DOWNLOAD_FOR = 120.0
 BOOT_TRIES = 2             # 켤 때 같은 판으로 바꾸기를 이만큼 하고도 옛 판이면 그만둔다
 IDLE_WAIT = 30.0           # [지금 바꾸기] 뒤 인쇄 대기열이 비기를 기다리는 상한
 HTTP_TIMEOUT = 30
@@ -112,10 +120,10 @@ def pick_asset(release):
     return None
 
 
-def fetch_latest(repo, opener=urllib.request.urlopen):
+def fetch_latest(repo, opener=urllib.request.urlopen, timeout=HTTP_TIMEOUT):
     req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
                                  headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
-    with opener(req, timeout=HTTP_TIMEOUT) as resp:
+    with opener(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -131,18 +139,29 @@ def matches(path, size, sha256):
     return os.path.isfile(path) and (not size or os.path.getsize(path) == size) and sha256_of(path) == sha256
 
 
-def download(asset, dest, opener=urllib.request.urlopen):
-    """받아서 크기 · 지문을 확인한다. 이미 같은 파일이 받아져 있으면 다시 받지 않는다. 틀리면 지우고 ValueError."""
+def download(asset, dest, opener=urllib.request.urlopen, deadline=None, clock=time.monotonic):
+    """받아서 크기 · 지문을 확인한다. 이미 같은 파일이 받아져 있으면 다시 받지 않는다. 틀리면 지우고 ValueError.
+    deadline(clock 기준)을 넘기면 받던 것을 지우고 TimeoutError — 켤 때 받기가 키오스크를 오래 붙잡지 않게 (1.0.4)."""
     if matches(dest, asset["size"], asset["sha256"]):
         return dest
     part = dest + ".part"
     req = urllib.request.Request(asset["url"], headers={"User-Agent": USER_AGENT})
+    late = False
     with opener(req, timeout=HTTP_TIMEOUT) as resp, open(part, "wb") as f:
         while True:
+            if deadline is not None and clock() > deadline:
+                late = True
+                break
             chunk = resp.read(1024 * 1024)
             if not chunk:
                 break
             f.write(chunk)
+    if late:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise TimeoutError(f"받기가 시간 상한을 넘었습니다 — {asset['name']}")
     if not matches(part, asset["size"], asset["sha256"]):
         try:
             os.remove(part)
@@ -409,10 +428,41 @@ def launch_swap(exe, downloaded):
     return script
 
 
-def apply_on_boot(config, exe=None, argv=None, enabled=None):
+def fetch_at_boot(config, exe, opener=urllib.request.urlopen, clock=time.monotonic, sleep=time.sleep):
+    """켤 때 바로 새 판을 확인하고, 있으면 받아서 확인을 마친 판 {tag, sha256, size, name, boot_tries, path} 을 돌려준다.
+    새 판이 없거나 · 확인을 못 하거나(인터넷 없음) · 받기가 BOOT_DOWNLOAD_FOR 를 넘으면 None — 지금 판으로 켠다."""
+    started = clock()
+    while True:
+        try:
+            rel = fetch_latest(repo_of(config), opener, timeout=BOOT_HTTP_TIMEOUT)
+            break
+        except Exception as e:
+            if clock() - started + BOOT_CHECK_GAP > BOOT_CHECK_FOR:
+                logger.warning("[업데이트] 켤 때 새 판을 확인하지 못해 지금 판(v%s)으로 켭니다 — 뒤에서 다시 확인합니다: %s",
+                               VERSION, e)
+                return None
+            sleep(BOOT_CHECK_GAP)
+    asset = pick_asset(rel)
+    if asset is None or not is_newer(asset["tag"]):
+        return None
+    dest = download_path(exe)
+    logger.warning("[업데이트] 켤 때 새 판 %s 을 받습니다 (지금 v%s, 최대 %d초)", asset["tag"], VERSION, BOOT_DOWNLOAD_FOR)
+    try:
+        download(asset, dest, opener, deadline=clock() + BOOT_DOWNLOAD_FOR, clock=clock)
+    except Exception as e:
+        logger.warning("[업데이트] 켤 때 %s 을 받지 못해 지금 판으로 켭니다 — 뒤에서 다시 받습니다: %s", asset["tag"], e)
+        return None
+    if not write_pending(exe, asset):
+        return None
+    return {**read_pending(exe), "path": dest}
+
+
+def apply_on_boot(config, exe=None, argv=None, enabled=None, opener=urllib.request.urlopen,
+                  clock=time.monotonic, sleep=time.sleep):
     """켤 때 교체 — 키오스크 크롬을 열기 전에 부른다. 교체 스크립트를 띄웠으면 그 판의 태그(부른 쪽은 바로 끝나야 한다), 아니면 None.
 
-    받아 둔 확인된 판이 없으면 아무것도 기다리지 않고 None — 새 판 확인 · 받기는 켠 뒤 뒤에서 한다.
+    받아 둔 확인된 판이 없으면 그 자리에서 새 판을 확인하고(fetch_at_boot, 1.0.4), 있으면 받아서 바로 바꾼다 —
+    예전(1.0.2 · 1.0.3)에는 켠 뒤 2분에 받아 두기만 해서, 릴리스 전부터 꺼져 있던 PC 는 두 번 켜야 바뀌었다.
     `--after-update` 로 켜진 직후에는 바꾸지 않는다 (다 바뀐 판의 기록만 치운다). 같은 판으로 BOOT_TRIES 번 바꾸려 했는데
     아직 옛 판이면(교체 스크립트가 못 바꾸고 옛 판을 켬) 더 하지 않는다 — 켤 때마다 되풀이하지 않게."""
     exe = exe or exe_path()
@@ -429,6 +479,8 @@ def apply_on_boot(config, exe=None, argv=None, enabled=None):
     except OSError as e:
         logger.warning("[업데이트] 받아 둔 판을 확인하지 못했습니다: %s", e)
         return None
+    if ready is None:
+        ready = fetch_at_boot(config, exe, opener, clock, sleep)
     if ready is None:
         return None
     tries = int(ready.get("boot_tries") or 0)

@@ -224,7 +224,8 @@ class KillByProfileDirTest(unittest.TestCase):
         wmi = mock.MagicMock()
         wmi.ExecQuery.return_value = rows
         with mock.patch("win32com.client.GetObject", return_value=wmi), \
-                mock.patch.object(kiosk.os, "kill") as kill:
+                mock.patch.object(kiosk, "profile_in_use", return_value=None), \
+                mock.patch.object(kiosk.os, "kill") as kill:   # lockfile 로 모를 때 — WMI 로 찾는 길 (1.0.4)
             self.assertEqual(kiosk._kill_by_profile_dir(), 1)
         kill.assert_called_once_with(11, kiosk.signal.SIGTERM)
 
@@ -232,13 +233,11 @@ class KillByProfileDirTest(unittest.TestCase):
         """진짜 WMI 로 찾는다 — 어떤 크롬도 닫지 않도록 없는 식별자로."""
         with mock.patch.object(kiosk.subprocess, "run", side_effect=AssertionError("PowerShell 을 띄우지 않는다")), \
                 mock.patch.object(kiosk.subprocess, "Popen", side_effect=AssertionError("PowerShell 을 띄우지 않는다")), \
-                mock.patch.object(kiosk, "PROFILE_DIR_NAME", "CoreDotKioskTest-no-such-profile"):
+                mock.patch.object(kiosk, "PROFILE_DIR_NAME", "CoreDotKioskTest-no-such-profile"), \
+                mock.patch.object(kiosk, "profile_in_use", return_value=None):   # lockfile 을 건너뛰고 진짜 WMI 로
             with self.assertNoLogs(kiosk.logger, level="WARNING"):
                 self.assertEqual(kiosk._kill_by_profile_dir(), 0)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ProfileLockTest(unittest.TestCase):
@@ -292,3 +291,6 @@ class ProfileLockTest(unittest.TestCase):
     def test_the_old_profile_has_its_own_lockfile(self):
         self.assertIn(kiosk.LEGACY_PROFILE_DIR_NAME, kiosk.profile_dir(kiosk.LEGACY_PROFILE_DIR_NAME))
 
+
+if __name__ == "__main__":
+    unittest.main()

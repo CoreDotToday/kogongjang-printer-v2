@@ -99,14 +99,36 @@ def is_printer_app_health(body):
     return any(f'"{name}"' in (body or "") for name in (APP_ID, *LEGACY_APP_IDS))
 
 
-def _already_running(port):
+LISTEN_PROBE_SEC = 0.3   # 이 PC 안에서 듣는 서버는 바로 받는다 — 이만큼 안에 안 받으면 아무도 안 듣는 것
+
+
+def _listening_host(port, timeout=LISTEN_PROBE_SEC):
+    """그 포트를 이 PC 에서 듣는 곳 '127.0.0.1' · '::1' 또는 None (1.0.4).
+    예전엔 바로 localhost 로 /health 를 물어, 아무도 안 들을 때 윈도우가 ::1 · 127.0.0.1 에서 거절을 몇 번씩 되풀이해 켤 때마다 약 2초를 썼다."""
+    import socket
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                if sock.connect_ex((host, port)) == 0:
+                    return host
+        except OSError:
+            continue
+    return None
+
+
+def _already_running(port, probe=_listening_host):
     """중복 실행 감지 — /health 응답의 app 식별자로 '프린터 앱 서버'인지 판정 (새 이름 kogongjang-printer · 옛 이름 coredot-printer).
 
-    포트를 쓰는 게 남의 프로세스면 False (GUI를 띄워 포트 변경 가능하게).
+    포트를 쓰는 게 남의 프로세스면 False (GUI를 띄워 포트 변경 가능하게). 아무도 안 들으면 묻지 않고 바로 False (1.0.4).
     """
     import urllib.request
+    host = probe(port)
+    if host is None:
+        return False
+    url_host = f"[{host}]" if ":" in host else host
     try:
-        with urllib.request.urlopen(f"http://localhost:{port}/health", timeout=1) as resp:
+        with urllib.request.urlopen(f"http://{url_host}:{port}/health", timeout=1) as resp:
             body = resp.read().decode("utf-8", errors="replace")
         return is_printer_app_health(body)
     except Exception:

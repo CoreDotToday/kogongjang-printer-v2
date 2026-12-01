@@ -80,7 +80,7 @@ FEED_COLORS = {events.INFO: theme.INK, events.OK: theme.OK, events.WARN: theme.W
 STATUS_REFRESH_MS = 60_000    # 프린터 목록 · 줄 표시등 자동 갱신 주기 (1.0.4: 30초 → 60초 — 인쇄 막힘 · 빠짐은 상태 줄이 10초마다 따로 본다)
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
 UPDATE_QUIT_WAIT_SEC = 20     # 업데이트로 끌 때 서버를 멈춘 뒤 받아 둔 장이 윈도우로 넘어가기를 기다리는 상한 (교체 스크립트는 60초까지 기다린다)
-SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
+SERVER_POLL_MAX = 75          # 최대 폴링 횟수 (약 15초 — 1.0.4: 5초 → 15초, 저사양 PC 가 켜지는 중이면 서버가 늦게 뜬다)
 
 MAX_KIOSK_ARG_ROWS = 5        # 키오스크 시작 옵션 입력 칸 최대 수
 DROPDOWN_REOPEN_GUARD_SEC = 0.3   # 드롭다운이 닫힌 직후 이 시간 안의 열기 요청은 무시 (다시 눌러 닫기)
@@ -440,6 +440,12 @@ class PrinterAPILauncher:
             self._append_log(f"새 판 v{VERSION} 으로 바뀌었습니다 (설정 · 인쇄 기록은 그대로)\n")
             events.note(events.update_applied(VERSION))
 
+        # 저장된 프린터를 먼저 고르고 서버를 바로 켠다 (1.0.4 — 프린터 목록 조회를 기다리지 않는다)
+        saved_printer = self.config.get("printer", "")
+        if saved_printer:
+            self.selected_printer.set(saved_printer)
+            set_selected_printer(saved_printer)
+        self.root.after(1, self._start_on_launch)   # 창이 한 번 그려진 뒤 (묻는 창이 떠도 창 위에)
         # 프린터 목록 로드 (백그라운드) 후 프린터 관련 설정 적용
         self.load_printers(then=self._apply_saved_printer)
 
@@ -1277,7 +1283,7 @@ class PrinterAPILauncher:
                     if updater.AFTER_UPDATE_ARG in sys.argv and kiosk.close_legacy_kiosk():
                         # 1.0.1 → 1.0.2: 옛 판이 연 창(예전 프로필 CoreDotKiosk)은 새 판이 닫을 수 없다 — 한 번 닫고 새 프로필로 연다
                         self._append_log("예전 판이 연 키오스크 창을 닫고 새로 엽니다 (키오스크 크롬 프로필 이름이 바뀌었습니다)\n")
-                    self.root.after(500, self._open_kiosk_chrome)
+                    self.root.after(1, self._open_kiosk_chrome)   # 예전 0.5초 쉼 — 서버는 이미 받을 수 있다 (1.0.4)
             return
         if self.server.is_alive() and attempts < SERVER_POLL_MAX:
             self.root.after(SERVER_POLL_MS, lambda: self._poll_server_started(attempts + 1, gen))
@@ -1454,7 +1460,6 @@ class PrinterAPILauncher:
     def _apply_saved_printer(self):
         """프린터 관련 저장 설정을 적용 (프린터 목록 로드 완료 후 호출)."""
         saved_printer = self.config.get("printer", "")
-        auto_start = self.config.get("auto_start", False)
 
         # 저장된 프린터를 선택 — 지금 목록에 없어도(미연결) 선택을 유지해 재연결 시 그대로 사용
         if saved_printer:
@@ -1468,6 +1473,11 @@ class PrinterAPILauncher:
         # 현재 선택을 모듈 상태에 반영
         set_selected_printer(self.selected_printer.get())
 
+    def _start_on_launch(self):
+        """자동 실행 상태 반영 · 자동 실행이면 서버 시작 — 켜자마자 (1.0.4).
+        예전엔 프린터 목록 조회(EnumPrinters · 프린터마다 GetPrinter · USB 조회)가 끝나기를 기다린 뒤 0.5초를 더 쉬고 켰다.
+        서버는 저장된 프린터 줄만 있으면 되므로 기다리지 않는다 — 스풀러가 멈춰 조회가 안 끝나도 서버 · 키오스크 크롬은 뜬다."""
+        auto_start = self.config.get("auto_start", False)
         # 자동 실행 상태 반영. exe 를 옮겼거나 이름이 바뀌어 등록된 경로가 이 exe 가 아니면 — 묻고 바꾼다. 예전엔 켤 때 말없이
         # 고쳐 썼다 (윈도우 시작 프로그램을 몰래 바꾸는 모양 — 2026-10-24 디펜더 일과 함께 정리)
         try:
@@ -1478,7 +1488,8 @@ class PrinterAPILauncher:
         self.auto_start_var.set(auto_start and autostart.is_auto_start_enabled())
         if self.auto_start_var.get():
             current, wanted = autostart.registered_command(), autostart.expected_command()
-            if current and current != wanted:
+            # 같은 exe 면 묻지 않는다 — 글자 그대로 견주면 대소문자 · 따옴표만 달라도 켤 때마다 묻고 답할 때까지 서버가 안 켜졌다 (1.0.4)
+            if current and not autostart.is_this_exe(current):
                 if messagebox.askyesno(
                         "Windows 시작 시 자동 실행",
                         f"Windows 를 켤 때 다른 위치의 이 프로그램이 켜지게 되어 있습니다:\n\n{current}\n\n"
@@ -1492,7 +1503,7 @@ class PrinterAPILauncher:
         # 자동 실행이면 서버 자동 시작
         if self.auto_start_var.get():
             self._append_log("자동 실행 모드: 서버를 시작합니다...\n")
-            self.root.after(500, self.start_server)
+            self.start_server()
 
     def _update_kiosk_url_menu(self):
         """키오스크 URL OptionMenu 값 갱신"""

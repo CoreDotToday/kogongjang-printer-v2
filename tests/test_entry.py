@@ -63,13 +63,30 @@ class AlreadyRunningTest(unittest.TestCase):
     def test_our_server_detected_by_app_id(self):
         with mock.patch("urllib.request.urlopen", return_value=self._respond(
                 '{"status":"ok","app":"kogongjang-printer","version":"1.0.2"}')):
-            self.assertTrue(printer_server._already_running(8000))
+            self.assertTrue(printer_server._already_running(8000, probe=lambda port: "127.0.0.1"))
 
     def test_the_old_name_is_also_a_printer_app(self):
         """1.0.1 까지 · 원래 코어닷프린터는 "coredot-printer" 로 답한다 — 그 서버가 포트를 쥐고 있어도 '이미 켜짐'."""
         with mock.patch("urllib.request.urlopen", return_value=self._respond(
                 '{"status":"ok","app":"coredot-printer","version":"2.8.0"}')):
-            self.assertTrue(printer_server._already_running(8000))
+            self.assertTrue(printer_server._already_running(8000, probe=lambda port: "127.0.0.1"))
+
+    def test_nobody_listening_means_no_health_question(self):
+        """1.0.4 — 아무도 안 들으면 /health 를 묻지 않는다 (윈도우에서 거절을 기다리며 켤 때마다 2초)."""
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("묻지 않는다")):
+            self.assertFalse(printer_server._already_running(8000, probe=lambda port: None))
+
+    def test_the_listen_probe_finds_a_real_listener_quickly(self):
+        import socket
+        import time
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            self.assertEqual(printer_server._listening_host(port), "127.0.0.1")
+        started = time.monotonic()
+        self.assertIsNone(printer_server._listening_host(port))
+        self.assertLess(time.monotonic() - started, 2 * printer_server.LISTEN_PROBE_SEC + 0.5)
 
     def test_the_health_body_check_knows_both_names_only(self):
         self.assertTrue(printer_server.is_printer_app_health('{"app":"kogongjang-printer"}'))
@@ -91,11 +108,11 @@ class AlreadyRunningTest(unittest.TestCase):
 
     def test_other_service_with_status_ok_is_not_ours(self):
         with mock.patch("urllib.request.urlopen", return_value=self._respond('{"status":"ok"}')):
-            self.assertFalse(printer_server._already_running(8000))
+            self.assertFalse(printer_server._already_running(8000, probe=lambda port: "127.0.0.1"))
 
     def test_connection_error_means_not_running(self):
         with mock.patch("urllib.request.urlopen", side_effect=OSError("refused")):
-            self.assertFalse(printer_server._already_running(8000))
+            self.assertFalse(printer_server._already_running(8000, probe=lambda port: "127.0.0.1"))
 
 
 if __name__ == "__main__":

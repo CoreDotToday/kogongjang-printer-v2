@@ -97,6 +97,12 @@ EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
 #: 창 크기를 끄는 동안 미뤘다가 멈춘 뒤 한 번만 하는 일(스크롤 막대 보이기 · 큰 카드 다시 그리기)의 기다림 (1.0.3 — 크기 조절 렉)
 RESIZE_SETTLE_MS = 120
+#: 끄는 중(마우스 단추를 누른 채)이면 탭 카드를 풀지 않고 이만큼 뒤 다시 본다 — 그래도 이 시간이 지나면 푼다 (1.0.5, 단추 상태를 잘못 읽어도 멈춰 있지 않게)
+RESIZE_HOLD_MAX_MS = 10_000
+#: Tk 가 윈도우에 등록하는 창 클래스 — 크기가 바뀌면 창 전체를 다시 칠하는 CS_VREDRAW(0x1) · CS_HREDRAW(0x2) 가 붙어 있다 (1.0.5)
+TK_WINDOW_CLASSES = ("TkTopLevel", "TkChild")
+_CS_FULL_REDRAW = 0x0001 | 0x0002
+_GCL_STYLE = -26
 # 저사양 PC (1.0.4) — 창이 가만히 있어도 1초에 63번 깨던 것을 줄인다 (맥 실측: 한 코어의 2.8%)
 LOG_POLL_MS = 250             # 기술 기록 · 쉬운 기록 큐를 비우는 주기 — 새 기록이 있을 때 (예전 100ms)
 LOG_POLL_IDLE_MS = 1_000      # 새 기록이 없으면 이만큼까지 두 배씩 늘린다 (기록이 들어오면 다시 LOG_POLL_MS)
@@ -220,6 +226,63 @@ def root_configure_only_for_itself(root):
     tk.Tk.bind(root, "<Configure>", on_configure)
 
 
+def _user32():
+    """ctypes user32 — 클래스 스타일 읽기 · 쓰기 인자형을 64비트에 맞춰 둔다."""
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.GetClassLongPtrW.restype = ctypes.c_size_t
+    user32.GetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetClassLongPtrW.restype = ctypes.c_size_t
+    user32.SetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_size_t]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+    return user32
+
+
+def no_full_redraw_on_resize(root, user32=None):
+    """윈도우 — Tk 창 클래스(TkTopLevel · TkChild)에서 '크기가 바뀌면 창 전체 다시 칠하기'(CS_HREDRAW · CS_VREDRAW)를 끈다 (1.0.5).
+
+    윈도우의 Tk 위젯은 저마다 진짜 창(HWND)이라, 이 플래그가 있으면 바깥 창 높이가 1px 바뀔 때마다 위젯 300여 개가 모두 다시
+    칠해졌다 (윈도우 실측: 끌기 한 걸음 75ms · 초당 13번 — 맥 수정(freeze_while_resizing)으로 붙잡아 둔 카드도 칠한다. 파이썬 시간은
+    1% 미만). 끄면 한 걸음 8ms. 새로 드러난 자리는 윈도우가 그대로 칠하고, 위젯 크기가 바뀌면 Tk 가 스스로 다시 그린다 (캡처 비교: 멈춘
+    뒤 화면 같음). 클래스 단위라 지금 · 나중의 모든 Tk 창에 적용된다. 바꾼 클래스 이름 목록을 돌려준다 (비Windows · 실패 시 [])."""
+    if os.name != "nt":
+        return []
+    try:
+        user32 = user32 or _user32()
+        root.update_idletasks()   # 바깥 틀(wrapper) 창이 만들어진 뒤
+        handles = {root.winfo_id()}
+        try:
+            handles.add(int(root.wm_frame(), 16))
+        except (tk.TclError, ValueError):
+            pass
+        changed = []
+        for handle in handles:
+            name = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(handle, name, 64)
+            if name.value not in TK_WINDOW_CLASSES or name.value in changed:
+                continue
+            style = user32.GetClassLongPtrW(handle, _GCL_STYLE)
+            if style & _CS_FULL_REDRAW:
+                user32.SetClassLongPtrW(handle, _GCL_STYLE, style & ~_CS_FULL_REDRAW)
+            changed.append(name.value)
+        return sorted(changed)
+    except Exception as e:   # 예전처럼 (느릴 뿐)
+        logger.debug("창 클래스 다시 칠하기 플래그를 끄지 못했습니다: %s", e)
+        return []
+
+
+def mouse_button_down(user32=None):
+    """윈도우 — 지금 주 마우스 단추(왼손잡이 설정이면 오른쪽)를 누르고 있는가. 비Windows · 못 읽으면 False (1.0.5)."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = user32 or ctypes.windll.user32
+        key = 0x02 if user32.GetSystemMetrics(23) else 0x01   # SM_SWAPBUTTON → VK_RBUTTON / VK_LBUTTON
+        return bool(user32.GetAsyncKeyState(key) & 0x8000)
+    except Exception:
+        return False
+
+
 def next_log_poll(current, busy):
     """다음 기록 확인까지 (ms) — 새 기록이 있었으면 LOG_POLL_MS, 없으면 두 배씩 LOG_POLL_IDLE_MS 까지 (1.0.4)."""
     if busy:
@@ -265,18 +328,24 @@ def configure_if_changed(widget, **options):
     return bool(changed)
 
 
-def freeze_while_resizing(root, frame, delay_ms=RESIZE_SETTLE_MS):
+def freeze_while_resizing(root, frame, delay_ms=RESIZE_SETTLE_MS, button_down=mouse_button_down, clock=time.monotonic):
     """창 높이를 끄는 동안 frame(탭 카드)을 끌기 시작한 때의 크기로 붙잡아 둔다 (1.0.4 — 창 크기 조절 렉).
 
     1.0.3 은 큰 카드 · 스크롤 막대의 다시 그리기만 미뤘는데, 스크롤 칸 안의 위젯 200여 개(입력 칸 · 버튼 · 체크 상자 —
     저마다 둥근 모서리를 캔버스에 그린다)는 칸 높이가 바뀔 때마다 그대로 다시 배치 · 다시 그리기가 돌았다 (맥 실측: 300걸음에
     크기 바뀜 신호 8만 번 · 8초). 끄는 동안은 pack 에서 빼서 place 로 같은 자리 · 같은 크기에 두고(줄어들면 아래 단추 줄이 카드
     아래쪽을 덮고, 늘어나면 카드 아래가 잠깐 비어 보인다), 멈추고 delay_ms 뒤 원래 pack 으로 돌려 한 번만 배치한다.
-    customtkinter 의 pack · place 는 크기 인자를 막고 배율을 다시 곱하므로 tkinter 의 것을 그대로 부른다."""
-    state = {"job": None, "pack": None, "height": None}
+    customtkinter 의 pack · place 는 크기 인자를 막고 배율을 다시 곱하므로 tkinter 의 것을 그대로 부른다.
+
+    1.0.5 — 윈도우에서 실제로 끌어 보니 단추를 누른 채 0.12초만 멈춰도 끄는 도중에 풀렸다 (2초 끌기에 6번 — 풀 때마다 카드 전체 배치).
+    단추를 누르고 있으면(button_down) 풀지 않고 delay_ms 뒤 다시 본다. 처음 붙잡은 때부터 RESIZE_HOLD_MAX_MS 가 지나면 그래도 푼다."""
+    state = {"job": None, "pack": None, "height": None, "since": None}
 
     def thaw():
         state["job"] = None
+        if state["pack"] is not None and button_down() and clock() - state["since"] < RESIZE_HOLD_MAX_MS / 1000:
+            state["job"] = root.after(delay_ms, thaw)   # 아직 끄는 중
+            return
         info, state["pack"] = state["pack"], None
         if info is None:
             return
@@ -304,6 +373,7 @@ def freeze_while_resizing(root, frame, delay_ms=RESIZE_SETTLE_MS):
             except tk.TclError:
                 return
             state["pack"] = info
+            state["since"] = clock()
         if state["job"] is not None:
             root.after_cancel(state["job"])
         state["job"] = root.after(delay_ms, thaw)
@@ -454,6 +524,8 @@ class PrinterAPILauncher:
             self.selected_printer.set(saved_printer)
             set_selected_printer(saved_printer)
         self.root.after(1, self._start_on_launch)   # 창이 한 번 그려진 뒤 (묻는 창이 떠도 창 위에)
+        # 윈도우 — 크기를 끌 때 위젯 창 300여 개를 모두 다시 칠하지 않게 (1.0.5, 바깥 틀 창이 생긴 뒤)
+        self.root.after(0, lambda: no_full_redraw_on_resize(self.root))
         # 프린터 목록 로드 (백그라운드) 후 프린터 관련 설정 적용
         self.load_printers(then=self._apply_saved_printer)
 

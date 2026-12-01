@@ -214,6 +214,52 @@ def root_configure_only_for_itself(root):
     tk.Tk.bind(root, "<Configure>", on_configure)
 
 
+def freeze_while_resizing(root, frame, delay_ms=RESIZE_SETTLE_MS):
+    """창 높이를 끄는 동안 frame(탭 카드)을 끌기 시작한 때의 크기로 붙잡아 둔다 (1.0.4 — 창 크기 조절 렉).
+
+    1.0.3 은 큰 카드 · 스크롤 막대의 다시 그리기만 미뤘는데, 스크롤 칸 안의 위젯 200여 개(입력 칸 · 버튼 · 체크 상자 —
+    저마다 둥근 모서리를 캔버스에 그린다)는 칸 높이가 바뀔 때마다 그대로 다시 배치 · 다시 그리기가 돌았다 (맥 실측: 300걸음에
+    크기 바뀜 신호 8만 번 · 8초). 끄는 동안은 pack 에서 빼서 place 로 같은 자리 · 같은 크기에 두고(줄어들면 아래 단추 줄이 카드
+    아래쪽을 덮고, 늘어나면 카드 아래가 잠깐 비어 보인다), 멈추고 delay_ms 뒤 원래 pack 으로 돌려 한 번만 배치한다.
+    customtkinter 의 pack · place 는 크기 인자를 막고 배율을 다시 곱하므로 tkinter 의 것을 그대로 부른다."""
+    state = {"job": None, "pack": None, "height": None}
+
+    def thaw():
+        state["job"] = None
+        info, state["pack"] = state["pack"], None
+        if info is None:
+            return
+        try:
+            tk.Place.place_forget(frame)
+            tk.Pack.pack_configure(frame, **info)
+        except tk.TclError:
+            pass
+
+    def on_configure(event):
+        if event.widget is not root:
+            return
+        last, state["height"] = state["height"], event.height
+        if last is None or last == event.height:
+            return   # 처음 그릴 때 · 자리만 옮길 때는 그대로
+        if state["pack"] is None:
+            try:
+                if not frame.winfo_ismapped() or frame.winfo_height() <= 1:
+                    return
+                info = tk.Pack.pack_info(frame)
+                x, y, w, h = frame.winfo_x(), frame.winfo_y(), frame.winfo_width(), frame.winfo_height()
+                tk.Pack.pack_forget(frame)
+                tk.Place.place_configure(frame, x=x, y=y, width=w, height=h)
+                tk.Misc.lower(frame)   # 줄어드는 동안 아래 단추 줄이 카드 위에 보이게
+            except tk.TclError:
+                return
+            state["pack"] = info
+        if state["job"] is not None:
+            root.after_cancel(state["job"])
+        state["job"] = root.after(delay_ms, thaw)
+    tk.Misc.bind(root, "<Configure>", on_configure, add="+")
+    return state
+
+
 def debounce_redraw(widget, delay_ms=RESIZE_SETTLE_MS):
     """큰 둥근 위젯(탭 카드)의 크기 변경 다시 그리기를 끄는 동안 미뤘다가 멈추고 delay_ms 뒤 한 번만 (1.0.3).
     customtkinter 는 크기가 1px 바뀔 때마다 둥근 모서리 다각형을 새로 계산해 그린다. 끄는 사이 카드 아래 끝이 잠깐 늦게 따라온다."""
@@ -661,6 +707,7 @@ class PrinterAPILauncher:
         self.tabview = ctk.CTkTabview(self.root, height=300, fg_color=theme.CARD, corner_radius=theme.CARD_RADIUS)
         self.tabview.pack(fill='both', expand=True, padx=16, pady=(0, 0))
         debounce_redraw(self.tabview)   # 창 높이를 끄는 동안 큰 흰 카드는 멈춘 뒤 한 번만 다시 그린다
+        freeze_while_resizing(self.root, self.tabview)   # 끄는 동안 탭 카드 전체를 그 크기로 붙잡는다 (1.0.4)
         try:
             self.tabview._segmented_button.configure(font=f(13, "bold"), height=32)
         except Exception:   # customtkinter 안쪽 이름이 바뀌면 기본 글꼴 그대로

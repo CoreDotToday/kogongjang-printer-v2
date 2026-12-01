@@ -27,7 +27,7 @@ PC 를 끄지 않고 계속 켜 두는 매장도 있어, 밤 시간대(기본 22
    (옛 이름 CoreDotPrinter-1.0.1.exe 로 깔린 PC 는 파일 이름도 그대로 — 안은 새 판이다).
 5. 새 판이 정말 켜졌나 (2026-12-02): 예전 스크립트는 새 판을 켜고 바로 끝나, 새 판이 켜자마자 죽어도 아무도 몰랐다 —
    키오스크 PC 가 인쇄 서버 없이 남는다. 이제 새 판은 자기 서버가 /health 에 답하면 설정 폴더에 `update-ok-<판>` 표시를
-   남기고(confirm_after_update — app/gui.py 가 서버가 뜬 뒤 부른다), 스크립트는 그 표시를 HEALTH_WAIT(180초)까지 기다린다.
+   남기고(confirm_after_update — app/gui.py 가 서버가 뜬 뒤 부른다), 스크립트는 그 표시를 HEALTH_WAIT(180초)까지 기다리고, 그때 새 판이 아직 떠 있으면 HEALTH_WAIT_MAX(600초)까지 더 기다린다.
    오면 .bak 을 지우고, 안 오면 새 판을 끄고 .bak 을 되돌려 옛 판을 켜고, 그 태그를 되돌린 판 목록(update-bad-versions.txt)에
    적는다. 이 PC 는 그 태그를 다시 받지 않는다 (hold_reason) — 더 높은 판이 나오면 그것은 받는다.
    ※ 교체 스크립트는 '옛(지금 돌고 있는) 판' 이 만든다. 그래서 이 보호는 이 코드가 들어간 판이 깔린 **다음** 업데이트부터
@@ -91,6 +91,10 @@ AFTER_UPDATE_ARG = "--after-update"
 #: 되돌린 판은 그 PC 에서 다시 받지 않으므로 잘못 되돌리는 쪽이 더 비싸다 — 백신 검사까지 겹칠 것을 보고 180초(2026-12-02 검토)
 HEALTH_WAIT = 180
 HEALTH_STEP = 2
+#: HEALTH_WAIT 가 지났는데 새 판 프로그램이 **아직 살아 있으면** 이때까지 더 기다린다(초) — 부팅 직후 업데이트는 백신 검사 · 풀기 ·
+#: 서버 시작이 겹쳐 느린 PC 에서 180초를 넘길 수 있다. 살아 있는 것을 죽이고 영영 막는 것보다 기다리는 게 싸다(2026-12-02 출시 전 점검).
+#: 프로그램이 이미 끝났으면(켜자마자 죽음) 바로 되돌린다.
+HEALTH_WAIT_MAX = 600
 #: 새 판이 켜진 뒤 자기 /health 를 묻는 횟수 · 간격 (confirm_running) — 서버가 '떴다' 고 한 뒤라 보통 첫 번에 답한다
 CONFIRM_TRIES = 30
 CONFIRM_GAP = 1.0
@@ -414,6 +418,7 @@ def swap_script(exe, downloaded, pids, log_path, tag=None, state=None):
         ]
         # 새 판을 켜고 표시를 기다린다 — 오면 .bak 을 지우고, 안 오면 되돌린다 (2026-12-02)
         tries = max(1, HEALTH_WAIT // HEALTH_STEP)
+        max_tries = max(tries, HEALTH_WAIT_MAX // HEALTH_STEP)
         started = [
             'if exist "%OK%" del /f /q "%OK%" >nul 2>&1',
             f'start "" "%EXE%" {AFTER_UPDATE_ARG}',
@@ -422,7 +427,17 @@ def swap_script(exe, downloaded, pids, log_path, tag=None, state=None):
             ":health",
             'if exist "%OK%" goto healthy',
             "set /a H+=1",
-            f"if %H% GEQ {tries} goto rollback",
+            f"if %H% LSS {tries} goto healthwait",
+            # 기본 시간이 지났다 — 새 판이 아직 떠 있으면(느린 PC) 더 기다리고, 끝나 버렸으면 되돌린다 (2026-12-02)
+            # 파이프(| find) 대신 파일로 받아 findstr 로 본다 — 2026-11-30 현장에서 파이프가 끝나지 않아 멈췄다(위 waits 와 같은 방식)
+            f"if %H% GEQ {max_tries} goto rollback",
+            'tasklist /FI "IMAGENAME eq %IMAGE%" /NH /FO CSV > "%PIDS%" 2>nul',
+            'findstr /I /C:"\\"%IMAGE%\\"" "%PIDS%" >nul 2>&1 && goto healthwait',
+            f'tasklist /FI "IMAGENAME eq {CHILD_IMAGE}" /NH /FO CSV > "%PIDS%" 2>nul',
+            f'findstr /I /C:"\\"{CHILD_IMAGE}\\"" "%PIDS%" >nul 2>&1 && goto healthwait',
+            "echo [%date% %time%] 새 판 %TAG% 프로그램이 응답 없이 끝났습니다 >> \"%LOG%\"",
+            "goto rollback",
+            ":healthwait",
             f"ping -n {HEALTH_STEP + 1} 127.0.0.1 >nul",
             "goto health",
             ":healthy",
@@ -431,7 +446,7 @@ def swap_script(exe, downloaded, pids, log_path, tag=None, state=None):
             'del /f /q "%OK%" >nul 2>&1',
             "goto end",
             ":rollback",
-            f"echo [%date% %time%] 새 판 %TAG% 이 {HEALTH_WAIT}초 안에 응답하지 않아 옛 판으로 되돌립니다 >> \"%LOG%\"",
+            f"echo [%date% %time%] 새 판 %TAG% 이 응답하지 않아(끝났거나 {HEALTH_WAIT_MAX}초 넘음) 옛 판으로 되돌립니다 >> \"%LOG%\"",
             'taskkill /F /IM "%IMAGE%" >nul 2>&1',
             f'taskkill /F /IM "{CHILD_IMAGE}" >nul 2>&1',
             "set /a R=0",

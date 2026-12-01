@@ -254,9 +254,24 @@ class RollbackScriptTest(unittest.TestCase):
     def test_waits_for_the_marker_with_a_bound(self):
         self.assertIn(":health", self.s)
         self.assertIn('if exist "%OK%" goto healthy', self.s)
-        self.assertIn(f"if %H% GEQ {updater.HEALTH_WAIT // updater.HEALTH_STEP} goto rollback", self.s)
+        self.assertIn(f"if %H% LSS {updater.HEALTH_WAIT // updater.HEALTH_STEP} goto healthwait", self.s)
+        self.assertIn(f"if %H% GEQ {updater.HEALTH_WAIT_MAX // updater.HEALTH_STEP} goto rollback", self.s)
         self.assertIn("ping -n 3 127.0.0.1 >nul", self.s)
         self.assertNotIn("timeout /t", self.s)
+
+    def test_keeps_waiting_while_the_new_program_is_alive(self):
+        """2026-12-02 — 기본 시간이 지나도 새 판이 떠 있으면(느린 PC) 죽이지 않고 더 기다린다. 끝나 버렸으면 되돌린다."""
+        self.assertGreater(updater.HEALTH_WAIT_MAX, updater.HEALTH_WAIT)
+        after = self.s[self.s.index(f"if %H% LSS {updater.HEALTH_WAIT // updater.HEALTH_STEP} goto healthwait"):self.s.index(":healthwait")]
+        self.assertIn('tasklist /FI "IMAGENAME eq %IMAGE%" /NH /FO CSV > "%PIDS%"', after)
+        self.assertIn('findstr /I /C:"\\"%IMAGE%\\"" "%PIDS%" >nul 2>&1 && goto healthwait', after)
+        self.assertIn(f'findstr /I /C:"\\"{updater.CHILD_IMAGE}\\"" "%PIDS%" >nul 2>&1 && goto healthwait', after)
+        self.assertNotIn("| find", after)
+        # 살아 있는지 보기 전에 상한부터 — 끝없이 기다리지 않는다
+        self.assertLess(after.index("goto rollback"), after.index("tasklist"))
+        self.assertTrue(after.rstrip().endswith("goto rollback"))
+        # 되돌린 판 목록에 적는 것은 실제로 되돌린 뒤뿐이다
+        self.assertNotIn("BADLIST", after)
 
     def test_success_removes_the_backup(self):
         healthy = self.s[self.s.index(":healthy"):self.s.index(":rollback")]

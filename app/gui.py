@@ -1582,7 +1582,11 @@ class PrinterAPILauncher:
         if self.auto_start_var.get():
             current, wanted = autostart.registered_command(), autostart.expected_command()
             # 같은 exe 면 묻지 않는다 — 글자 그대로 견주면 대소문자 · 따옴표만 달라도 켤 때마다 묻고 답할 때까지 서버가 안 켜졌다 (1.0.4)
-            if current and not autostart.is_this_exe(current):
+            if current and not autostart.is_this_exe(current) and self._after_update:
+                # 밤 업데이트로 켜졌을 때는 묻지 않는다 (2026-12-02) — 아무도 답하지 않으면 서버가 안 켜지고, 교체 스크립트가
+                # '새 판이 응답하지 않는다'며 멀쩡한 새 판을 되돌린 뒤 그 판을 이 PC 에서 다시 받지 않는다. 다음에 손으로 켤 때 묻는다.
+                self._append_log("Windows 자동 실행이 다른 위치의 프로그램을 가리킵니다 — 업데이트 직후라 묻지 않고 넘어갑니다.\n")
+            elif current and not autostart.is_this_exe(current):
                 if messagebox.askyesno(
                         "Windows 시작 시 자동 실행",
                         f"Windows 를 켤 때 다른 위치의 이 프로그램이 켜지게 되어 있습니다:\n\n{current}\n\n"

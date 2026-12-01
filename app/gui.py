@@ -77,7 +77,7 @@ KIOSK_WATCH_MS = 20_000       # 키오스크 화면이 닫혔는지 보는 주�
 KIOSK_WATCH_GRACE_SEC = 15.0  # 연 뒤 이만큼은 보지 않는다 — 크롬이 뜨는 사이 '닫혔습니다' 로 보지 않게
 #: 쉬운 기록 등급 → 글자 색 (문제 빨강 · 정상 복귀 초록 · 알아 둘 일 주황)
 FEED_COLORS = {events.INFO: theme.INK, events.OK: theme.OK, events.WARN: theme.WARN, events.BAD: theme.BAD}
-STATUS_REFRESH_MS = 30_000    # 프린터 상태 자동 갱신 주기
+STATUS_REFRESH_MS = 60_000    # 프린터 목록 · 줄 표시등 자동 갱신 주기 (1.0.4: 30초 → 60초 — 인쇄 막힘 · 빠짐은 상태 줄이 10초마다 따로 본다)
 SERVER_POLL_MS = 200          # 서버 시작 판정 폴링 주기
 UPDATE_QUIT_WAIT_SEC = 20     # 업데이트로 끌 때 서버를 멈춘 뒤 받아 둔 장이 윈도우로 넘어가기를 기다리는 상한 (교체 스크립트는 60초까지 기다린다)
 SERVER_POLL_MAX = 25          # 최대 폴링 횟수 (약 5초)
@@ -97,6 +97,11 @@ EXTRA_ROW_GAP = 4             # 추가한 줄 사이 간격
 EXTRA_ROW_HEIGHT = 28 + EXTRA_ROW_GAP   # 줄 하나가 차지하는 높이 (위젯 28 + 간격)
 #: 창 크기를 끄는 동안 미뤘다가 멈춘 뒤 한 번만 하는 일(스크롤 막대 보이기 · 큰 카드 다시 그리기)의 기다림 (1.0.3 — 크기 조절 렉)
 RESIZE_SETTLE_MS = 120
+# 저사양 PC (1.0.4) — 창이 가만히 있어도 1초에 63번 깨던 것을 줄인다 (맥 실측: 한 코어의 2.8%)
+LOG_POLL_MS = 250             # 기술 기록 · 쉬운 기록 큐를 비우는 주기 (예전 100ms)
+APPEARANCE_LOOP_MS = 60_000   # customtkinter 밝은/어두운 모드 확인 (예전 30ms — 이 앱은 밝은 모드로 고정)
+SCALING_LOOP_MS = 2_000       # customtkinter 화면 배율(DPI) 확인 (예전 100ms — 모니터를 옮길 때만 바뀐다)
+TEXTBOX_LOOP_MS = 5_000       # 기록 칸의 스크롤 막대 확인 (예전 200ms — 글을 넣고 뺄 때는 따로 바로 본다)
 KIOSK_ARGS_MENU_LABEL = "저장된 옵션"
 KIOSK_ARGS_MENU_EMPTY = "(저장된 옵션 없음)"
 
@@ -214,6 +219,44 @@ def root_configure_only_for_itself(root):
     tk.Tk.bind(root, "<Configure>", on_configure)
 
 
+def quiet_ctk_loops(ctk_module):
+    """customtkinter 가 창이 가만히 있어도 도는 주기 타이머를 늦춘다 (1.0.4 — 저사양 PC).
+    밝은/어두운 모드 확인 30ms · 화면 배율 확인 100ms(윈도우에서는 그때마다 MonitorFromWindow · GetDpiForMonitor)를 늦춘다.
+    안쪽 이름이 바뀌면 그대로 둔다."""
+    for name, interval in (("AppearanceModeTracker", APPEARANCE_LOOP_MS), ("ScalingTracker", SCALING_LOOP_MS)):
+        tracker = getattr(ctk_module, name, None)
+        if tracker is not None and hasattr(tracker, "update_loop_interval"):
+            tracker.update_loop_interval = interval
+
+
+def quiet_textbox(box):
+    """CTkTextbox 는 200ms 마다 스크롤 막대가 필요한지 본다 — 글을 넣고 뺄 때(insert · delete)는 따로 바로 보므로 늦춘다 (1.0.4)."""
+    if hasattr(box, "_scrollbar_update_time"):
+        box._scrollbar_update_time = TEXTBOX_LOOP_MS
+    return box
+
+
+_UNSET = object()
+
+
+def configure_if_changed(widget, **options):
+    """같은 값이면 configure 를 건너뛴다 (1.0.4) — customtkinter 는 configure 할 때마다 둥근 캔버스를 다시 그리는데,
+    30초 · 5초 주기로 같은 값을 다시 넣는 곳이 많았다. 이 함수로만 바꾸는 옵션에 쓴다 (다른 곳에서 바꾸면 기억이 어긋난다)."""
+    last = getattr(widget, "_shown_options", None)
+    if last is None:
+        last = {}
+        try:
+            widget._shown_options = last
+        except AttributeError:
+            widget.configure(**options)
+            return True
+    changed = {k: v for k, v in options.items() if last.get(k, _UNSET) != v}
+    if changed:
+        widget.configure(**changed)
+        last.update(changed)
+    return bool(changed)
+
+
 def freeze_while_resizing(root, frame, delay_ms=RESIZE_SETTLE_MS):
     """창 높이를 끄는 동안 frame(탭 카드)을 끌기 시작한 때의 크기로 붙잡아 둔다 (1.0.4 — 창 크기 조절 렉).
 
@@ -294,6 +337,7 @@ def create_labeled_frame(parent, title, card=False):
 class PrinterAPILauncher:
     def __init__(self):
         theme.apply(ctk)   # 밝은 바탕 · 흰 카드 · 아이마음 색 · 맑은 고딕
+        quiet_ctk_loops(ctk)
 
         self.config = get_config()
 
@@ -520,7 +564,7 @@ class PrinterAPILauncher:
         if first["combo"].get() != current:
             first["combo"].set(current)
         for row in self._printer_rows:
-            row["combo"].configure(values=self._printer_choices(row["combo"].get()))
+            configure_if_changed(row["combo"], values=self._printer_choices(row["combo"].get()))
             self._refresh_row_summary(row)
             self._refresh_row_status(row, announce=True)
 
@@ -1075,6 +1119,7 @@ class PrinterAPILauncher:
                      font=ctk.CTkFont(family="맑은 고딕", size=11), text_color=theme.MUTE).pack(side='left', padx=(10, 0))
 
         self.feed_text = ctk.CTkTextbox(parent, wrap=tk.WORD, height=160, font=ctk.CTkFont(family="맑은 고딕", size=13))
+        quiet_textbox(self.feed_text)
         self.feed_text.pack(fill='both', expand=True, padx=10, pady=(2, 4))
         self.feed_text.tag_config("time", foreground=theme.MUTE)
         for level, color in FEED_COLORS.items():
@@ -1093,6 +1138,7 @@ class PrinterAPILauncher:
 
         # 기술 기록(예전 '서버 로그' 칸) — 접혀 있어도 글은 계속 쌓인다
         self.log_text = ctk.CTkTextbox(parent, wrap=tk.WORD, height=200, font=ctk.CTkFont(family="맑은 고딕", size=12))
+        quiet_textbox(self.log_text)
         self._detail_open = False
 
     def _toggle_detail_log(self):
@@ -1105,7 +1151,7 @@ class PrinterAPILauncher:
         self.detail_button.configure(text="자세히 접기  ▾" if self._detail_open else "자세히 보기  ▸")
 
     def _pull_feed(self):
-        """쉬운 기록의 새 줄을 [기록] 탭 · 최근 기록에 (update_log 가 0.1초마다)."""
+        """쉬운 기록의 새 줄을 [기록] 탭 · 최근 기록에 (update_log 가 LOG_POLL_MS 마다)."""
         lines = events.feed.since(self._feed_seq)
         if not lines:
             return
@@ -1285,7 +1331,7 @@ class PrinterAPILauncher:
             self._remember_kiosk_inputs()
             self._finish_closing()   # 키오스크 크롬은 그대로 둔다 — 손님 화면이 끊기지 않게
             return
-        self.root.after(100, self.update_log)
+        self.root.after(LOG_POLL_MS, self.update_log)
 
     def update_ui_state(self, running):
         """UI 상태 업데이트"""
@@ -1653,7 +1699,7 @@ class PrinterAPILauncher:
         row["entry"].delete(0, tk.END)
         if saved["alias"]:
             row["entry"].insert(0, saved["alias"])
-        row["combo"].configure(values=self._printer_choices(saved["printer"]))
+        configure_if_changed(row["combo"], values=self._printer_choices(saved["printer"]))
         row["combo"].set(saved["printer"])
         row["devmode"] = devmode.decode(saved["devmode"])
         row["paper"] = saved["paper"] if row["devmode"] else None
@@ -1681,7 +1727,7 @@ class PrinterAPILauncher:
         else:
             text = self._paper_size_text(self._default_paper(row["combo"].get().strip()))
             color = theme.MUTE
-        row["summary"].configure(text=text, text_color=color)
+        configure_if_changed(row["summary"], text=text, text_color=color)
         self._refresh_swap_note(row)
 
     def _swap_text(self, row):
@@ -1716,7 +1762,7 @@ class PrinterAPILauncher:
         printer = row["combo"].get().strip()
         state = self._is_connected(printer) if printer else None
         previous, row["status"] = row["status"], state
-        row["lamp"].configure(text_color=LAMP_COLORS[state])
+        configure_if_changed(row["lamp"], text_color=LAMP_COLORS[state])
         if announce and previous is not None and state is not None and previous != state:
             alias = row["entry"].get().strip()
             name = f"{alias} ({printer})" if alias else printer
@@ -2148,19 +2194,24 @@ class PrinterAPILauncher:
         u = getattr(self, "updater", None)
         if u is not None:
             snap = u.snapshot()
-            self.version_inline.configure(text=f"  ·  {updater.summary(snap, u.enabled())}",
-                                          text_color=theme.WARN if snap["ready"] else theme.PURPLE)
             want = bool(snap["ready"]) and not snap["downloading"]
-            self.update_note.configure(text=f"새 판은 {u.when_short()}" if want else "")
-            if want:
-                self.update_apply_button.configure(text=f"지금 {snap['ready']} 로 바꾸기")
-            if want != self._update_apply_shown:
+            shown = (updater.summary(snap, u.enabled()), bool(snap["ready"]), want,
+                     f"새 판은 {u.when_short()}" if want else "", snap["ready"], bool(snap["downloading"]))
+            # 바뀐 것이 없으면 그대로 — customtkinter 는 configure 할 때마다 캔버스를 다시 그린다 (1.0.4)
+            if shown != getattr(self, "_update_ui_shown", None):
+                self._update_ui_shown = shown
+                summary, ready, want, note, tag, downloading = shown
+                self.version_inline.configure(text=f"  ·  {summary}", text_color=theme.WARN if ready else theme.PURPLE)
+                self.update_note.configure(text=note)
                 if want:
-                    self.update_apply_button.pack(side='left')
-                else:
-                    self.update_apply_button.pack_forget()
-                self._update_apply_shown = want
-            self.update_check_button.configure(state='disabled' if snap["downloading"] else 'normal')
+                    self.update_apply_button.configure(text=f"지금 {tag} 로 바꾸기")
+                if want != self._update_apply_shown:
+                    if want:
+                        self.update_apply_button.pack(side='left')
+                    else:
+                        self.update_apply_button.pack_forget()
+                    self._update_apply_shown = want
+                self.update_check_button.configure(state='disabled' if downloading else 'normal')
         self.root.after(2000, self._refresh_update_ui)
 
     def _on_check_update(self):

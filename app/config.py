@@ -32,6 +32,9 @@ def bind_host(config):
 
 # 2.10.9 가 대신 자리(LOCALAPPDATA)의 설정에 적던 '어느 exe 의 설정인가' — 이제 쓰지 않고, 읽을 때 뗀다
 HOME_KEY = "_config_home"
+#: 1.0.4 — 고정 자리에 쓸 수 없어 exe 옆에 둔 설정이라는 표시. 다음에 켤 때 고정 자리의 것보다 나중이면 이것을 읽는다
+#: (표시가 없는 exe 옆 설정은 2.10.9 까지의 옛 것이라, 고정 자리에 설정이 있으면 읽지 않는다)
+FALLBACK_KEY = "_saved_beside_exe"
 
 
 def default_config_path():
@@ -90,6 +93,15 @@ def _mtime(path):
         return 0.0
 
 
+def _has_fallback_mark(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return isinstance(data, dict) and data.get(FALLBACK_KEY) is True
+    except Exception:
+        return False
+
+
 def _same(a, b):
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
@@ -138,13 +150,26 @@ class Config:
             return home, home
         if not _writable(os.path.dirname(os.path.abspath(fixed))):
             logger.warning("설정 자리(%s)에 쓸 수 없어 이 프로그램 폴더에 둡니다", os.path.dirname(fixed))
+            # 1.0.4 — 읽기는 원래 자리에서. 예전엔 고정 자리에 멀쩡한 설정이 있어도 exe 옆(보통 없음)을 읽어 프린터 줄 · 키오스크
+            # 주소 · 자동 실행이 빈 채로 켜지고 기기 ID 가 새로 생겼다 (관리자 현황에 새 지점). 쓰기만 exe 옆으로
+            if os.path.isfile(fixed) and not self._fallback_newer(fixed, home):
+                return home, fixed
             return home, home
         if os.path.isfile(fixed):
+            if self._fallback_newer(fixed, home):
+                return fixed, home   # 막혔던 동안 exe 옆에 저장한 것이 더 나중 — 그것을 고정 자리로 되가져온다
             return fixed, fixed
         if os.path.isfile(home):
             return fixed, home
         others = [p for p in self._earlier_paths() if os.path.isfile(p) and not _same(p, fixed)]
         return fixed, (max(others, key=_mtime) if others else fixed)
+
+    @staticmethod
+    def _fallback_newer(fixed, home):
+        """exe 옆 설정이 고정 자리에 못 써서 둔 것(표시 있음)이고 고정 자리의 것보다 나중인가."""
+        if not os.path.isfile(home) or not _has_fallback_mark(home):
+            return False
+        return not os.path.isfile(fixed) or _mtime(home) > _mtime(fixed)
 
     def _earlier_paths(self):
         try:
@@ -161,6 +186,7 @@ class Config:
                 data = json.load(f)
             if isinstance(data, dict):
                 data.pop(HOME_KEY, None)
+                data.pop(FALLBACK_KEY, None)
                 return data
             logger.warning("config.json 최상위가 객체가 아니어서 무시합니다: %r", type(data).__name__)
         except FileNotFoundError:
@@ -207,8 +233,11 @@ class Config:
             if not _same(target, self.path):
                 os.makedirs(folder, exist_ok=True)   # 고정 자리(LOCALAPPDATA\KogongjangPrinter)는 처음엔 없을 수 있다
             fd, tmp_path = safefile.new_temp(folder, "config.")
+            data = self._data
+            if self._fixed and _same(target, self.path) and not _same(self._fixed, self.path):
+                data = {**data, FALLBACK_KEY: True}   # 고정 자리 대신 exe 옆에 둔 것 — 다음에 켤 때 견주게 (1.0.4)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, target)

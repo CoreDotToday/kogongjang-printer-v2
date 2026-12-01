@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -288,6 +289,44 @@ class FixedPlaceTest(unittest.TestCase):
         self.assertTrue(config.beside_exe)
         config.set("kiosk_url", "b")
         self.assertEqual(self.read(home)["kiosk_url"], "b")
+
+    def test_a_blocked_fixed_place_still_reads_the_settings_there(self):
+        """1.0.4 — 고정 자리에 쓸 수 없어도 거기 있는 설정은 읽는다 (기기 ID · 프린터 줄 · 주소가 그대로). 쓰기만 exe 옆."""
+        os.makedirs(os.path.dirname(self.fixed))
+        with open(self.fixed, "w", encoding="utf-8") as f:
+            json.dump({"device_id": "abc123abc123", "kiosk_url": "https://kiosk.example", "printer": "P1"}, f)
+        home = self.exe_dir("exe")
+        self.blocked.add(os.path.dirname(os.path.abspath(self.fixed)))
+        config = self.config(home)
+        self.assertEqual(config.get("device_id"), "abc123abc123")
+        self.assertEqual(config.get("printer"), "P1")
+        self.assertEqual(config.file, home)
+        saved = self.read(home)                       # 바로 exe 옆에 옮겨 써 둔다 (표시와 함께)
+        self.assertEqual(saved["device_id"], "abc123abc123")
+        self.assertIs(saved[config_mod.FALLBACK_KEY], True)
+        self.assertNotIn(config_mod.FALLBACK_KEY, config._data)
+
+        config.set("kiosk_url", "https://changed.example")   # 막힌 동안 바꾼 것
+        os.utime(home, (time.time() + 5, time.time() + 5))
+        again = self.config(home)                              # 아직 막힘 — 더 나중인 exe 옆 것을 읽는다
+        self.assertEqual(again.get("kiosk_url"), "https://changed.example")
+        self.blocked.clear()                                   # 풀림 — exe 옆 것을 고정 자리로 되가져온다
+        later = self.config(home)
+        self.assertEqual(later.file, self.fixed)
+        self.assertEqual(later.get("kiosk_url"), "https://changed.example")
+        self.assertEqual(self.read(self.fixed)["kiosk_url"], "https://changed.example")
+        self.assertNotIn(config_mod.FALLBACK_KEY, self.read(self.fixed))
+
+    def test_an_old_unmarked_file_beside_the_exe_does_not_win(self):
+        """표시 없는 exe 옆 설정(2.10.9 까지)은 고정 자리에 설정이 있으면 읽지 않는다 — 더 나중에 고쳤어도."""
+        os.makedirs(os.path.dirname(self.fixed))
+        with open(self.fixed, "w", encoding="utf-8") as f:
+            json.dump({"kiosk_url": "new"}, f)
+        home = self.exe_dir("exe", {"kiosk_url": "ancient"})
+        os.utime(home, (time.time() + 5, time.time() + 5))
+        self.assertEqual(self.config(home).get("kiosk_url"), "new")
+        self.blocked.add(os.path.dirname(os.path.abspath(self.fixed)))
+        self.assertEqual(self.config(home).get("kiosk_url"), "new")
 
     def test_blocked_while_running_moves_to_beside_the_exe(self):
         home = self.exe_dir("exe")

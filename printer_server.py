@@ -117,18 +117,25 @@ def _listening_host(port, timeout=LISTEN_PROBE_SEC):
     return None
 
 
+def _direct_open(url, timeout):
+    """프록시를 거치지 않고 연다 (2026-12-02) — 이 PC 자기 자신(localhost)에게 묻는 것이다.
+    윈도우 시스템 프록시가 localhost 를 빼 두지 않은 매장 PC 면 그냥 urlopen 은 프록시로 가서 실패하고,
+    이미 켜진 프린터 앱을 못 알아봐 하나 더 켜려 했다(포트 충돌). app/updater.py 의 _direct_open 과 같은 방식."""
+    import urllib.request
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=timeout)
+
+
 def _already_running(port, probe=_listening_host):
     """중복 실행 감지 — /health 응답의 app 식별자로 '프린터 앱 서버'인지 판정 (새 이름 kogongjang-printer · 옛 이름 coredot-printer).
 
     포트를 쓰는 게 남의 프로세스면 False (GUI를 띄워 포트 변경 가능하게). 아무도 안 들으면 묻지 않고 바로 False (1.0.4).
     """
-    import urllib.request
     host = probe(port)
     if host is None:
         return False
     url_host = f"[{host}]" if ":" in host else host
     try:
-        with urllib.request.urlopen(f"http://{url_host}:{port}/health", timeout=1) as resp:
+        with _direct_open(f"http://{url_host}:{port}/health", timeout=1) as resp:
             body = resp.read().decode("utf-8", errors="replace")
         return is_printer_app_health(body)
     except Exception:
